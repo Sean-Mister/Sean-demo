@@ -44,7 +44,7 @@ cmake --build --preset windows-release
 - `ui/`：界面网页资源；`taskbar-runtime/`：任务栏核心
 
 直接运行 `LumeShell.exe` 即可启动。壁纸播放还需要 mpv：把 `mpv.exe`（及其 `d3dcompiler_43.dll`）
-放到 `build-artifacts/native-rebuild/wallpaper-runtime/`，或从已安装的 Lume 目录的 `wallpaper-runtime/` 复制。
+放到 `build-artifacts/native-rebuild/wallpaper-runtime/`，或从已安装的 Sean-demo 目录的 `wallpaper-runtime/` 复制。
 
 ## 3. 测试
 

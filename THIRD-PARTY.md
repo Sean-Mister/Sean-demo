@@ -1,8 +1,6 @@
 # Sean-demo 第三方组件与许可
 
-# 第三方组件
-
-Lume 客户端整体按 AGPL-3.0 发布（见 `LICENSE`）。其中包含的第三方组件按各自许可使用，
+Sean-demo 客户端整体按 AGPL-3.0 发布（见 `LICENSE`）。其中包含的第三方组件按各自许可使用，
 许可原文和来源记录随代码放在对应目录（`licenses/`、`*/licenses/`、`*NOTICE*`、`*SOURCES*`、`manifest.json`）。
 
 ## 著佐权（copyleft）组件
