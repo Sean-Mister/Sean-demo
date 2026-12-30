@@ -25,27 +25,46 @@ try {
         & $env:ComSpec /d /c $configure *> $logPath
         if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed. See $logPath" }
     }
-    $build = 'call "{0}" >NUL && "{1}" --build --preset windows-release --target LumeShell -j 6' -f $vcvars, $cmake
+    $build = 'call "{0}" >NUL && "{1}" --build --preset windows-release --target LumeShell LumeLauncher -j 6' -f $vcvars, $cmake
     & $env:ComSpec /d /c $build *> $logPath
     if ($LASTEXITCODE -ne 0) { throw "Sean_dock build failed. See $logPath" }
 } finally {
     Pop-Location
 }
 
-if (Get-Process LumeShell -ErrorAction SilentlyContinue | Where-Object {
+$running = @(Get-Process LumeShell -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -eq (Join-Path $runtimeRoot 'LumeShell.exe')
-}) {
-    throw 'Close Sean_dock before replacing its runtime.'
+})
+if ($running.Count) {
+    if (!$Launch) { throw 'Close Sean_dock before replacing its runtime, or run with -Launch to restart it.' }
+    foreach ($process in $running) { [void]$process.CloseMainWindow() }
+    foreach ($process in $running) {
+        if (!$process.WaitForExit(3000)) { $process | Stop-Process -Force }
+    }
 }
 
-Copy-Item -LiteralPath (Join-Path $buildRoot 'LumeShell.exe') -Destination (Join-Path $runtimeRoot 'LumeShell.exe') -Force
-& robocopy.exe (Join-Path $buildRoot 'ui') (Join-Path $runtimeRoot 'ui') /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-if ($LASTEXITCODE -gt 7) { throw 'Could not synchronize the built UI into the Sean_dock runtime.' }
-
-if ($Launch) {
-    if ($TrayOnly) {
-        Start-Process -FilePath (Join-Path $runtimeRoot 'LumeShell.exe') -ArgumentList '--tray-only' -WorkingDirectory $runtimeRoot
-    } else {
-        Start-Process -FilePath (Join-Path $runtimeRoot 'LumeShell.exe') -WorkingDirectory $runtimeRoot
+try {
+    foreach ($name in 'LumeShell.exe', 'LumeLauncher.exe') {
+        $built = Join-Path $buildRoot $name
+        $destination = Join-Path $runtimeRoot $name
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $built).Hash -eq
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash) { continue }
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            try { Copy-Item -LiteralPath $built -Destination $destination -Force -ErrorAction Stop; break }
+            catch {
+                if ($attempt -eq 19) { throw }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    }
+    & robocopy.exe (Join-Path $buildRoot 'ui') (Join-Path $runtimeRoot 'ui') /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -gt 7) { throw 'Could not synchronize the built UI into the Sean_dock runtime.' }
+} finally {
+    if ($Launch) {
+        if ($TrayOnly) {
+            Start-Process -FilePath (Join-Path $runtimeRoot 'LumeShell.exe') -ArgumentList '--tray-only' -WorkingDirectory $runtimeRoot
+        } else {
+            Start-Process -FilePath (Join-Path $runtimeRoot 'LumeShell.exe') -WorkingDirectory $runtimeRoot
+        }
     }
 }
