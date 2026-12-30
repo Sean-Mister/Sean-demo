@@ -21,6 +21,8 @@ When a newer upstream release appears:
 5. Build the installer with `Build-SeanDock.ps1 -Installer -Version X.Y.Z` and
    install the reviewed custom build. Update the desktop shortcut and startup
    entry to the installed build.
+6. After the installed build passes local checks, publish the installer with
+   `python Publish-SeanDock.py --version X.Y.Z`.
 
 If the automatic release lookup cannot find a source asset, download the
 official source ZIP and run:
