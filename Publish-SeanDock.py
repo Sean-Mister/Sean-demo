@@ -15,6 +15,7 @@ import urllib.request
 repo = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument("--version", required=True)
+parser.add_argument("--revision", type=int, default=1)
 parser.add_argument("--proxy")
 args = parser.parse_args()
 asset = repo / "dist" / f"Sean-demo-Setup-{args.version}.exe"
@@ -33,7 +34,9 @@ opener = urllib.request.build_opener(proxy)
 headers = {"Authorization": "Bearer " + password, "Accept": "application/vnd.github+json",
            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Sean-dock-publisher"}
 api = "https://api.github.com/repos/Sean-Mister/Sean-demo"
-tag = f"v{args.version}-sean.1"
+if args.revision < 1:
+    raise SystemExit("Release revision must be positive.")
+tag = f"v{args.version}-sean.{args.revision}"
 request = urllib.request.Request(api + "/releases/tags/" + tag, headers=headers)
 try:
     with opener.open(request, timeout=30) as response:

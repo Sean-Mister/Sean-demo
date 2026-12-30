@@ -24,7 +24,8 @@ When a newer upstream release appears:
    On this computer, `Build-SeanDock.ps1 -Install -Version X.Y.Z` builds, installs,
    and restarts the existing Sean-demo directory in one command.
 6. After the installed build passes local checks, publish the installer with
-   `python Publish-SeanDock.py --version X.Y.Z`.
+   `python Publish-SeanDock.py --version X.Y.Z`. For a later correction to the
+   same upstream version, add `--revision 2` (and increase it for each release).
 
 If the automatic release lookup cannot find a source asset, download the
 official source ZIP and run:
