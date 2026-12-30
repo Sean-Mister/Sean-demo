@@ -100,4 +100,4 @@ if result.returncode:
     raise SystemExit(f"Resolve Git conflicts in {merge_path}; the installed app was not changed.")
 git("commit", "-m", f"Merge Lume {version} with Sean-dock customizations", cwd=merge_path)
 print(f"Merged source: {merge_path}")
-print(f"Build: powershell -ExecutionPolicy Bypass -File '{merge_path / 'Build-SeanDock.ps1'}' -Version {version} -StagePath '{repo / 'dist' / f'stage-{version}'}'")
+print(f"Build: powershell -ExecutionPolicy Bypass -File '{merge_path / 'Build-SeanDock.ps1'}' -Version {version} -OldRuntime '{repo / f'runtime-{args.from_version}'}' -StagePath '{repo / 'dist' / f'stage-{version}'}'")

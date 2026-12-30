@@ -1,5 +1,5 @@
 param(
-    [string]$BuildRoot = 'C:\sd12build',
+    [string]$BuildRoot = '',
     [string]$OldRuntime = '',
     [string]$StagePath = '',
     [string]$Version = '1.2.0',
@@ -8,6 +8,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $sourceRoot = Join-Path $PSScriptRoot 'native-rebuild'
+if (!$BuildRoot) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($PSScriptRoot))
+    $token = ([BitConverter]::ToString($bytes) -replace '-', '').Substring(0, 8)
+    $BuildRoot = "C:\sd-$token"
+}
 if (!$OldRuntime) { $OldRuntime = Join-Path $PSScriptRoot 'runtime' }
 if (!$StagePath) { $StagePath = Join-Path $PSScriptRoot "dist\stage-$Version" }
 $buildRoot = [IO.Path]::GetFullPath($BuildRoot)
