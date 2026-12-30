@@ -50,17 +50,10 @@ Name: "{autodesktop}\Sean-demo"; Filename: "{app}\LumeShell.exe"; WorkingDir: "{
 Filename: "{app}\LumeShell.exe"; Description: "运行 Sean-demo / Launch Sean-demo"; Flags: postinstall nowait skipifsilent
 
 [Code]
+#include "installer_shutdown_common.iss"
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ExitCode: Integer;
 begin
   Result := '';
   if not FileExists(ExpandConstant('{app}\LumeShell.exe')) then Exit;
-  ExtractTemporaryFile('LumeSetupShutdown.exe');
-  if not Exec(ExpandConstant('{tmp}\LumeSetupShutdown.exe'),
-    '--directory "' + ExpandConstant('{app}\.') + '"',
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    Result := '无法关闭当前 Sean-demo。请先退出程序，然后重试安装。'
-  else if (ExitCode <> 0) and (ExitCode <> 10) then
-    Result := '请先退出当前 Sean-demo，然后重试安装。';
+  Result := PrepareLumeInstallation;
 end;
