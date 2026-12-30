@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$VCTargetsPath,
     [Parameter(Mandatory = $true)][string]$MSBuildExtensionsPath,
     [Parameter(Mandatory = $true)][string]$SdkReferenceDirectoryRoot,
-    [string]$MSBuildPath = 'C:\BuildTools\MSBuild\Current\Bin\MSBuild.exe',
+    [Parameter(Mandatory=$true)][string]$MSBuildPath,
     [ValidateSet('x64', 'arm64', 'all')][string]$Architecture = 'all',
     [string]$StageRoot,
     [string]$LogDirectory

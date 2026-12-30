@@ -54,6 +54,29 @@ class GlassScene {
   RECT previousLens{};
   bool pendingScene = false;
   bool presentable = false;
+  bool capturing = false;
+  ULONGLONG missingSince = 0;
+  struct WallpaperTile {
+    RECT monitor;
+    std::shared_ptr<lume_glass::WallpaperCache::Frame> frame;
+    std::shared_ptr<lume_glass::WallpaperCache::Frame> outgoing;
+    float progress = 1.f;
+  };
+  std::vector<WallpaperTile> wallpapers;
+  ComPtr<ID3D11BlendState> wallpaperBlend;
+  bool EnsureWallpaperBlend() {
+    if (wallpaperBlend) return true;
+    D3D11_BLEND_DESC desc{};
+    auto& b = desc.RenderTarget[0];
+    b.BlendEnable = TRUE;
+    b.SrcBlend = D3D11_BLEND_BLEND_FACTOR;
+    b.DestBlend = D3D11_BLEND_INV_BLEND_FACTOR;
+    b.SrcBlendAlpha = D3D11_BLEND_ONE;
+    b.DestBlendAlpha = D3D11_BLEND_ZERO;
+    b.BlendOp = b.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    b.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    return SUCCEEDED(graphics->device->CreateBlendState(&desc, wallpaperBlend.GetAddressOf()));
+  }
 
   static bool Bounds(HWND hwnd, RECT* bounds) {
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, bounds, sizeof(*bounds))))
@@ -171,10 +194,14 @@ class GlassScene {
   Layer* OpenLayer(HWND hwnd) {
     auto found = layers.find(hwnd);
     if (found != layers.end()) return found->second.get();
-    if (retryAfter[hwnd] > GetTickCount64() || !graphics) return nullptr;
-    auto capture = g_glassCaptureRegistry.AcquireCapture(hwnd, graphics);
-    if (!capture) {
-      retryAfter[hwnd] = GetTickCount64() + 1000;
+    const auto now = GetTickCount64();
+    if (retryAfter[hwnd] > now || !graphics) return nullptr;
+    ULONGLONG nextRetry = 0;
+    auto capture = g_glassCaptureRegistry.AcquireCapture(hwnd, graphics, &nextRetry);
+    if (!capture || capture->failed) {
+      if (capture) nextRetry = (std::max)(nextRetry, capture->retryAfter.load(std::memory_order_acquire));
+      if (nextRetry <= now) nextRetry = now + 1000;
+      retryAfter[hwnd] = nextRetry;
       return nullptr;
     }
     auto layer = std::make_unique<Layer>();
@@ -200,11 +227,72 @@ public:
   unsigned sourceCount = 0, readyCount = 0, captureFrames = 0, deferredScenes = 0;
   unsigned desktopIconSources = 0, desktopIconReady = 0;
   ~GlassScene() {
-    layers.clear();
+    EndCapture();
     if (graphics) {
       g_glassCaptureRegistry.ReleaseGraphics();
       graphics.reset();
     }
+  }
+
+  void BeginCapture() {
+    if (capturing) return;
+    g_glassCaptureRegistry.BeginCapture(graphics);
+    capturing = true;
+    pendingScene = true;
+  }
+
+  void EndCapture() {
+    if (!capturing) return;
+    capturing = false;
+    layers.clear();
+    feedSubscriptions.clear();
+    previousSources.clear();
+    retryAfter.clear();
+    sourceCount = readyCount = desktopIconSources = desktopIconReady = 0;
+    missingSince = 0;
+    pendingScene = true;
+    g_glassCaptureRegistry.EndCapture(graphics);
+  }
+
+  // Decode and upload outside the shared immediate-context lock. Only the
+  // region visible through the lens is copied into its normal mipmapped scene.
+  void PrepareWallpaper(const std::vector<RECT>& monitors, RECT desktop, bool fadeLaunchpad) {
+    auto& cache = graphics->wallpapers;
+    if (monitors.size() == wallpapers.size() &&
+        std::equal(monitors.begin(), monitors.end(), wallpapers.begin(),
+            [&](const RECT& monitor, const WallpaperTile& tile) { return cache.Current(tile.frame, monitor, desktop); }))
+      return;
+    // Keep the previous leases until the new set is complete. The cache holds
+    // weak references, so crossing a seam need not reload the common side.
+    std::vector<WallpaperTile> next;
+    for (const auto& monitor : monitors) {
+      auto frame = cache.Acquire(graphics->device.Get(), monitor, desktop);
+      if (!frame) winrt::throw_hresult(E_FAIL);
+      WallpaperTile tile{monitor, std::move(frame)};
+      if (fadeLaunchpad && tile.frame->FadeProgress() < 1.f) {
+        const auto previous = std::find_if(wallpapers.begin(), wallpapers.end(),
+            [&](const auto& old) { return EqualRect(&old.monitor, &monitor); });
+        if (previous != wallpapers.end() && EnsureWallpaperBlend())
+          tile.outgoing = previous->frame == tile.frame ? previous->outgoing : previous->frame;
+      }
+      next.push_back(std::move(tile));
+    }
+    wallpapers.swap(next);
+    pendingScene = true;
+    LogNative("WallpaperFrost");
+  }
+
+  bool RenderWallpaper(const RECT& lens, ID3D11Device* device, ID3D11DeviceContext* context, bool animate) {
+    // Use the existing presentation clock. The last tick also repaints at
+    // exactly 100% and drops the previous lease before returning to idle.
+    for (auto& tile : wallpapers) if (tile.outgoing) {
+      tile.progress = animate ? tile.frame->FadeProgress() : 1.f;
+      if (tile.progress >= 1.f) tile.outgoing.reset();
+      pendingScene = true;
+    }
+    if (!pendingScene && texture && EqualRect(&lens, &previousLens)) return false;
+    pendingScene = false;
+    return Compose(lens, device, context);
   }
 
   bool Initialize(const std::shared_ptr<Graphics>& sharedGraphics, const std::shared_ptr<lume_glass::WakeSignal>& wakeSignal,
@@ -270,9 +358,11 @@ public:
     contextLock.lock();bindPipeline();
     const unsigned beforeReady = readyCount;
     bool waitingForFirstFrame = false;
+    bool needsDesktop = false, desktopReady = false;
     sourceCount = readyCount = desktopIconSources = desktopIconReady = 0;
     for (const auto& source : visible) {
       if (source.needed) ++sourceCount;
+      if (source.needed && source.desktopHost) needsDesktop = true;
       if (source.desktopIconView) ++desktopIconSources;
       if (source.nativeSurface) {
         if (source.needed && source.surface && source.surface->view) {
@@ -287,6 +377,7 @@ public:
       if (!UpdateLayer(layer)) { layers.erase(source.window); continue; }
       if (source.needed && layer->capture && layer->capture->view) {
         ++readyCount;
+        if (source.desktopHost) desktopReady = true;
         if (source.desktopIconView) ++desktopIconReady;
       }
       else if (source.needed && GetTickCount64() - layer->openedAt < 250) waitingForFirstFrame = true;
@@ -302,6 +393,16 @@ public:
     // Retirement only enqueues the unused captures. The cleanup worker closes
     // them and flushes/trims after their COM resources have actually released.
     g_glassCaptureRegistry.Prune();
+    // A successful StartCapture is not proof of pixels. Give slow sources
+    // time to start, but don't leave an empty lens or a missing desktop layer
+    // behind transparent foreground windows. Static retained frames are valid.
+    if (!readyCount || (needsDesktop && !desktopReady)) {
+      const auto now = GetTickCount64();
+      if (!missingSince) missingSince = now;
+      if (now - missingSince >= 1250)
+        throw lume_glass::CaptureCompatibilityFailure{HRESULT_FROM_WIN32(ERROR_TIMEOUT)};
+      waitingForFirstFrame = true;
+    } else missingSince = 0;
     // A new WGC session has no pixels until its first asynchronous frame.
     // Keep the committed scene intact during that handoff; clearing it or
     // hiding the surface makes the entire material flash at contact. A broken
@@ -314,6 +415,12 @@ public:
     pendingScene = false;
     if (!changed && captureFrames == beforeFrames && readyCount == beforeReady) return false;
     previousSources = visible;
+    wallpapers.clear();
+    return Compose(lens, device, context);
+  }
+
+private:
+  bool Compose(const RECT& lens, ID3D11Device* device, ID3D11DeviceContext* context) {
     previousLens = lens;
     left = lens.left; top = lens.top;
     const int nextWidth = ((lens.right - lens.left + 63) / 64) * 64;
@@ -348,31 +455,36 @@ public:
     context->Draw(3, 0);
     context->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
     context->PSSetShader(blit.Get(), nullptr, 0);
-    for (auto it = visible.rbegin(); it != visible.rend(); ++it) {
+    const auto drawSource = [&](const RECT& rect, ID3D11ShaderResourceView* source) {
+      D3D11_VIEWPORT viewport = {static_cast<float>(rect.left - left), static_cast<float>(rect.top - top),
+          static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top), 0, 1};
+      context->RSSetViewports(1, &viewport);
+      context->PSSetShaderResources(0, 1, &source);
+      context->Draw(3, 0);
+      ID3D11ShaderResourceView* empty = nullptr;
+      context->PSSetShaderResources(0, 1, &empty);
+    };
+    for (const auto& tile : wallpapers) {
+      if (tile.outgoing) {
+        // Blend only the two wallpaper textures, before the blur and before
+        // rendering the launchpad controls. Never fade the icon layer.
+        drawSource(tile.monitor, tile.outgoing->view.Get());
+        const float factor[4] = {tile.progress, tile.progress, tile.progress, tile.progress};
+        context->OMSetBlendState(wallpaperBlend.Get(), factor, 0xffffffff);
+      }
+      drawSource(tile.monitor, tile.frame->view.Get());
+      if (tile.outgoing) context->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
+    }
+    for (auto it = previousSources.rbegin(); it != previousSources.rend(); ++it) {
       auto found = layers.find(it->window);
       if (!it->needed) continue;
       if (it->nativeSurface) {
         if (!it->surface || !it->surface->view) continue;
-        D3D11_VIEWPORT viewport = {
-          static_cast<float>(it->bounds.left - left), static_cast<float>(it->bounds.top - top),
-          static_cast<float>(it->bounds.right - it->bounds.left),
-          static_cast<float>(it->bounds.bottom - it->bounds.top), 0, 1};
-        context->RSSetViewports(1, &viewport);
-        context->PSSetShaderResources(0, 1, it->surface->view.GetAddressOf());
-        context->Draw(3, 0);
-        ID3D11ShaderResourceView* empty = nullptr;
-        context->PSSetShaderResources(0, 1, &empty);
+        drawSource(it->bounds, it->surface->view.Get());
         continue;
       }
       if (found == layers.end() || !found->second->capture || !found->second->capture->view) continue;
-      const auto& rect = it->bounds;
-      D3D11_VIEWPORT viewport = {static_cast<float>(rect.left - left), static_cast<float>(rect.top - top),
-          static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top), 0, 1};
-      context->RSSetViewports(1, &viewport);
-      context->PSSetShaderResources(0, 1, found->second->capture->view.GetAddressOf());
-      context->Draw(3, 0);
-      ID3D11ShaderResourceView* empty = nullptr;
-      context->PSSetShaderResources(0, 1, &empty);
+      drawSource(it->bounds, found->second->capture->view.Get());
     }
     // A launchpad-sized lens covers several desktop icons at once. The material
     // kernel is only 9 taps wide, so sampling the full-resolution scene leaves a
@@ -412,10 +524,11 @@ public:
     context->OMSetRenderTargets(0, nullptr, nullptr);
     if (view) context->GenerateMips(view.Get());
     context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-    presentable = readyCount > 0;
+    presentable = !wallpapers.empty() || readyCount > 0;
     return true;
   }
 
+public:
   static bool HasDesktopView(HWND hwnd) {
     return hwnd && FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
   }
@@ -478,6 +591,7 @@ public:
     const int next = std::clamp(scale, 1, 8);
     if (next == backdropScale) return;
     backdropScale = next;
+    pendingScene = true;
     if (next <= 1) {
       backdrop.Reset(); backdropView.Reset(); backdropTarget.Reset();
       backdropWidth = backdropHeight = 0;

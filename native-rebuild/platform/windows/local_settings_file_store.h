@@ -46,6 +46,18 @@ std::string GetWallpaperRootPathFor(const std::wstring& programFolder, const std
 // New profiles use <install>\Data when available. Existing profiles keep the
 // directory they actually used until the user chooses another one.
 std::string GetUserDataRootPath();
+// Read the last active original-shell source without claiming a fresh Data
+// folder, finishing a pending move or falling back to a different profile.
+// Empty roots indicate unavailability. A separately pinned login directory
+// can be offline while the user's libraries are still accessible, or vice versa.
+struct LegacyProfileRoots {
+    std::string settings, account, localData;
+    // Committed non-default data location, even when the drive is offline.
+    std::string customData;
+    // A manual installation to another drive can leave the original shell intact.
+    std::string previousProgram;
+};
+LegacyProfileRoots GetLegacyProfileRoots(const std::wstring& programFolder) noexcept;
 // Returns an error code or the empty string on success. Choosing the current
 // directory cancels a previous request. Neither operation moves live files.
 std::string SetDataDirectoryChoice(const std::string& directory, std::string& pending);

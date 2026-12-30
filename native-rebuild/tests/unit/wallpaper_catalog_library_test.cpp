@@ -90,6 +90,14 @@ void CatalogValidation() {
 void CatalogPresentationValidation() {
     auto record = Item();
     record["heroThumbnailUrl"] = "https://static.lumedesktop.com/lume/heroes/forest.jpg";
+    const auto lateOrder = ParseCatalog("{\"wallpapers\":[" + record.dump() +
+        "],\"metadata\":{\"wallpapers\":[null]},\"carouselCoverOrder\":[\"missing\",\"forest-2\"]}");
+    Expect(lateOrder.error.empty() && lateOrder.items.size() == 1 && lateOrder.items[0].homeOrder == 1u,
+        "root order may follow all records and nested metadata is not a second catalog");
+    for (const auto* invalid : {"null", "[]", "false", "\"unexpected\""}) {
+        const auto partial = ParseCatalog("{\"wallpapers\":[" + record.dump() + "," + invalid + "]}");
+        Expect(!partial.error.empty() && partial.items.empty(), "invalid trailing entries reject the entire catalog");
+    }
     auto manifest = Json{{"wallpapers", Json::array({record})},
         {"carouselCoverOrder", Json::array({"forest-2"})}};
     Expect(ParseCatalog(manifest.dump()).error.empty(), "accept trusted hero cover and original carousel order");
@@ -353,6 +361,77 @@ void CatalogCacheLifecycle(const std::filesystem::path& base) {
     Expect(finalLoad.Load().ok && finalLoad.Items().size() == 1 &&
         finalLoad.HasImageCatalog() && finalLoad.HasVideoCatalog(), "empty successful collection survives restart");
 }
+void LargeCatalogRoundTrip(const std::filesystem::path& base) {
+    const auto root = base / "multi-block-catalog";
+    CatalogCache cache(root.u8string());
+    auto catalog = ParseCatalog(Json{{"wallpapers", Json::array({Item()})}}.dump());
+    catalog.videoCatalogLoaded = true;
+    catalog.items.resize(512, catalog.items.front());
+    for (std::size_t i = 0; i < catalog.items.size(); ++i) {
+        auto& item = catalog.items[i];
+        item.id = "clip-" + std::to_string(i);
+        item.title = "A \"title\" with a newline\n" + item.id;
+    }
+    Expect(cache.Save(catalog).ok, "save a large catalog with escaped strings");
+    const auto path = root / "catalog-cache.json";
+    const auto original = FileText(path);
+    CatalogCache restored(root.u8string());
+    Expect(restored.Load().ok && restored.Items().size() == catalog.items.size(), "all catalog blocks reload");
+    for (std::size_t i = 0; i < catalog.items.size(); ++i) {
+        Expect(restored.Items()[i].id == catalog.items[i].id && restored.Items()[i].title == catalog.items[i].title,
+            "entry order and text survive across catalog blocks");
+    }
+    catalog.items.back().id = "CLIP-0";
+    Expect(!restored.Save(catalog).ok && restored.Items().back().id == "clip-511" && FileText(path) == original,
+        "a trailing Windows alias cannot replace the last valid catalog on disk or in memory");
+}
+void CatalogSliceRoundTrip(const std::filesystem::path& base) {
+    auto second = Item();
+    second["id"] = "ocean";
+    second["title"] = u8"蓝色 \"海浪\", ] } \\";
+    second["tags"] = Json::array({"x", Json{{"nested", Json::array({1, 2})}}});
+    const auto prefix = std::string("{\"metadata\":{\"wallpapers\":[null]},\"wallpapers\":[") +
+        Item().dump() + ",";
+    const auto manifest = prefix + " \n " + second.dump() + "],\"carouselCoverOrder\":[\"ocean\"]}";
+    const CatalogCursor start{"\"etag-v1\"", 0, manifest.size()};
+    // Exercise every possible cut, including a split UTF-8 code point,
+    // escaped quote, nested separator, and the trailing root metadata.
+    for (auto cut = prefix.size(); cut < manifest.size(); ++cut) {
+        const auto page = ParseCatalogSlice(manifest.substr(0, cut), start, false);
+        Expect(page.error.empty() && page.videoCatalogLoaded && !page.imageCatalogLoaded &&
+            page.items.size() == 1 && page.items[0].id == "forest-2" && page.cursor.HasMore() &&
+            page.cursor.offset == std::min(cut, prefix.size() + 3), "consume only a complete first record");
+        const auto tail = ParseCatalogSlice(manifest.substr(page.cursor.offset), page.cursor, false);
+        Expect(tail.error.empty() && tail.items.size() == 1 && tail.items[0].title == second["title"] &&
+            tail.items[0].homeOrder == 0u && tail.cursor.offset == start.total && !tail.cursor.HasMore(),
+            "resumption preserves the entire next record and validates the final envelope");
+    }
+    Expect(ParseCatalogSlice(prefix.substr(0, 15), start, false).error == "WALLPAPER_RANGE_UNSUPPORTED",
+        "no complete object requests the full-manifest fallback");
+    Expect(!ParseCatalogSlice(prefix, start, true).error.empty(), "reject wrong collection before caching");
+    const auto first = ParseCatalogSlice(prefix, start, false);
+    const auto root = base / "catalog-range";
+    const auto path = root / "catalog-cache.json";
+    CatalogCache cache(root.u8string());
+    Expect(cache.Save(first).ok, "persist the validated records with their resume position");
+    CatalogCache restored(root.u8string());
+    Expect(restored.Load().ok && restored.Cursor().offset == first.cursor.offset &&
+        restored.Cursor().total == start.total && restored.Cursor().etag == start.etag &&
+        restored.Items().size() == 1, "offline restart restores the exact validated range");
+    const auto saved = FileText(path);
+    auto invalid = first;
+    invalid.cursor.etag = "\"bad\r\nheader\"";
+    Expect(!restored.Save(invalid).ok && FileText(path) == saved, "invalid tag cannot replace a valid snapshot");
+    auto damaged = Json::parse(saved);
+    damaged["cursor"]["offset"] = start.total + 1;
+    WriteText(path, damaged.dump());
+    Expect(!restored.Load().ok && restored.Cursor().offset == first.cursor.offset && restored.Items().size() == 1,
+        "reject tampered offsets without losing the last valid snapshot");
+    damaged.erase("cursor");
+    WriteText(path, damaged.dump());
+    Expect(restored.Load().ok && !restored.Cursor().HasMore() && restored.Cursor().etag.empty(),
+        "legacy complete manifests clear any previous resume position");
+}
 void CatalogPresentationRoundTrip(const std::filesystem::path& base) {
     const auto root = base / "catalog-presentation";
     auto first = Item(), second = Item();
@@ -416,7 +495,8 @@ void CatalogPresentationRoundTrip(const std::filesystem::path& base) {
 Json OfficialPolicyManifest() {
     Json records = Json::array();
     for (const auto* id : {"forest-2", "eb-sunflower-girl", "media-player", "wlop-2-2",
-             "hatsune-miku-night-beach", "3d-snowflakes", "wlop-2",
+             "hatsune-miku-night-beach", "3d-snowflakes", "static-nature-02054", "4k-retrolake-v.13.6",
+             "in-the-early-morning-forest", "ender-pikachu-pokemon-wuhd-4k", "wallpaper-8c26bc6d", "snowy-forest", "wlop-2",
              "hatsune-miku-nostalgic-night", "unrelated-forest"}) {
         auto record = Item();
         record["id"] = id;
@@ -425,12 +505,12 @@ Json OfficialPolicyManifest() {
     }
     records[0]["title"] = "Forest 2";
     records[1]["displayName"] = u8"EB\u5341 Sunflower Girl";
-    records[8]["title"] = "Forest 2";
+    records.back()["title"] = "Forest 2";
     return {{"wallpapers", records},
         {"carouselCoverOrder", Json::array({"eb-sunflower-girl", "forest-2"})}};
 }
 void ExpectOfficialPolicy(const std::vector<CatalogItem>& items) {
-    Expect(items.size() == 5, "official catalog hides exactly the four requested IDs");
+    Expect(items.size() == 5, "only retained records survive official listing and legacy cache filtering");
     Expect(items[0].id == "forest-2" && items[0].title == "Forest" &&
         items[1].id == "eb-sunflower-girl" && items[1].title == "Sunflower Girl",
         "carousel and official pages share the two corrected catalog titles");
@@ -472,7 +552,7 @@ void OfficialCatalogCachePolicy(const std::filesystem::path& base) {
     Expect(cache.Load().ok, "load old official metadata without requiring a network refresh");
     ExpectOfficialPolicy(cache.Items());
     auto refreshed = ParseCatalog(OfficialPolicyManifest().dump());
-    Expect(refreshed.error.empty() && refreshed.items.size() == 9,
+    Expect(refreshed.error.empty() && refreshed.items.size() == legacy["wallpapers"].size(),
         "shared library parser retains all validated records");
     refreshed.videoCatalogLoaded = true;
     Expect(cache.Save(refreshed).ok, "refresh official cache from legacy manifest titles");
@@ -495,11 +575,13 @@ void OfficialCatalogCachePolicy(const std::filesystem::path& base) {
 void HiddenOfficialDownloadsRemainAvailable(const std::filesystem::path& base) {
     const auto root = base / "hidden-official-downloads";
     std::filesystem::create_directories(root / "media");
-    const auto parsed = ParseCatalog(OfficialPolicyManifest().dump());
-    Expect(parsed.error.empty() && parsed.items.size() == 9,
+    const auto manifest = OfficialPolicyManifest();
+    const auto parsed = ParseCatalog(manifest.dump());
+    Expect(parsed.error.empty() && parsed.items.size() == manifest["wallpapers"].size(),
         "library parser does not apply official listing policy");
     Library library(root.u8string());
-    for (std::size_t index = 2; index < 6; ++index) {
+    const auto hiddenEnd = parsed.items.size() - 3; // The last three are unrelated, retained entries.
+    for (std::size_t index = 2; index < hiddenEnd; ++index) {
         const auto& item = parsed.items[index];
         const auto path = root / "media" / (item.id + ".apk");
         WriteText(path, "LUMEWP02fixture");
@@ -511,9 +593,9 @@ void HiddenOfficialDownloadsRemainAvailable(const std::filesystem::path& base) {
     refreshed.videoCatalogLoaded = true;
     Expect(cache.Save(refreshed).ok, "refresh official listing alongside existing downloads");
     Library restored(root.u8string());
-    Expect(restored.Load().ok && restored.Items().size() == 4,
-        "all four hidden official downloads survive library reload");
-    for (std::size_t index = 2; index < 6; ++index) {
+    Expect(restored.Load().ok && restored.Items().size() == hiddenEnd - 2,
+        "all hidden official downloads survive library reload");
+    for (std::size_t index = 2; index < hiddenEnd; ++index) {
         const auto& item = parsed.items[index];
         Expect(restored.Find(item.id).has_value() &&
             FileText(root / "media" / (item.id + ".apk")) == "LUMEWP02fixture",
@@ -536,6 +618,8 @@ int main() {
     LibraryReplacementCleansOldFile(base);
     LibraryBackupRecovery(base);
     CatalogCacheLifecycle(base);
+    LargeCatalogRoundTrip(base);
+    CatalogSliceRoundTrip(base);
     CatalogPresentationRoundTrip(base);
     OfficialCatalogCachePolicy(base);
     HiddenOfficialDownloadsRemainAvailable(base);

@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/windows/display_monitors.h"
+#include "platform/windows/dynamic_island/island_widget_styles.h"
 #include "core/dynamic_island/island_model.h"
 #include "core/dynamic_island/compact_widgets.h"
 #include "core/dynamic_island/expanded_widgets.h"
@@ -13,6 +14,7 @@
 #include <optional>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lume::platform::windows {
@@ -52,8 +54,6 @@ struct IslandNotification {
 };
 enum class IslandSize { Small, Standard, Large };
 enum class IslandShape { Standard, Capsule };
-enum class IslandClockStyle { Simple, Progress, Digital, Date, Flip, Pixel };
-enum class IslandCalendarStyle { Default, ChineseAlmanac };
 enum class IslandCountdownStyle { Standard, Violet };
 // Active to-do reminders and the full notification history have separate views.
 enum class IslandPage { Music, Reminder, Clipboard, Files, History };
@@ -101,12 +101,14 @@ struct IslandDisplay {
     IslandAnimationSpeed animationSpeed = IslandAnimationSpeed::Normal;
     IslandBounce bounce = IslandBounce::Normal;
     bool autoHide = true;        // Idle: tuck against the screen top, leaving a sliver to hover.
+    bool compactPlayback = false; // Temporarily show playing media instead of compact readouts.
     bool autoPopupEnabled = true;  // Surface playback changes and external clipboard copies.
     IslandSize size = IslandSize::Standard;
     IslandMaterial material = IslandMaterial::None;
     IslandShape shape = IslandShape::Capsule;
     IslandClockStyle clockStyle = IslandClockStyle::Simple;
     IslandCalendarStyle calendarStyle = IslandCalendarStyle::Default;
+    IslandMusicStyle musicStyle = IslandMusicStyle::Standard;
     int countdownDate = 0;       // Days since 1970-01-01; zero means unset.
     bool countdownCountUp = false;
     std::string countdownTitle;
@@ -122,14 +124,26 @@ struct IslandDisplay {
     unsigned countdownBackgroundAlpha = 255;
     unsigned countdownSolidAlpha = 255;
     std::wstring screenIdentity; // Explicit screen choices survive Windows renumbering.
+    // These are independent of the original three desktop size presets.
+    IslandSize expandedSize = IslandSize::Standard;
+    unsigned topOffsetDip = 0;   // Additional distance from the ordinary anchor, 0..120 DIP.
+    unsigned scalePercent = 100; // Whole island, 70..150%.
+    bool lightOutline = false;
+    bool compactCanvas = false; // Host policy, not a user preference.
+    bool compactWidgetsOnly = false; // Empty compact layouts omit media; one readout is centered.
+    bool offersAcrylic = true;  // Keep the island menu in sync with the host's material choices.
 };
 inline bool operator==(const IslandDisplay& a, const IslandDisplay& b) {
     return a.expandedWidgets==b.expandedWidgets&&a.screen==b.screen&&a.screenIdentity==b.screenIdentity&&
+           a.expandedSize==b.expandedSize&&a.topOffsetDip==b.topOffsetDip&&
+           a.scalePercent==b.scalePercent&&a.lightOutline==b.lightOutline&&a.compactCanvas==b.compactCanvas&&
+           a.compactWidgetsOnly==b.compactWidgetsOnly&&a.compactPlayback==b.compactPlayback&&
+           a.offersAcrylic==b.offersAcrylic&&
            a.leftWidget==b.leftWidget&&a.rightWidget==b.rightWidget&&a.hideFullscreen == b.hideFullscreen && a.topmost == b.topmost &&
            a.hoverExpand == b.hoverExpand && a.hoverDelayMs == b.hoverDelayMs &&
            a.animationSpeed == b.animationSpeed && a.bounce == b.bounce && a.size == b.size && a.material == b.material &&
            a.autoHide == b.autoHide && a.autoPopupEnabled == b.autoPopupEnabled &&
-           a.shape == b.shape && a.clockStyle == b.clockStyle && a.calendarStyle == b.calendarStyle &&
+           a.shape == b.shape && a.clockStyle == b.clockStyle && a.calendarStyle == b.calendarStyle && a.musicStyle == b.musicStyle &&
            a.countdownDate == b.countdownDate && a.countdownTitle == b.countdownTitle &&
            a.countdownCountUp == b.countdownCountUp &&
            a.countdownReminder == b.countdownReminder && a.countdownStyle == b.countdownStyle &&
@@ -138,6 +152,13 @@ inline bool operator==(const IslandDisplay& a, const IslandDisplay& b) {
            a.countdownBackgroundAlpha == b.countdownBackgroundAlpha && a.countdownSolidAlpha == b.countdownSolidAlpha;
 }
 inline bool operator!=(const IslandDisplay& a, const IslandDisplay& b) { return !(a == b); }
+inline bool ExpandedIslandWeather(const IslandDisplay& display) {
+    using W=dynamic_island::ExpandedWidget;
+    return (dynamic_island::HasExpandedWidget(display.expandedWidgets,W::CalendarWeather) &&
+             !DesktopCalendarStyle(display.calendarStyle)) ||
+           (dynamic_island::HasExpandedWidget(display.expandedWidgets,W::Clock) &&
+             display.clockStyle==IslandClockStyle::Gradient);
+}
 struct IslandPreviewFrame {
     WidgetBitmap pixels;
     unsigned width=0,height=0;
@@ -147,6 +168,7 @@ struct IslandPreviewFrame {
     bool animating=false;
     std::uint32_t accent=0;
 };
+enum class IslandPreviewMode { Animated, Snapshot };
 
 // UI-thread window. Owns only drawing, input and short-lived animation timers.
 // It never activates, hooks the mouse only while expanded (to collapse on an
@@ -158,7 +180,8 @@ class IslandWindow final {
 public:
     using Act = std::function<void(dynamic_island::Action)>;
     using EditWidget = std::function<void(dynamic_island::ExpandedWidget,HWND)>;
-    IslandWindow(HINSTANCE, Act, std::function<bool()> notificationAllowed = {}, EditWidget = {});
+    using Seek = std::function<bool(std::uint64_t, std::string_view, double)>;
+    IslandWindow(HINSTANCE, Act, std::function<bool()> notificationAllowed = {}, EditWidget = {}, Seek = {});
     ~IslandWindow();
     void SetToolsData(std::shared_ptr<IslandToolsData>);
     // The session shares a single newest-first snapshot with all displays.
@@ -186,6 +209,7 @@ public:
     // Briefly appears above ordinary applications, without activation or a
     // permanent layering change. Returns false while notifications are blocked.
     bool ShowNotification(const IslandNotification&);
+    bool RefreshNotification(const std::string& id, const std::wstring& title, const std::wstring& body);
     // Clears both visible and queued notification content immediately.
     void ClearNotifications();
     // Repaints after the shared todo store changed.
@@ -199,7 +223,10 @@ public:
     // Copy the actual composed foreground for rendering verification.
     WidgetBitmap Frame() const;
     // Same drawing code, isolated canvas: no HWND, timers, hooks or live state changes.
-    IslandPreviewFrame Preview(const IslandDisplay&,bool expanded,float advanceSeconds=0);
+    // Snapshot renders only the configured components, without keeping a
+    // preview canvas alive or waking the desktop performance sampler.
+    IslandPreviewFrame Preview(const IslandDisplay&,bool expanded,float advanceSeconds=0,
+                               IslandPreviewMode mode=IslandPreviewMode::Animated);
     void ReleasePreview();
     // Latest sample used by the compact widgets.
     std::optional<performance::Snapshot> PerformanceReading() const;

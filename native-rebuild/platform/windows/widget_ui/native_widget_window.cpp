@@ -7,6 +7,7 @@
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/widget_ui/widget_placement.h"
 #include "platform/windows/widget_ui/layered_surface.h"
+#include "platform/windows/organizer/organizer_icon_protocol.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <objidl.h>
@@ -123,7 +124,7 @@ struct NativeWidgetWindow::State {
         stopping=true;PublishVisibility();moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
         if(window){auto old=window;window=nullptr;if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);}
         if(display){RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
-        surface.Release();displaySurface.Release();canvas.reset();bitmap={};hitBitmap={};hover=false;pressed=false;stopping=false;
+        surface.Release();displaySurface.Release();canvas.reset();hover=false;pressed=false;stopping=false;
     }
     // The click-through window that shows a hitShape widget's frames. It is
     // not owned (an owned window would stay above the widget): the desktop
@@ -184,6 +185,10 @@ struct NativeWidgetWindow::State {
         else if(!ports.bottom&&!display)canvas->Rounded(pane,radius,0xffffff,!prefs.transparent&&!ports.glass&&ports.hoverPane&&(hover||pressed)?.08f:1.f/255);
         const bool clipped=reveal&&canvas->PushClip(pane);
         if(clipped)canvas->Offset(pane.x,pane.y);
+        if(ports.panels)for(const auto& panel:ports.panels(w,h)){
+            const float controlRadius=panel.radius<0?std::min(panel.width,panel.height)/2:panel.radius;
+            canvas->ControlBackground({panel.x,panel.y,panel.width,panel.height},controlRadius);
+        }
         if(ports.draw)ports.draw(*canvas,w,h);
         if(clipped){canvas->Offset(0,0);canvas->PopClip();}
         if(ports.showCloseButton&&(hover||pressed)){
@@ -199,9 +204,8 @@ struct NativeWidgetWindow::State {
         if(edges&widget_snap::Right)canvas->Line(w-1,inset,w-1,h-inset,0x0a84ff,.9f,2);
         if(edges&widget_snap::Top)canvas->Line(inset,1,w-inset,1,0x0a84ff,.9f,2);
         if(edges&widget_snap::Bottom)canvas->Line(inset,h-1,w-inset,h-1,0x0a84ff,.9f,2);
-        if(!canvas->Finish(bitmap))return false;
         if(display)return PaintSplit(w,h);
-        const bool ok=surface.Present(window,bitmap);
+        const bool ok=canvas->Finish(surface)&&surface.PresentFrame(window);
         if(ok)UpdateMaterial();
         return ok;
     }
@@ -210,14 +214,15 @@ struct NativeWidgetWindow::State {
     // redrawn when the layout changes rather than with every frame.
     bool PaintSplit(float w,float h){
         RECT r{};GetWindowRect(window,&r);const POINT at{r.left,r.top};
-        if(!displaySurface.Present(display,bitmap,&at))return false;
+        if(!canvas->Finish(displaySurface)||!displaySurface.PresentFrame(display,&at))return false;
         if(hitDirty){
             if(!canvas->Begin(w,h,dpi))return false;
             for(const auto& rect:ports.hitShape(w,h))canvas->Rounded(rect,0,0xffffff,1.f/255);
-            if(!canvas->Finish(hitBitmap)||!surface.Present(window,hitBitmap))return false;
+            if(!canvas->Finish(surface)||!surface.PresentFrame(window))return false;
             hitDirty=false;
         }
         SyncDisplay();
+        if(ports.glass)UpdateMaterial();
         return true;
     }
     void UpdateMaterial(){
@@ -240,11 +245,6 @@ struct NativeWidgetWindow::State {
         p.pressed=pressed;
         // Away from the pane the highlight rests at the material's top-left key.
         if(!inside&&!p.pressed){p.contactX=-.62f;p.contactY=-.85f;}
-        if(ports.panels){
-            const auto panels=ports.panels(Width(),Height());
-            p.panelCount=static_cast<std::uint32_t>(std::min<std::size_t>(panels.size(),8));
-            std::copy_n(panels.begin(),p.panelCount,p.panels);
-        }
         if(material.State()==WidgetMaterialState::Detached)material.Attach(p);else material.Update(p);
     }
     LRESULT Hit(LPARAM pos)const{
@@ -349,6 +349,7 @@ struct NativeWidgetWindow::State {
                 case WM_LBUTTONDOWN:case WM_LBUTTONDBLCLK:case WM_SETFOCUS:case WM_KILLFOCUS:
                 case WM_MOUSEMOVE:case WM_MOUSEHOVER:case WM_MOUSELEAVE:case WM_LBUTTONUP:case WM_CAPTURECHANGED:case WM_SETCURSOR:
                 case WM_DROPFILES:case WM_COMMAND:case WM_CONTEXTMENU:case WM_GETMINMAXINFO:case WM_CTLCOLOREDIT:
+                case organizer_icon_ipc::ContextMenuFinishedMessage:
                     if(const auto result=s->ports.event(hwnd,message,w,l))return *result;
                     break;
             }
@@ -357,11 +358,12 @@ struct NativeWidgetWindow::State {
             case WM_ERASEBKGND:return 1;
             case WM_PAINT:{PAINTSTRUCT paint{};BeginPaint(hwnd,&paint);EndPaint(hwnd,&paint);return 0;}
             case WM_PRINTCLIENT:{
-                if(!s->bitmap.pixels.empty()){
-                    const auto& frame=s->bitmap;BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-                    info.bmiHeader.biWidth=static_cast<LONG>(frame.width);info.bmiHeader.biHeight=-static_cast<LONG>(frame.height);
+                const auto& frame=s->display?s->displaySurface:s->surface;
+                if(frame.Pixels()){
+                    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+                    info.bmiHeader.biWidth=static_cast<LONG>(frame.Width());info.bmiHeader.biHeight=-static_cast<LONG>(frame.Height());
                     info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-                    SetDIBitsToDevice(reinterpret_cast<HDC>(w),0,0,frame.width,frame.height,0,0,0,frame.height,frame.pixels.data(),&info,DIB_RGB_COLORS);
+                    SetDIBitsToDevice(reinterpret_cast<HDC>(w),0,0,frame.Width(),frame.Height(),0,0,0,frame.Height(),frame.Pixels(),&info,DIB_RGB_COLORS);
                 }return 0;
             }
             case WM_NCHITTEST:return s->Hit(l);
@@ -475,12 +477,12 @@ struct NativeWidgetWindow::State {
         return DefWindowProcW(hwnd,message,w,l);
     }
     HINSTANCE instance;std::wstring title;widget::Limits limits;WidgetWindowPorts ports;widget::Preferences prefs;
-    HWND window=nullptr;unsigned dpi=96;std::unique_ptr<WidgetCanvas> canvas;WidgetBitmap bitmap;WidgetMaterialRuntime material;
+    HWND window=nullptr;unsigned dpi=96;std::unique_ptr<WidgetCanvas> canvas;WidgetMaterialRuntime material;
     WidgetSnapController snap;unsigned remoteEdges=0;HWND remoteSource=nullptr;
     RECT moveOrigin{};POINT moveCursor{};bool moveAnchored=false,interacting=false;
     LayeredSurface surface;
     // hitShape widgets only: the display window, its surface and the hit mask.
-    HWND display=nullptr;LayeredSurface displaySurface;WidgetBitmap hitBitmap;bool hitDirty=true;
+    HWND display=nullptr;LayeredSurface displaySurface;bool hitDirty=true;
     bool configuring=false,stopping=false,hover=false,closeHover=false,pressed=false,menu=false,resizing=false;
     bool placementFailed=false;
     bool visibilityKnown=false,contentVisible=false;

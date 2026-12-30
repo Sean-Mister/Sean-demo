@@ -3,6 +3,7 @@
 namespace lume::settings {
 
 SettingsSnapshot ConfigMigrator::Migrate(SettingsSnapshot value) {
+    const auto sourceVersion = value.schemaVersion;
     if (value.schemaVersion == 0) value.schemaVersion = 1;
     if (!clock::ValidStyle(value.clock.style)) {
         value.clock.style = "welfare";
@@ -12,6 +13,14 @@ SettingsSnapshot ConfigMigrator::Migrate(SettingsSnapshot value) {
         if (!clock::ValidAppearance(value.clock.profiles[i])) value.clock.profiles[i] = defaults[i];
         if (!clock::ValidMaterial(static_cast<clock::Style>(i), value.clock.profiles[i].material))
             value.clock.profiles[i].material = defaults[i].material;
+    }
+    if (sourceVersion < 4) {
+        for (auto& profile : value.clock.profiles) {
+            profile.scale = 100;
+            profile.width = 0;
+            profile.height = 0;
+            profile.legacySize = false;
+        }
     }
     for (auto& widget : value.widgets) {
         if (widget.width < 1) widget.width = 320;

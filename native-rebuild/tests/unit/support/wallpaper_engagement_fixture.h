@@ -12,12 +12,18 @@ public:
     unsigned wallpaperStatus = 200;
     std::optional<Json> statsOverride;
     bool unsafeTicket = false;
-    bool unlimitedMember = false;
+    bool lifetimeVip = false;
+    std::string ticketLocation;
     std::atomic<bool> holdGrant{false};
     std::atomic<unsigned> grantRequests{0};
     HttpResponse Send(const HttpRequest& request, const Cancellation& cancel) override {
         if (request.url.find("https://account.lumedesktop.com/api/wallpapers/") != 0) {
             auto response = auth.Send(request, cancel);
+            if (request.target == Target::ProfileRead && response.status == 200 && lifetimeVip) {
+                auto reply = StrictJson(response.body);
+                reply["data"]["properties"].erase("lume_vip_expires_at");
+                response.body = reply.dump();
+            }
             if (request.target == Target::Token && response.status == 200 &&
                 request.body.find("grant_type=refresh_token") != std::string::npos && holdRefreshResponse) {
                 // The server has consumed the old token; cancellation must not lose this response.
@@ -65,12 +71,11 @@ public:
         if (request.url.find("/grant") != request.url.npos) {
             const auto device = request.headers.find("x-lume-device-id");
             const auto deviceId = device == request.headers.end() ? std::string{} : device->second;
-            // Exercise the production contract: a guest device gets ten in total,
-            // an account ten a day of its own (guest use does not count), and
-            // the server's unlimited allowlist bypasses the member ceiling.
+            // Simulate a legacy service so the client's local ceilings can be
+            // tested independently of the server's current lower free quota.
             const bool member = !request.bearer.empty();
             auto& used = member ? memberGrants[request.bearer] : deviceGrants[deviceId];
-            if ((member ? !unlimitedMember && used >= MemberWallpaperDailyLimit : used >= GuestWallpaperTotalLimit))
+            if (!member && used >= GuestWallpaperTotalLimit)
                 return {429, "{}", "application/json"};
             ++used;
             ticketId = StrictJson(request.body).at("id").get<std::string>();
@@ -80,9 +85,14 @@ public:
         }
         ++ticketRequests;
         ++downloads[ticketId];
-        return {302, "", ""};
+        return {302, {}, {}, 0, ticketLocation};
     }
     std::vector<HttpRequest> Calls() { std::lock_guard lock(mutex); return calls; }
+    void SetLikeForTest(std::string id, std::string principal, bool liked) {
+        std::lock_guard lock(mutex);
+        if (liked) likes[std::move(id)].insert(std::move(principal));
+        else likes[id].erase(principal);
+    }
 private:
     Json Stats(const std::string& id, const std::string& principal) {
         return {{"ok", true}, {"likes", likes[id].size()}, {"downloads", downloads[id]},

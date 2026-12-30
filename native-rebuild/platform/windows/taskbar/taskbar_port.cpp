@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_port.h"
+#include "platform/windows/widget_ui/window_composition.h"
 #include "platform/windows/taskbar/taskbar_core_process.h"
 #include "platform/windows/taskbar/taskbar_frameworks.h"
 #include "platform/windows/taskbar/taskbar_visibility.h"
@@ -17,9 +18,9 @@ template<class T> T Function(HMODULE module, const char* name) {
     T result = nullptr; static_assert(sizeof(result) == sizeof(address));
     std::memcpy(&result, &address, sizeof(result)); return result;
 }
-struct Accent { DWORD state, flags, color, animation; };
-struct Attribute { int attribute; void* data; SIZE_T bytes; };
-using Composition = BOOL (WINAPI*)(HWND, Attribute*);
+using Accent = window_composition::Accent;
+using Attribute = window_composition::Attribute;
+using Composition = window_composition::Function;
 std::uint64_t Created(HANDLE process) {
     FILETIME birth{}, exit{}, kernel{}, user{};
     if (!GetProcessTimes(process, &birth, &exit, &kernel, &user)) return 0;
@@ -116,8 +117,8 @@ struct WindowsTaskbarPort::Impl {
         if (transparency) {
             if (!core->HasProcess() && Conflict()) return fail(Error::Conflict);
             if (mode == taskbar::Mode::Classic) {
-                get = Function<Composition>(GetModuleHandleW(L"user32.dll"), "GetWindowCompositionAttribute");
-                set = Function<Composition>(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+                get = window_composition::Getter();
+                set = window_composition::Setter();
                 if (!get || !set) return fail(Error::Unsupported);
             } else {
                 std::filesystem::path executable;
@@ -152,10 +153,21 @@ WindowsTaskbarPort::~WindowsTaskbarPort() = default;
 Error WindowsTaskbarPort::Acquire(bool transparency, taskbar::Mode& mode) { return impl_->Acquire(transparency, mode); }
 void WindowsTaskbarPort::Release() { impl_->Release(); }
 Error WindowsTaskbarPort::ReadAutoHide(bool& value) {
+    taskbar::Appearance owner;
+    return ReadAutoHide(value, owner);
+}
+Error WindowsTaskbarPort::ReadAutoHide(bool& value, taskbar::Appearance& owner) {
     const auto window = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (!window) return Error::ReadAutoHide;
+    taskbar::Appearance identity;
+    if (!window || !Identity(window, identity)) return Error::ReadAutoHide;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
-    value = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
+    const bool current = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    if (FindWindowW(L"Shell_TrayWnd", nullptr) != window || process != identity.process)
+        return Error::ReadAutoHide;
+    value = current;
+    owner = identity;
     return Error::None;
 }
 Error WindowsTaskbarPort::SetAutoHide(bool value) {
@@ -262,7 +274,7 @@ Error WindowsTaskbarPort::MakeTransparent(const taskbar::Appearance& target) {
 taskbar::RestoreResult WindowsTaskbarPort::RestoreAppearance(const taskbar::Appearance& original) {
     if (!impl_->paths.allowSystemEffects || !impl_->ownership) return taskbar::RestoreResult::Failed;
     if (!Current(original)) return taskbar::RestoreResult::Gone;
-    if (!impl_->set) impl_->set = Function<Composition>(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+    if (!impl_->set) impl_->set = window_composition::Setter();
     Accent accent{original.accent, original.flags, original.color, original.animation};
     Attribute attribute{19, &accent, sizeof(accent)};
     return impl_->set && impl_->set(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(original.window)), &attribute)

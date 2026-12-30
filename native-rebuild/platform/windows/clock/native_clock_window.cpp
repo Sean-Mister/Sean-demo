@@ -2,7 +2,6 @@
 #include "platform/windows/widget_ui/widget_corner.h"
 #include "platform/windows/clock/clock_window_bounds.h"
 #include "platform/windows/clock/clock_renderer.h"
-#include "platform/windows/material/acrylic_foreground.h"
 #include "platform/windows/widget_ui/StdAfx.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/widget_ui/LumeWidgetColorPicker.h"
@@ -21,10 +20,19 @@ constexpr wchar_t kClass[]=L"LumeNativeDesktopClock";
 constexpr UINT_PTR kRefreshTimer=1;
 constexpr UINT_PTR kSnapTimer=2;
 constexpr UINT_PTR kDragSnapTimer=3;
+constexpr UINT_PTR kFlipTimer=4;
 constexpr UINT kRefreshDpi=WM_APP+0x471;
 // HWND_BOTTOM alone can put the clock behind Explorer's opaque desktop host.
 // Insert immediately above that host, below ordinary application windows.
 void ShowAtDesktopLevel(HWND window) { desktop_level::Place(window,true); }
+bool AlignToMonitor(HWND window, clock::PositionMode mode, SIZE size, POINT& position) {
+    MONITORINFO info{sizeof(info)};
+    if(!GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&info)) return false;
+    const auto& work=info.rcWork;
+    position.x=work.left+(work.right-work.left-size.cx)/2;
+    if(mode==clock::PositionMode::Center) position.y=work.top+(work.bottom-work.top-size.cy)/2;
+    return true;
+}
 HCURSOR ResizeCursor(unsigned edges) {
     using namespace widget_snap;
     if(edges==(Top|Left) || edges==(Bottom|Right)) return LoadCursorW(nullptr,IDC_SIZENWSE);
@@ -95,6 +103,7 @@ void NativeClockWindow::Stop() {
         KillTimer(closing,kRefreshTimer);
         KillTimer(closing,kSnapTimer);
         KillTimer(closing,kDragSnapTimer);
+        KillTimer(closing,kFlipTimer);
         dragging_=false;resize_.reset();
         if(GetCapture()==closing) ReleaseCapture();
         material_.Detach();
@@ -102,8 +111,6 @@ void NativeClockWindow::Stop() {
         window_=nullptr;
     }
     renderer_.reset();
-    acrylicCanvas_.reset();
-    acrylicBackground_ = {};
     snapEdges_=0;snapSource_=nullptr;
     suspended_=false;
 }
@@ -116,10 +123,8 @@ void NativeClockWindow::Suspend() {
     dragging_=false;resize_.reset();if(GetCapture()==window_)ReleaseCapture();
     ClearSnapGuides();widget_snap::SetEdges(window_,0);
     suspended_=true;
-    ForgetAcrylicWindow(window_);
-    acrylicCanvas_.reset();
-    acrylicBackground_ = {};
     KillTimer(window_,kRefreshTimer);
+    KillTimer(window_,kFlipTimer);
     window_layer::WantHidden(window_);
     ShowWindow(window_,SW_HIDE);
     material_.Detach();
@@ -163,31 +168,28 @@ POINT NativeClockWindow::Constrain(POINT position,SIZE size) const {
 }
 
 bool NativeClockWindow::Paint() {
+    if(renderer_)renderer_->SetWeather(weather_);
     if(!window_ || !renderer_ || suspended_) return false;
     SYSTEMTIME time{}; GetLocalTime(&time);
     ClockBitmap bitmap;
     const auto look=resize_ ? resize_->preview : appearance_;
-    const bool acrylic=look.material==clock::kMaterialAcrylic;
     renderer_->SetGlassScope(glassScope_);
     if(!renderer_->Render(style_,look,time,dpi_,bitmap,true)) return false;
+    if(renderer_->Animating())SetTimer(window_,kFlipTimer,16,nullptr);
+    else KillTimer(window_,kFlipTimer);
     const auto guides=snapEdges_|dragSnap_.Edges();
     widget_snap::DrawBitmapEdges(bitmap.pixels,bitmap.width,bitmap.height,guides,static_cast<unsigned>(std::max(1,MulDiv(2,static_cast<int>(dpi_),96))));
     widget_snap::SetEdges(window_,guides);
     SIZE size{static_cast<LONG>(bitmap.width),static_cast<LONG>(bitmap.height)};
-    POINT position=Constrain({look.x-bitmap.originX,look.y-bitmap.originY},size);
+    POINT position{look.x-bitmap.originX,look.y-bitmap.originY};
     if(resize_) {
         const auto& start=resize_->startBounds;
         position=Constrain({resize_->edges&widget_snap::Left ? start.right-size.cx : start.left,
                             resize_->edges&widget_snap::Top ? start.bottom-size.cy : start.top},size);
     } else if(dragging_) { RECT bounds{}; GetWindowRect(window_,&bounds); position={bounds.left,bounds.top}; }
-    if(acrylic) {
-        if(!acrylicCanvas_) acrylicCanvas_=std::make_unique<WidgetCanvas>();
-        BlendAcrylicBehind(*acrylicCanvas_,acrylicBackground_,bitmap.pixels,bitmap.width,bitmap.height,
-            dpi_,window_,glassScope_,bitmap.cornerRadius,&position);
-    } else if(acrylicCanvas_) {
-        ForgetAcrylicWindow(window_);
-        acrylicCanvas_.reset();
-        acrylicBackground_ = {};
+    else {
+        if(look.positionMode!=clock::PositionMode::Custom) AlignToMonitor(window_,look.positionMode,size,position);
+        position=Constrain(position,size);
     }
     BITMAPINFO info{}; info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth=size.cx; info.bmiHeader.biHeight=-size.cy;
@@ -292,7 +294,7 @@ void NativeClockWindow::EndResize(bool accept) {
 }
 
 void NativeClockWindow::UpdateMaterial(float cornerRadius) {
-    if(appearance_.material==clock::kMaterialNone || appearance_.material==clock::kMaterialAcrylic) {
+    if(appearance_.material==clock::kMaterialNone||appearance_.material==clock::kMaterialSolid) {
         if(material_.State()!=WidgetMaterialState::Detached) material_.Detach();
         return;
     }
@@ -322,24 +324,27 @@ void NativeClockWindow::Dispatch(clock::Action action) {
     if(handler) handler(action);
 }
 
-void NativeClockWindow::Center() {
-    const POINT current{appearance_.x,appearance_.y};
-    const HMONITOR monitor=window_ ? MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST) : MonitorFromPoint(current,MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{}; info.cbSize=sizeof(info);
-    if(!GetMonitorInfoW(monitor,&info)) return;
-    const POINT position=Constrain({info.rcWork.left+(info.rcWork.right-info.rcWork.left-size_.cx)/2,
-                                  info.rcWork.top+(info.rcWork.bottom-info.rcWork.top-size_.cy)/2},size_);
-    Dispatch({clock::ActionType::Position,static_cast<int>(std::clamp(position.x+contentOffset_.x,-32768L,32767L)),
-              static_cast<int>(std::clamp(position.y+contentOffset_.y,-32768L,32767L))});
+POINT NativeClockWindow::CurrentPosition() const {
+    RECT bounds{};
+    if(appearance_.positionMode!=clock::PositionMode::Custom && IsRunning() && GetWindowRect(window_,&bounds))
+        return {std::clamp(bounds.left+contentOffset_.x,-32768L,32767L),
+                std::clamp(bounds.top+contentOffset_.y,-32768L,32767L)};
+    return {appearance_.x,appearance_.y};
 }
 
-void NativeClockWindow::CenterHorizontally() {
-    const POINT current{appearance_.x,appearance_.y};
-    const HMONITOR monitor=window_ ? MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST) : MonitorFromPoint(current,MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{}; info.cbSize=sizeof(info);
-    if(!GetMonitorInfoW(monitor,&info)) return;
-    const LONG x=info.rcWork.left+(info.rcWork.right-info.rcWork.left-size_.cx)/2+contentOffset_.x;
-    Dispatch({clock::ActionType::Position,static_cast<int>(std::clamp(x,-32768L,32767L)),appearance_.y});
+void NativeClockWindow::Center() { Align(clock::PositionMode::Center); }
+void NativeClockWindow::CenterHorizontally() { Align(clock::PositionMode::Horizontal); }
+
+void NativeClockWindow::Align(clock::PositionMode mode) {
+    auto position=CurrentPosition();
+    position.y-=contentOffset_.y;
+    if(!AlignToMonitor(window_,mode,size_,position)) return;
+    position=Constrain(position,size_);
+    clock::Action action{clock::ActionType::Position,
+        static_cast<int>(std::clamp(position.x+contentOffset_.x,-32768L,32767L)),
+        static_cast<int>(std::clamp(position.y+contentOffset_.y,-32768L,32767L))};
+    action.positionMode=mode;
+    Dispatch(action);
 }
 
 void NativeClockWindow::ShowMenu(POINT position) {
@@ -349,16 +354,42 @@ void NativeClockWindow::ShowMenu(POINT position) {
     menuOpen_=true;
     const auto alive=alive_;
     const HWND owner=window_;
-    const UINT command=LumeWidgetMenu::Show(owner,position,appearance_.x,appearance_.y,
+    const auto current=CurrentPosition();
+    std::vector<LumeWidgetMenu::Entry> extra;
+    if(style_==clock::Style::Flip) {
+        using R=LumeWidgetMenu::Role;
+        extra={
+            {L"显示日期",LumeWidgetMenu::ClockDateCommand,R::Action,appearance_.showDate},
+            {L"时间格式",0,R::Action,false,true,{
+                {L"12小时制",LumeWidgetMenu::Clock12HourCommand,R::Action,appearance_.twelveHour},
+                {L"24小时制",LumeWidgetMenu::Clock24HourCommand,R::Action,!appearance_.twelveHour}}},
+            {L"翻页动画",LumeWidgetMenu::ClockFlipCommand,R::Action,appearance_.animateFlip},
+            {L"显示网格线",LumeWidgetMenu::ClockGridCommand,R::Action,appearance_.grid},
+            {L"强调色",LumeWidgetMenu::ClockAccentCommand,R::Action,false,true,{},static_cast<unsigned>(appearance_.accent)},
+            {L"组件大小",0,R::Size}
+        };
+    }
+    if(style_==clock::Style::DayProgress||style_==clock::Style::Orbit)
+        extra.push_back({L"强调色",LumeWidgetMenu::ClockAccentCommand,LumeWidgetMenu::Role::Action,false,true,{},static_cast<unsigned>(appearance_.accent)});
+    if(appearance_.material==clock::kMaterialSolid)
+        extra.push_back({L"背景基础色",LumeWidgetMenu::ClockPanelColorCommand,LumeWidgetMenu::Role::Action,false,true,{},static_cast<unsigned>(appearance_.panelColor)});
+    const UINT command=LumeWidgetMenu::Show(owner,position,current.x,current.y,
                                           clock::CurrentScalePercent(appearance_,style_),
-                                          appearance_.locked,static_cast<int>(style_),appearance_.material,true);
+                                          appearance_.locked,static_cast<int>(style_),appearance_.material,false,
+                                          static_cast<unsigned>(appearance_.color) & 0xffffffu,
+                                          static_cast<int>(appearance_.positionMode),extra);
     if(!*alive) return;
     if(window_!=owner || !IsWindow(owner)) { menuOpen_=false; return; }
     clock::Action action{};
     bool accepted=true;
-    if(command>=15 && command<15+clock::kStyleCount) action={clock::ActionType::SelectStyle,static_cast<int>(command)-15};
+    if(command==LumeWidgetMenu::ClockDateCommand)action={clock::ActionType::ShowDate,!appearance_.showDate};
+    else if(command==LumeWidgetMenu::Clock12HourCommand||command==LumeWidgetMenu::Clock24HourCommand)
+        action={clock::ActionType::TwelveHour,command==LumeWidgetMenu::Clock12HourCommand};
+    else if(command==LumeWidgetMenu::ClockFlipCommand)action={clock::ActionType::AnimateFlip,!appearance_.animateFlip};
+    else if(command==LumeWidgetMenu::ClockGridCommand)action={clock::ActionType::Grid,!appearance_.grid};
+    else if(command==LumeWidgetMenu::ClockSolidCommand)action={clock::ActionType::Material,clock::kMaterialSolid};
+    else if(command>=15 && command<15+clock::kStyleCount) action={clock::ActionType::SelectStyle,static_cast<int>(command)-15};
     else if(command>=7 && command<=9) action={clock::ActionType::Material,static_cast<int>(command)-7};
-    else if(command==LumeWidgetMenu::AcrylicCommand) action={clock::ActionType::Material,clock::kMaterialAcrylic};
     else if(command>=IDM_LUME_WIDGET_SIZE_FIRST && command<=IDM_LUME_WIDGET_SIZE_LAST)
         action={clock::ActionType::Scale,50+(static_cast<int>(command)-IDM_LUME_WIDGET_SIZE_FIRST)*10};
     else if(command==LumeWidgetMenu::CreateCommand) action={clock::ActionType::Create};
@@ -366,14 +397,18 @@ void NativeClockWindow::ShowMenu(POINT position) {
     else if(command==IDM_LUME_WIDGET_LOCK) action={clock::ActionType::Lock,appearance_.locked ? 0 : 1};
     else if(command==11) action={clock::ActionType::OpenSettings};
     else if(command==IDM_LUME_WIDGET_POSITION) {
-        int x=appearance_.x,y=appearance_.y;
+        int x=current.x,y=current.y;
         accepted=LumeWidgetPositionEditor::Show(owner,x,y);
         action={clock::ActionType::Position,x,y};
-    } else if(command==IDM_LUME_WIDGET_COLOR) {
-        LumeWidgetColor color{static_cast<BYTE>((appearance_.color>>16)&255),static_cast<BYTE>((appearance_.color>>8)&255),
-                              static_cast<BYTE>(appearance_.color&255),static_cast<BYTE>(appearance_.alpha)};
-        accepted=LumeWidgetColorPicker::Show(owner,color);
-        action={clock::ActionType::Color,(color.red<<16)|(color.green<<8)|color.blue,color.alpha};
+    } else if(command==IDM_LUME_WIDGET_COLOR||command==LumeWidgetMenu::ClockAccentCommand||command==LumeWidgetMenu::ClockPanelColorCommand) {
+        const bool accent=command==LumeWidgetMenu::ClockAccentCommand;
+        const bool panel=command==LumeWidgetMenu::ClockPanelColorCommand;
+        const int rgb=panel?appearance_.panelColor:accent?appearance_.accent:appearance_.color;
+        const int background=clock::DefaultProfiles()[clock::Index(style_)].panelColor;
+        LumeWidgetColor color{static_cast<BYTE>((rgb>>16)&255),static_cast<BYTE>((rgb>>8)&255),
+                              static_cast<BYTE>(rgb&255),static_cast<BYTE>(panel?appearance_.panelAlpha:accent?appearance_.accentAlpha:appearance_.alpha)};
+        accepted=LumeWidgetColorPicker::Show(owner,color,panel?RGB((background>>16)&255,(background>>8)&255,background&255):RGB(255,255,255));
+        action={panel?clock::ActionType::PanelColor:accent?clock::ActionType::Accent:clock::ActionType::Color,(color.red<<16)|(color.green<<8)|color.blue,color.alpha};
     } else if(command==IDM_LUME_WIDGET_CENTER) {
         menuOpen_=false; Center(); return;
     } else if(command==IDM_LUME_WIDGET_CENTER_HORIZONTAL) {
@@ -418,19 +453,13 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
     case WM_MOUSEACTIVATE: desktop_level::Select(window);return MA_ACTIVATE;
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
+        if(wparam==kFlipTimer){self->Paint();return 0;}
         if(wparam==kDragSnapTimer){KillTimer(window,kDragSnapTimer);self->dragSnap_.Clear();self->Paint();return 0;}
         if(wparam==kSnapTimer){KillTimer(window,kSnapTimer);self->snapEdges_=0;self->snapSource_=nullptr;self->Paint();return 0;}
         if(wparam==kRefreshTimer) { KillTimer(window,kRefreshTimer); self->Paint(); self->ArmRefreshTimer(); }
         return 0;
     case WM_TIMECHANGE: self->Paint(); self->ArmRefreshTimer(); return 0;
     case LumeMaterialStatusChangedMessage: self->Paint(); return 0;
-    case LumeAcrylicChangedMessage:
-        if(self->appearance_.material==clock::kMaterialAcrylic) self->Paint();
-        return 0;
-    case WM_SETTINGCHANGE:
-        if(wparam==SPI_SETDESKWALLPAPER&&self->appearance_.material==clock::kMaterialAcrylic)
-            InvalidateAcrylicWallpaper();
-        break;
     case WM_DISPLAYCHANGE: self->Paint(); return 0;
     case WM_DPICHANGED:
         self->dpi_=HIWORD(wparam);
@@ -475,7 +504,6 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
             RECT moving{position.x,position.y,position.x+self->size_.cx,position.y+self->size_.cy};
             SendMessageW(window,WM_MOVING,0,reinterpret_cast<LPARAM>(&moving));
             SetWindowPos(window,nullptr,moving.left,moving.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
-            if(self->appearance_.material==clock::kMaterialAcrylic) self->Paint();
         }
         return 0;
     case WM_MOVING:
@@ -496,7 +524,9 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
             self->dragging_=false; ReleaseCapture();
             self->dragSnap_.Clear(true);
             if(self->dragSnap_.Edges())SetTimer(window,kDragSnapTimer,260,nullptr);
-            RECT bounds{}; GetWindowRect(window,&bounds);
+            RECT bounds{};
+            if(!GetWindowRect(window,&bounds) ||
+               (bounds.left==self->dragOrigin_.x && bounds.top==self->dragOrigin_.y)) return 0;
             self->Dispatch({clock::ActionType::Position,static_cast<int>(std::clamp(bounds.left+self->contentOffset_.x,-32768L,32767L)),
                            static_cast<int>(std::clamp(bounds.top+self->contentOffset_.y,-32768L,32767L))});
         }
@@ -515,12 +545,12 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
     }
     case WM_CLOSE: self->Dispatch({clock::ActionType::Enable,0}); return 0;
     case WM_NCDESTROY:
-        ForgetAcrylicWindow(window);
         self->resize_.reset();
         desktop_level::Forget(window);
         KillTimer(window,kRefreshTimer);
         KillTimer(window,kSnapTimer);
         KillTimer(window,kDragSnapTimer);self->dragSnap_.Clear();
+        KillTimer(window,kFlipTimer);
         RemovePropW(window,widget_snap::Capability);
         RemovePropW(window,widget_snap::ActiveEdges);
         SetWindowLongPtrW(window,GWLP_USERDATA,0);

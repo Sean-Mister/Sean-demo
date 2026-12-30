@@ -42,17 +42,26 @@ Bytes Digest(std::string_view, bool sha512 = false);
 bool VerifyRsa(const Bytes& modulus, const Bytes& exponent, std::string_view message,
                const Bytes& signature, bool sha512);
 std::string PkceChallenge(std::string_view);
-struct Grant { std::string code, nonce, verifier; };
+// Port zero is the original desktop scheme. A real port fixes both host and path.
+std::string LoginRedirectUri(std::uint16_t loopbackPort);
+struct Grant {
+    std::string code, nonce, verifier;
+    std::uint16_t loopbackPort = 0;
+};
 struct Transaction {
     std::string state, nonce, verifier;
     std::int64_t expires = 0;
     bool active = false;
-    std::string Begin(std::int64_t now);
+    std::string Begin(std::int64_t now, std::uint16_t loopbackPort = 0);
     Grant Complete(std::string_view callback, std::int64_t now);
     void Cancel();
+private:
+    std::uint16_t loopbackPort_ = 0;
 };
 enum class Target { Discovery, Token, Jwks, Userinfo, ProfileRead, ProfileWrite, Device, AvatarTicket, AvatarPut, AvatarGet,
-    WallpaperStats, WallpaperLike, WallpaperGrant, WallpaperTicket };
+    WallpaperStats, WallpaperLike, WallpaperGrant, WallpaperTicket, MembershipCheckout, MembershipStatus };
+bool ValidMembershipPaymentId(std::string_view) noexcept;
+std::int64_t MembershipAmountFen(std::string_view) noexcept;
 bool ValidTarget(Target, std::string_view method, std::string_view url, bool bearer) noexcept;
 bool ValidAuthorizationUrl(std::string_view) noexcept;
 Error MapHttpError(unsigned status, std::string_view body, Target target = Target::Token);

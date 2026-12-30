@@ -28,6 +28,58 @@ template<class F> bool WaitFor(F ready) {
 template<class F> void Until(F ready, const char* message) {
     Expect(WaitFor(ready), message);
 }
+void MemberDelivery(const Grant& grant, const std::string& source) {
+    auto http = std::make_shared<testing::EngagementTransport>();
+    auto store = std::make_shared<testing::MemoryCredentials>();
+    const auto clock = [] { return 1000; };
+    Backend backend(http, store, clock);
+    Cancellation cancel;
+    const std::string base = "https://vip-static.lumedesktop.com/lume/wallpapers/official/videos/";
+    const std::string query = "?lumesig=0123456789abcdef0123456789abcdef&lumets=1800000000";
+    const auto delivery = base + "forest.mp4" + query;
+    http->ticketLocation = delivery;
+    Expect(backend.AuthorizeWallpaperDelivery("forest", source, cancel).empty(),
+        "a guest cannot use a member redirect even if the service mistakenly sends one");
+    backend.Login(grant, cancel);
+    const auto legacy = http->Calls().size();
+    backend.AuthorizeWallpaperDownload("forest", source, cancel);
+    Expect(!StrictJson(http->Calls().at(legacy).body).contains("delivery"),
+        "legacy authorizations do not advertise a route the caller cannot consume");
+    for (const auto& other : {std::string{}, source, base + "another.mp4" + query,
+             "https://vip-static.lumedesktop.com.evil.invalid/lume/wallpapers/official/videos/forest.mp4" + query,
+             delivery + "&other=1"}) {
+        http->ticketLocation = other;
+        const auto before = http->Calls().size();
+        Expect(backend.AuthorizeWallpaperDelivery("forest", source, cancel).empty() && http->Calls().size() == before + 2,
+            "missing, legacy and untrusted redirects retain admission without an extra grant");
+    }
+    http->ticketLocation = delivery;
+    shell::AccountSessionOptions opts;
+    opts.verification = true; opts.transport = http; opts.credentials = store; opts.clock = clock;
+    shell::AccountSession session(GetModuleHandleW(nullptr), opts, [](const std::wstring& text) {
+        Expect(text.find(L"lumesig") == text.npos, "temporary delivery URLs never enter public events");
+    });
+    session.Restore();
+    Until([&] { return session.SignedIn(); }, "restore the account before selecting a transfer route");
+    const auto before = http->Calls().size();
+    const auto thread = GetCurrentThreadId();
+    unsigned completions = 0;
+    session.AuthorizeWallpaperDelivery("forest", source, [&](std::string error, std::string url) {
+        Expect(GetCurrentThreadId() == thread && error.empty() && url == delivery,
+            "the UI callback receives the signed URL for this exact transfer");
+        ++completions;
+    });
+    Until([&] { return completions == 1; }, "delivery admission completes");
+    const auto calls = http->Calls();
+    Expect(calls.size() == before + 2 && calls[before].target == Target::WallpaperGrant &&
+           StrictJson(calls[before].body).at("delivery") == "vip-static-v1" &&
+           !calls[before].bearer.empty() && calls.back().target == Target::WallpaperTicket &&
+           calls.back().bearer.empty() && calls.back().headers.empty(),
+        "one authenticated grant and one credential-free ticket claim; no media request from the account transport");
+    Expect((session.State() + session.WallpaperState() + session.MembershipState()).find(L"lumesig") == std::wstring::npos,
+        "temporary delivery URLs never enter account, engagement or membership state");
+    session.Shutdown();
+}
 bool SelectionCancelDuringRefreshRotation() {
     auto http = std::make_shared<testing::EngagementTransport>();
     auto store = std::make_shared<testing::MemoryCredentials>();
@@ -141,6 +193,7 @@ int main() {
     }
     http->statsOverride.reset();
     const std::string source = "https://static.lumedesktop.com/lume/wallpapers/official/videos/forest.mp4";
+    MemberDelivery(grant, source);
     backend.RecordWallpaperDownload("official-a", source, cancel);
     Expect(backend.WallpaperStats("official-a", cancel).downloads == 1, "completed download ticket records public count");
     for (const auto& request : http->Calls()) {
@@ -180,6 +233,17 @@ int main() {
     auto engagement = [&] { return StrictJson(Utf8(session.WallpaperState())); };
     session.Restore();
     Until([&] { return session.SignedIn(); }, "native account restored");
+    const auto statsBeforeFirstClick = http->statsRequests.load();
+    Expect(session.SetWallpaperLike("official-first-click", true),
+        "a verified account can submit an explicit like before any stats GET");
+    Until([&] {
+        const auto value = engagement();
+        return value["id"] == "official-first-click" && value["status"] == "ready" && !value["busy"].get<bool>();
+    }, "first-click like response carries the authoritative total");
+    Expect(http->statsRequests == statsBeforeFirstClick &&
+        engagement()["liked"] == true && engagement()["likes"] == 1,
+        "the first click sends one POST without waiting for a stats GET");
+    session.HandleWallpaper({ui::WallpaperAction::EndStats});
     session.HandleWallpaper({ui::WallpaperAction::Stats, "official-a"});
     Until([&] { return engagement()["status"] == "ready"; }, "stats completion delivered");
     Expect(StrictJson(Utf8(session.State()))["busy"] == false,
@@ -208,6 +272,9 @@ int main() {
             Expect(event["canLike"] == false && event["liked"] == false, "late member response cannot reappear");
     }
     const auto likesBeforeGuest = http->likeRequests.load();
+    Expect(!session.SetWallpaperLike("official-guest-first", true),
+        "guests cannot submit the native explicit like API");
+    Expect(http->likeRequests == likesBeforeGuest, "guest direct API call has no HTTP side effect");
     session.HandleWallpaper({ui::WallpaperAction::Like, "official-c", 0, 0, true});
     Expect(http->likeRequests == likesBeforeGuest, "guest like has no HTTP side effect");
     session.HandleWallpaper({ui::WallpaperAction::EndStats});
@@ -268,28 +335,43 @@ int main() {
     const bool rotationPassed = SelectionCancelDuringRefreshRotation();
     const bool timeoutPassed = GuestAuthTimeoutRestartsPendingStats();
     if (!rotationPassed || !timeoutPassed) return 1;
-    static_assert(GuestWallpaperTotalLimit == 10 && MemberWallpaperDailyLimit == 10);
+    static_assert(GuestWallpaperTotalLimit == 10);
+    static_assert(MemberWallpaperDailyLimit == 10 && PaidWallpaperDailyLimit == 35);
     {
         // Exercise the production Backend + DPAPI composition, not an in-memory ledger.
         const auto root = UniqueTestDirectory(std::filesystem::path(LUME_ACCOUNT_TEST_ARTIFACTS), "download-dpapi-");
         auto http = std::make_shared<testing::EngagementTransport>();
         auto disk = std::make_shared<platform::windows::account::DpapiCredentials>(root.u8string());
-        Backend member(http, disk, [] { return 1000; });
+        http->auth.now = 16 * 3600 - 1; // One second before midnight in China.
+        const auto clock = [&] { return http->auth.now; };
+        http->auth.profileVip = false;
+        disk->ReserveWallpaperDownload(0, "legacy", MemberWallpaperDailyLimit);
+        disk->ReleaseWallpaperDownload(0, "legacy");
+        Backend member(http, disk, clock);
         member.Login(grant, cancel);
-        for (unsigned i = 0; i < MemberWallpaperDailyLimit; ++i)
+        for (unsigned i = 0; i < 5; ++i)
             member.AuthorizeWallpaperDownload("official-member", source, cancel);
-        Reject([&] { member.AuthorizeWallpaperDownload("official-eleven", source, cancel); }, Error::WallpaperQuota,
-            "production DPAPI admission reaches server and respects ordinary member denial");
-        Expect(http->grantRequests == 11 && http->ticketRequests == 10,
-            "ordinary member ceiling is enforced by server after local reservation");
-        // A server-allowlisted identity can continue beyond ten and after reopening storage.
-        http->unlimitedMember = true;
+        http->auth.profileVip = true;
+        member.RefreshMembershipProfile(cancel);
+        const std::string image = "https://static.lumedesktop.com/lume/wallpapers/static/images/forest.jpg";
+        for (unsigned i = 5; i < PaidWallpaperDailyLimit - 1; ++i)
+            member.AuthorizeWallpaperDelivery("official-member", i % 2 ? image : source, cancel);
         auto reopened = std::make_shared<platform::windows::account::DpapiCredentials>(root.u8string());
-        Backend restored(http, reopened, [] { return 1000; });
+        Backend restored(http, reopened, clock);
         Expect(restored.Restore(cancel).has_value(), "production credentials restore member");
-        for (unsigned i = 0; i < 3; ++i)
-            restored.AuthorizeWallpaperDownload("official-unlimited", source, cancel);
-        Expect(http->ticketRequests == 13, "server allowlist passes beyond ten across DPAPI reopen");
+        http->wallpaperStatus = 503;
+        Reject([&] { restored.AuthorizeWallpaperDelivery("official-member", image, cancel); }, Error::Service,
+            "a failed grant returns the final paid slot");
+        http->wallpaperStatus = 200;
+        restored.AuthorizeWallpaperDownload("official-member", source, cancel);
+        const auto grants = http->grantRequests.load();
+        Reject([&] { restored.AuthorizeWallpaperDelivery("official-member", image, cancel); }, Error::WallpaperQuota,
+            "the 36th download is blocked across upgrade, media types, routes and DPAPI reopen");
+        Expect(http->ticketRequests == PaidWallpaperDailyLimit && http->grantRequests == grants,
+            "exhausted paid account never requests another ticket");
+        ++http->auth.now;
+        restored.AuthorizeWallpaperDelivery("official-member", image, cancel);
+        Expect(http->ticketRequests == PaidWallpaperDailyLimit + 1, "paid quota resets at Shanghai midnight");
         restored.Logout();
         const auto before = http->grantRequests.load();
         Backend guestAgain(http, disk, [] { return 1000; });
@@ -301,6 +383,26 @@ int main() {
             "production DPAPI ledger stops the eleventh guest download");
         Expect(http->grantRequests == before + GuestWallpaperTotalLimit, "exhausted guest is rejected before server request");
         std::filesystem::remove_all(root);
+    }
+    {
+        auto http = std::make_shared<testing::EngagementTransport>();
+        auto store = std::make_shared<testing::MemoryCredentials>();
+        const auto expiry = ParseIsoTime("2099-01-01T00:00:00.000Z").value() / 1000;
+        http->auth.now = expiry - 1;
+        Backend member(http, store, [&] { return http->auth.now; });
+        member.Login(grant, cancel);
+        for (unsigned i = 0; i < PaidWallpaperDailyLimit; ++i)
+            member.AuthorizeWallpaperDownload("official-member", source, cancel);
+        Reject([&] { member.AuthorizeWallpaperDownload("official-member", source, cancel); }, Error::WallpaperQuota,
+            "active term membership has a local ceiling");
+        http->auth.now = expiry;
+        member.AuthorizeWallpaperDownload("official-member", source, cancel);
+        Expect(http->grantRequests == PaidWallpaperDailyLimit + 1,
+            "at expiry the server distinguishes free and allowlisted users without a token refresh");
+        http->lifetimeVip = true;
+        member.RefreshMembershipProfile(cancel);
+        Reject([&] { member.AuthorizeWallpaperDownload("official-member", source, cancel); }, Error::WallpaperQuota,
+            "lifetime membership uses the same account tally even above the limit");
     }
     {
         auto quotaHttp=std::make_shared<testing::EngagementTransport>();
@@ -316,10 +418,10 @@ int main() {
         Reject([&]{nextDay.AuthorizeWallpaperDownload("official-c",source,cancel);},Error::WallpaperQuota,
             "the guest total does not reset on a later day");
         limited.Login(grant,cancel);
-        for(unsigned i=0;i<MemberWallpaperDailyLimit;++i)
+        for(unsigned i=0;i<GuestWallpaperTotalLimit + 2;++i)
             limited.AuthorizeWallpaperDownload("official-member",source,cancel);
-        Reject([&]{limited.AuthorizeWallpaperDownload("official-eleven",source,cancel);},Error::WallpaperQuota,
-            "signing in after the guest total gives a full ten");
+        Expect(quotaHttp->ticketRequests == before + GuestWallpaperTotalLimit + 2,
+            "signing in provides an account allowance independent of guest use");
         limited.Logout();
         Backend guestAgain(quotaHttp,quotaStore,[]{return 1000;});
         Reject([&]{guestAgain.AuthorizeWallpaperDownload("official-guest",source,cancel);},Error::WallpaperQuota,
@@ -337,6 +439,37 @@ int main() {
         quotaHttp->wallpaperStatus=200;
     }
     {
+        auto transport = std::make_shared<testing::EngagementTransport>();
+        auto credentials = std::make_shared<testing::MemoryCredentials>();
+        const auto clock = [] { return 1000; };
+        Backend seed(transport, credentials, clock);
+        seed.Login(grant, cancel);
+        transport->auth.avatarUrl = "https://static.lumedesktop.com/lume-avatars/u/x.png";
+        transport->auth.holdAvatar = true;
+        transport->holdStats = true;
+        shell::AccountSessionOptions opts;
+        opts.verification = true; opts.transport = transport; opts.credentials = credentials; opts.clock = clock;
+        unsigned completions = 0;
+        shell::AccountSession priority(GetModuleHandleW(nullptr), opts, {});
+        priority.Restore();
+        Until([&] { return priority.SignedIn() && transport->auth.avatarReads == 1; },
+            "download priority fixture stalls a background avatar");
+        priority.HandleWallpaper({ui::WallpaperAction::Stats, "official-a"});
+        priority.AuthorizeWallpaperDownload("official-a", source, [&](std::string error) {
+            Expect(error.empty(), "priority still requires a successful grant");
+            ++completions;
+        });
+        Until([&] { return completions == 1 && transport->statsRequests == 1; },
+            "download admission precedes queued stats and interrupts the stalled avatar");
+        transport->holdStats = false;
+        Until([&] { return StrictJson(Utf8(priority.WallpaperState()))["downloads"] == 1 &&
+            transport->auth.avatarReads == 2; }, "stats reflect the download and avatar resumes afterward");
+        transport->auth.holdAvatar = false;
+        Expect(transport->grantRequests == 1 && transport->ticketRequests == 1 && completions == 1,
+            "resuming background work never consumes an extra ticket");
+        priority.Shutdown();
+    }
+    {
         auto quotaHttp=std::make_shared<testing::EngagementTransport>();
         auto quotaStore=std::make_shared<testing::MemoryCredentials>();
         Backend seed(quotaHttp,quotaStore,[]{return 1000;});seed.Login(grant,cancel);
@@ -345,7 +478,10 @@ int main() {
         shell::AccountSession authorized(GetModuleHandleW(nullptr),quotaOptions,{});authorized.Restore();
         Until([&]{return authorized.SignedIn();},"authorization fixture restores member identity");
         quotaHttp->holdGrant=true;std::string result;unsigned completions=0;
-        authorized.AuthorizeWallpaperDownload("official-a",source,[&](std::string error){result=std::move(error);++completions;});
+        authorized.AuthorizeWallpaperDelivery("official-a",source,[&](std::string error, std::string url){
+            Expect(url.empty(), "logout cancels the transfer without returning a route");
+            result=std::move(error);++completions;
+        });
         Until([&]{return quotaHttp->grantRequests==1;},"member authorization is pending");
         authorized.HandlePage({ui::AccountAction::Logout,{}});
         Expect(completions==1&&result=="WALLPAPER_CANCELLED"&&!authorized.SignedIn(),

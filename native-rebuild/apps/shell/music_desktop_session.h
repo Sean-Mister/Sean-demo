@@ -3,6 +3,7 @@
 #include "core/settings/file_store.h"
 #include "core/ui/music_page_protocol.h"
 #include "apps/shell/native_material_request.h"
+#include "platform/windows/music_desktop_controls.h"
 
 #include <windows.h>
 
@@ -51,15 +52,22 @@ public:
     // independently of desktop widget visibility or the manager window lifetime.
     // False reports load/runtime/SMTC failure; State describes partial success.
     bool Restore();
+    void SetMembership(bool member, std::function<void()> requestMembership);
+    HWND Handle() const;
+    void SetGlassScope(std::uint32_t scope);
     void SetMaterialSelectionHandler(NativeMaterialSelectionHandler);
     std::optional<std::wstring> HandleMaterialSelection(const NativeMaterialRequest&);
     // external: the snapshot is of another program's playback (see
     // MusicDesktopControls::SetExternal).
-    void Update(const music::MusicSnapshot&, bool external = false);
-    // Strict version 1, scope "music-desktop", snapshot or setEnabled + bool value.
+    void Update(const music::MusicSnapshot&, bool external = false,
+                platform::windows::MusicDesktopCapabilities capabilities = {},
+                std::wstring lyric = {});
+    // Strict version 1, scope "music-desktop": snapshot, setEnabled (bool),
+    // setMaterial (material name) or setScale (integer percent, 80–180).
     // Invalid/unrelated messages return nullopt without side effects.
-    // Call Restore before setEnabled. State/snapshot remain available after stop.
+    // Call Restore before changes. State/snapshot remain available after stop.
     std::optional<std::wstring> HandleMessage(const std::wstring&);
+    std::wstring ResetAppearance();
     std::wstring State() const;
     // Whether the saved preferences have the widget on the desktop.
     bool Enabled() const;

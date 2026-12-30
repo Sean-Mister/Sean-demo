@@ -1,54 +1,30 @@
-# 第三方组件
+# 第三方组件与来源
 
-Lume 客户端整体按 AGPL-3.0 发布（见 `LICENSE`）。其中包含的第三方组件按各自许可使用，
-许可原文和来源记录随代码放在对应目录（`licenses/`、`*/licenses/`、`*NOTICE*`、`*SOURCES*`、`manifest.json`）。
+Lume Desktop 1.2.0 的自有客户端代码采用 [AGPL-3.0](LICENSE)。第三方代码、数据、字体和图像保留各自的许可及署名。下表区分随源码提供的内容和打包时另行导入的文件。
 
-## 著佐权（copyleft）组件
+## 源码、数据与资源
 
-| 项目 | 许可 | 位置 | 说明 |
-|---|---|---|---|
-| Folia Major（chthollyphile/folia-major） | AGPL-3.0 | `native-rebuild/ui/music-visualizers/`、`ui/music-effects/reference/`、`ui/music-background/`、`ui/music-material/`；在线音乐协议 `platform/windows/music_online_provider.cpp`、`platform/windows/music_providers/` | 原始源码保存在各目录的 `source/` 下，`manifest.json` 记录哈希；Lume 的改动见各目录 `README.md`/`SOURCES.md` |
-| Folia 在线音乐适配器 | AGPL-3.0 | `native-rebuild/music-runtime/vendor/folia/` | 四个平台适配器源码及上游信息见 `music-runtime/vendor/SOURCES.md`，宿主适配位于 `music-runtime/provider/` |
-| Mineradio（XxHuberrr/Mineradio） | GPL-3.0 | 星河粒子着色器与几何：`ui/music-effects/reference/`、`ui/music-visualizers/vendor/` | 经 Folia 移植 |
-| TranslucentTB 2026.2 | GPL-3.0 | `native-rebuild/vendor/taskbar-runtime/2026.1/` | Windows 11 任务栏核心，独立进程。上游源码提交 `d4636e439865df0a1a1419db408e055740ce5c74`，保留 2026.1 便携版资源，Lume 补丁 `lume-taskbar-core.patch`，详见同目录 `NOTICE.md` |
-| mpv（含 FFmpeg、libplacebo） | GPL-2.0+ / LGPL | 安装包 `wallpaper-runtime/mpv.exe`（不在本仓库） | 壁纸播放器，独立进程。版本：mpv v0.41.0-724-g71ebd0840，FFmpeg N-124864-gf8af47b64，libplacebo v7.365.0。源码见 https://github.com/mpv-player/mpv 、https://ffmpeg.org 、https://code.videolan.org/videolan/libplacebo |
-| 组件菜单、颜色选择器、位置编辑器 | GPL（见目录 `LICENSE`） | `native-rebuild/platform/windows/widget_ui/` | 来源见同目录 `SOURCES.md` |
+| 组件 | 用途与来源 | 许可与署名 |
+| --- | --- | --- |
+| nlohmann/json 3.9.1 | [JSON 读写](native-rebuild/licenses/nlohmann-json-SOURCES.md) | [MIT](native-rebuild/licenses/nlohmann-json-LICENSE.txt) |
+| Project Nayuki QR Code generator 1.8.0 | [原生二维码](native-rebuild/vendor/qrcodegen/SOURCE.md) | [MIT](native-rebuild/vendor/qrcodegen/LICENSE.txt) |
+| miniz 3.0.2 | [有大小限制的解压](native-rebuild/vendor/miniz/SOURCES.md) | [MIT](native-rebuild/vendor/miniz/LICENSE) |
+| lunar-javascript 1.7.7 | [农历](native-rebuild/core/calendar/lunar_data.sources.json)、[黄历](native-rebuild/core/almanac/almanac_data.sources.json)、[方位](native-rebuild/core/almanac/almanac_directions.sources.json) | [MIT](native-rebuild/licenses/lunar-javascript-LICENSE.txt)，6tail |
+| GeoNames Gazetteer | [天气地点数据及整理方法](native-rebuild/ui/assets/sources/GeoNames-China-weather-locations.md) | CC BY 4.0，GeoNames |
+| OpenCC 数据、opencc-js | [天气地名简繁转换](native-rebuild/licenses/opencc-data-SOURCES.md) | [Apache-2.0](native-rebuild/licenses/opencc-data-LICENSE.txt)、[MIT](native-rebuild/licenses/opencc-js-LICENSE.txt) 及[第三方声明](native-rebuild/licenses/opencc-js-THIRD_PARTY_LICENSES.md) |
+| 原生组件菜单、颜色选择器和位置编辑器 | [来源与移植说明](native-rebuild/platform/windows/widget_ui/SOURCES.md) | [原组件宿主的 GPL 许可文本](native-rebuild/platform/windows/widget_ui/LICENSE) |
+| ybouane/liquidglass、iyinchao/liquid-glass-studio、Kyant0/AndroidLiquidGlass | [玻璃边缘与曲面透镜的 HLSL 实现](native-rebuild/platform/windows/material/materials/liquid-glass.h) | [前两项为 MIT，第三项为 Apache-2.0；署名与修改说明](native-rebuild/platform/windows/material/LumeGlass.NOTICE) |
+| macos-minimize-animation 3.1.2 | [最小化动画](native-rebuild/platform/windows/minimize_animation/SOURCES.md) | [MIT](native-rebuild/platform/windows/minimize_animation/NOTICE.md)，Abdullah Masood、Potassiumuncher |
+| MediaDuet | 灵动岛的网易云桌面播放器进度控制 | [MIT 与移植说明](native-rebuild/platform/windows/dynamic_island/LumeMusic.NOTICE)，TIANLI0 |
+| Folia Major、`@neteasecloudmusicapienhanced/api` 4.41.1 | [在线音乐协议来源](native-rebuild/platform/windows/music_providers/ONLINE_PROVENANCE.md)及[移植范围](native-rebuild/platform/windows/music_providers/FOLIA-PLAYBACK-SOURCES.md) | [AGPL-3.0](LICENSE)、[MIT](native-rebuild/platform/windows/music_providers/NETEASE-API-LICENSE.txt) |
+| mpv 客户端接口 | [壁纸流插件](native-rebuild/platform/windows/wallpaper/lume_mpv_stream.cpp)使用的头文件 | ISC，见 [client.h](native-rebuild/vendor/mpv-include/mpv/client.h) 和 [stream_cb.h](native-rebuild/vendor/mpv-include/mpv/stream_cb.h) |
 
-## 宽松许可组件
+界面素材的来源另见[天气图标](native-rebuild/platform/windows/weather/assets/SOURCES.md)、[灵动岛导航](native-rebuild/platform/windows/dynamic_island/assets/SOURCES.md)和[黄历卡片](native-rebuild/ui/assets/sources/island-chinese-almanac.md)。
 
-| 项目 | 许可 | 位置 |
-|---|---|---|
-| Three.js | MIT | `ui/music-visualizers/vendor/`、`motif-vendor/` |
-| PixiJS 及依赖（@pixi/colord、earcut、eventemitter3、ismobilejs、parse-svg-path、tiny-lru、@xmldom/xmldom） | MIT / ISC / BSD-3 | `ui/music-visualizers/lumiere/`、`reference*/` |
-| React、react-dom、scheduler、use-sync-external-store、@react-three/fiber、its-fine、suspend-react、react-use-measure、zustand | MIT | `ui/music-visualizers/reference*/` |
-| framer-motion、motion-dom、motion-utils、@chenglou/pretext | MIT | `ui/music-visualizers/` |
-| tailwindcss、@tailwindcss/oxide、postcss、@babel/parser | MIT | `ui/music-visualizers/reference/` |
-| esbuild | MIT | 构建工具 |
-| lucide / lucide-react、Feather | ISC / MIT | 界面图标 |
-| qrcode | MIT | `ui/music-provider-qr/` |
-| Tiptap、ProseMirror、marked、linkifyjs、orderedmap、rope-sequence、w3c-keyname、commander | MIT | `ui/vendor/notes-editor/` |
-| KaTeX | MIT | `ui/vendor/notes-math/` |
-| lunar-javascript 1.7.7 | MIT | 农历与黄历数据 |
-| OpenCC 数据、opencc-js | Apache-2.0 / MIT | 简繁转换 |
-| nlohmann/json | MIT | `vendor/nlohmann/` |
-| @neteasecloudmusicapienhanced/api 4.41.1 | MIT | 网易云 xeapi 原生移植：`platform/windows/music_providers/netease_playback.cpp`；来源及原许可见同目录 `FOLIA-PLAYBACK-SOURCES.md`、`NETEASE-API-LICENSE.txt` |
-| miniz 3.0.2 | MIT | `vendor/miniz/`；仅使用有界 inflate 解压，来源与许可见 `SOURCES.md`、`LICENSE` |
-| dr_flac | Public Domain / MIT-0 | `vendor/dr-flac/` |
-| ybouane/liquidglass、iyinchao/liquid-glass-studio | MIT | 材质 `platform/windows/material/` |
-| macos-minimize-animation（Windhawk 模组） | MIT | 最小化动画 `platform/windows/minimize_animation/` |
+## 打包时导入的文件
 
-## 图标、字体与皮肤资源
+[构建脚本](Build.ps1)从官方 1.2.0 安装包或对应的已安装目录读取并校验以下 46 个文件。源码仓库提供相关接口、补丁和说明，不附带这些运行时二进制文件或字体。
 
-| 资源 | 许可 |
-|---|---|
-| Font Awesome Free 7.1.0 图标 | CC BY 4.0，署名见 `ui/assets/sources/` |
-| 字体 Allura、Quicksand | SIL OFL 1.1 |
-| 字体 GeosansLight、Ruthligos、Anurati、Futurist Fixed-width；时钟皮肤 Welfare、Mond、Inside Dream 的布局 | 归原作者所有，来源见 `ui/assets/sources/`；不在 AGPL 授权范围内，再分发前请自行确认其许可 |
-
-## 微软组件
-
-| 组件 | 条件 |
-|---|---|
-| WebView2 SDK（构建时从 nuget.org 下载） | Microsoft WebView2 SDK 许可 |
-| Visual C++ 运行库（`vendor/taskbar-runtime/`） | Visual C++ 可再分发组件许可，见 `MSVC-RUNTIME-LICENSE.docx` |
-| Microsoft.VCLibs.140.00 与 Microsoft.UI.Xaml.2.8 框架（`vendor/taskbar-runtime/2026.1/*/frameworks/`） | 微软原始签名 AppX，按当前用户补齐任务栏启动依赖；来源和哈希见 `FRAMEWORKS-SOURCES.md`，WinUI 许可见 `WINUI-LICENSE.txt` |
+- **任务栏（38 个文件）**：[导入脚本](Prepare-Taskbar.ps1)校验任务栏核心、依赖、配置及许可文件。核心基于 TranslucentTB 2026.2，保留 2026.1 的便携版资源与目录名。见 [GPL-3.0](native-rebuild/vendor/taskbar-runtime/2026.1/LICENSE.md)、[上游与改动](native-rebuild/vendor/taskbar-runtime/2026.1/NOTICE.md)、[构建说明](native-rebuild/vendor/taskbar-runtime/2026.1/SOURCE.md)及 [Lume 补丁](native-rebuild/vendor/taskbar-runtime/2026.1/lume-taskbar-core.patch)。微软组件另见 [Visual C++ 运行库](native-rebuild/vendor/taskbar-runtime/2026.1/MSVC-RUNTIME-SOURCES.md)、[VCLibs 与 Microsoft.UI.Xaml](native-rebuild/vendor/taskbar-runtime/2026.1/FRAMEWORKS-SOURCES.md)和 [WinUI 许可](native-rebuild/vendor/taskbar-runtime/2026.1/WINUI-LICENSE.txt)。
+- **动态壁纸（2 个文件）**：[运行时导入脚本](Prepare-Runtime.ps1)校验 `mpv.exe` 和微软的 `d3dcompiler_43.dll`。播放器及其 FFmpeg、libplacebo 依赖的许可取决于实际构建，不能套用上述接口头文件的 ISC 许可。
+- **时钟字体（6 个文件）**：同一脚本校验 [Welfare](native-rebuild/ui/assets/sources/Welfare.md) 的 GeosansLight、Ruthligos，[Mond](native-rebuild/ui/assets/sources/Mond.md) 的 Anurati、Quicksand，以及 [Inside Dream](native-rebuild/ui/assets/sources/Inside%20Dream.md) 的 Allura、Futurist Fixed-width。Allura、Quicksand 使用 SIL OFL 1.1。其余四款字体和[时钟皮肤布局](native-rebuild/platform/windows/clock/SOURCES.md)的再分发许可须分别向权利人确认。

@@ -1,5 +1,6 @@
 #include <iostream>
 #include "core/account/backend.h"
+#include "core/application_settings/application_settings.h"
 #include "tests/unit/support/account_backend_fixture.h"
 #include <cstdlib>
 using namespace lume::account;
@@ -30,7 +31,7 @@ int main() {
     }
     // Email sign-up accounts and odd display names must still sign in.
     struct NameCase { std::string displayName, email, expected; };
-    for (const auto& item : {NameCase{"", "newuser@qq.com", "newuser"}, NameCase{"bad\nname", "x@y.com", "x"},
+    for (const auto& item : {NameCase{"", "newuser@example.invalid", "newuser"}, NameCase{"bad\nname", "x@example.invalid", "x"},
                              NameCase{std::string(300, 'n'), "", "fixture-name"}, NameCase{"", "", "fixture-name"}}) {
         auto transport = std::make_shared<testing::FixtureTransport>();
         transport->displayName = item.displayName; transport->email = item.email;
@@ -114,7 +115,18 @@ int main() {
     Expect(restored.Restore(cancel).has_value(), "restore refreshes protected credential");
     const auto before = http->Calls().size();
     restored.CheckDevice(cancel);
-    Expect(http->Calls().size() > before, "device check wired");
+    const auto checked = http->Calls();
+    Expect(checked.size() == before + 1 && checked.back().target == Target::Device && checked.back().method == "GET",
+        "a regular device check sends one GET, without an analytics request");
+    for (const auto& req : checked) {
+        const auto version = req.headers.find("x-lume-version");
+        if (req.target == Target::Device) {
+            Expect(version != req.headers.end() && version->second == lume::application_settings::CurrentVersion,
+                "device registration and checks report the release version");
+        } else {
+            Expect(version == req.headers.end(), "version header stays off non-device requests");
+        }
+    }
     http->deviceInactive = true;
     Reject([&] { restored.CheckDevice(cancel); }, Error::DeviceInactive, "inactive device logout");
     Expect(!restored.SignedIn() && !store->Load(), "device invalidation deletes credentials");
@@ -144,5 +156,36 @@ int main() {
     Expect(casdoorBackend.Login(grant, cancel).displayName == "fixture-name", "overlong display name falls back to the account name");
     casdoor->displayName = "A\tB";
     Expect(casdoorBackend.Login(grant, cancel).displayName == "fixture-name", "control characters in the display name fall back");
+    casdoor->profileVip = false;
+    Expect(!casdoorBackend.Login(grant, cancel).vip, "editable tag/tags alone cannot grant VIP");
+    for (const auto plan : {"monthly", "yearly", "lifetime"}) {
+        const auto order = casdoorBackend.CreateMembershipCheckout(plan, cancel);
+        const auto checkout = casdoor->Calls().back();
+        Expect(checkout.target == Target::MembershipCheckout && !checkout.headers.count("x-lume-version") &&
+            checkout.bearer == "fixture-access" &&
+            checkout.url == std::string(Issuer) + "/api/lume/membership/checkout" &&
+            StrictJson(checkout.body) == Json{{"planId", plan}},
+            "checkout sends the active account bearer to the fixed issuer with only the plan");
+        Expect(order.planId == plan && order.codeUrl == "weixin://wxpay/bizpayurl?pr=fixture" &&
+            casdoorBackend.MembershipCheckoutStatus(order, cancel) == "Created" && !casdoorBackend.Current()->vip,
+            "each quoted plan passes and an unpaid order leaves membership unchanged");
+    }
+    casdoor->badMembershipAmount = true;
+    Reject([&] { casdoorBackend.CreateMembershipCheckout("monthly", cancel); }, Error::InvalidResponse,
+        "incorrect amount is rejected before QR rendering");
+    casdoor->badMembershipAmount = false;
+    const auto membership = casdoorBackend.CreateMembershipCheckout("yearly", cancel);
+    casdoor->wrongMembershipPayment = true;
+    Reject([&] { casdoorBackend.MembershipCheckoutStatus(membership, cancel); }, Error::InvalidResponse,
+        "status cannot substitute a different payment even if price and plan match");
+    casdoor->wrongMembershipPayment = false;
+    casdoor->membershipState = 1;
+    Expect(casdoorBackend.MembershipCheckoutStatus(membership, cancel) == "Paid" && !casdoorBackend.Current()->vip,
+        "checkout status alone does not set local VIP");
+    casdoor->profileVip = true;
+    const auto writesBeforeMembership = casdoor->profileWrites.load();
+    casdoorBackend.RefreshMembershipProfile(cancel);
+    Expect(casdoorBackend.Current()->vip && casdoor->profileWrites == writesBeforeMembership,
+        "confirmed membership is read from the bound account profile without writing local entitlement");
     std::cout << "account production backend with isolated signed transport passed\n";
 }

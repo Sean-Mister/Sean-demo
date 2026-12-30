@@ -28,6 +28,12 @@ WeatherTipText WeatherTips(const WeatherReading& reading,const weather::LocalTim
         auto timeText=data.hourly[i].time;
         if(timeText.size()>10)timeText[10]=' ';
         tips[i+2]=WeatherText(timeText)+L" · "+WeatherText(data.hourly[i].condition);
+        if(data.hourly[i].precipitationAmount){
+            auto value=std::to_wstring(*data.hourly[i].precipitationAmount);
+            value.erase(value.find_last_not_of(L'0')+1);
+            if(!value.empty()&&value.back()==L'.')value.pop_back();
+            tips[i+2]+=L"\n该小时降水量 "+value+L" mm";
+        }
     }
     return tips;
 }

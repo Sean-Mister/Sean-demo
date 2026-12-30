@@ -1,6 +1,7 @@
 #pragma once
 #include "core/dynamic_island/island_model.h"
 #include "core/music/music_lyrics.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -23,7 +24,7 @@ dynamic_island::LyricCues LyricCuesOf(const std::vector<music::LyricLine>& lines
 // synchronized lyrics require a real timeline, including after a seek.
 class ExternalLyrics final {
 public:
-    ExternalLyrics();
+    explicit ExternalLyrics(std::function<void()> wake = {});
     ~ExternalLyrics();
     ExternalLyrics(const ExternalLyrics&) = delete;
     ExternalLyrics& operator=(const ExternalLyrics&) = delete;

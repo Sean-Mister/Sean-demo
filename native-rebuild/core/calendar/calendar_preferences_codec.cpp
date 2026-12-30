@@ -7,7 +7,7 @@ namespace lume::calendar {
 namespace {
 using settings::Reader;
 constexpr std::array kProfileThemes{Theme::Spacious, Theme::Split, Theme::Island, Theme::Todo,
-    Theme::Tile, Theme::Grid, Theme::Countdown, Theme::Remaining};
+    Theme::Tile, Theme::Grid, Theme::Countdown, Theme::Remaining, Theme::Progress};
 // Profiles a file had before version 6, which added the square themes.
 constexpr std::size_t kProfilesBeforeSquares = 4;
 constexpr unsigned kGeometryFields = 31;
@@ -26,6 +26,9 @@ bool ReadMaterial(Reader& reader, Material& out) {
     const auto material = ParseMaterial(name);
     if (!material) return false;
     out = *material;
+#ifdef LUME_NATIVE_WIDGETS_NO_ACRYLIC
+    if (out == Material::Acrylic) out = Material::LiquidGlass;
+#endif
     return true;
 }
 bool ReadProfile(Reader& reader, Profile& profile, Appearance& appearance, unsigned& seen) {
@@ -79,7 +82,7 @@ bool CalendarPreferencesCodec::Decode(const std::string& text, Preferences& out)
         unsigned flag = 0;
         if (key == "version") {
             flag = 1;
-            if (!reader.Integer(schemaVersion) || schemaVersion < 1 || schemaVersion > 6) return false;
+            if (!reader.Integer(schemaVersion) || schemaVersion < 1 || schemaVersion > 8) return false;
         } else if (key == "enabled") {
             flag = 2;
             if (!reader.Boolean(parsed.enabled)) return false;
@@ -135,7 +138,7 @@ bool CalendarPreferencesCodec::Decode(const std::string& text, Preferences& out)
         // A file from before the square themes has no profile for them and
         // they take their defaults.
         for (std::size_t i = 0; i < profileFields.size(); ++i) {
-            const bool optional = schemaVersion < 6 && i >= kProfilesBeforeSquares;
+            const bool optional = (schemaVersion < 6 && i >= kProfilesBeforeSquares) || (schemaVersion < 8 && i == 8);
             if (profileFields[i] != kProfileFields && !(optional && profileFields[i] == 0)) return false;
         }
     } else {
@@ -155,8 +158,7 @@ bool CalendarPreferencesCodec::Decode(const std::string& text, Preferences& out)
         for (std::size_t i = 0; i < kProfilesBeforeSquares; ++i) parsed.appearances[i] = legacyShared;
         parsed.appearances[island] = legacyIsland;
     }
-    // Keep the geometry that older files displayed in 1.1.5. The larger
-    // defaults in Preferences are for newly created calendars.
+    // Apply prior schema repairs before the final one-time 1.1.8 size reset.
     constexpr int previousCompactWidth = 320;
     constexpr int previousCompactHeight = 152;
     constexpr int previousSquareSize = 152;
@@ -165,19 +167,19 @@ bool CalendarPreferencesCodec::Decode(const std::string& text, Preferences& out)
         parsed.profiles[island].width = previousCompactWidth;
         parsed.profiles[island].height = previousCompactHeight;
     }
-    for (std::size_t i = kProfilesBeforeSquares; i < profileFields.size(); ++i) {
-        if (profileFields[i] != 0) continue;
-        parsed.profiles[i].width = previousSquareSize;
-        parsed.profiles[i].height = previousSquareSize;
+    for (std::size_t i = kProfilesBeforeSquares; i < static_cast<std::size_t>(ThemeProfileIndex(Theme::Progress)); ++i) {
+        if (profileFields[i] == 0) {
+            parsed.profiles[i].width = previousSquareSize;
+            parsed.profiles[i].height = previousSquareSize;
+        }
     }
     if (schemaVersion == 1) {
         for (auto& profile : parsed.profiles) {
             if (profile.hasPosition && profile.width == 320 && profile.height == 320)
-                profile.height = kBoardMinimumHeight;  // 240, the minimum of that time.
+                profile.height = kBoardMinimumHeight;
         }
     }
     if (schemaVersion < 4) {
-        // Preserve the historical 1.1.5 mapping of the old 820x500 start.
         for (const auto theme : {Theme::Spacious, Theme::Split}) {
             auto& profile = parsed.profiles[static_cast<std::size_t>(ThemeProfileIndex(theme))];
             if (profile.width == 820 && profile.height == 500) {
@@ -187,7 +189,6 @@ bool CalendarPreferencesCodec::Decode(const std::string& text, Preferences& out)
         }
     }
     if (schemaVersion < 5) {
-        // Keep the strip size that 1.1.5 showed for the version 4 default.
         for (const auto theme : {Theme::Spacious, Theme::Split, Theme::Island}) {
             auto& profile = parsed.profiles[static_cast<std::size_t>(ThemeProfileIndex(theme))];
             if (profile.width == 480 && profile.height == 260) {
@@ -197,12 +198,19 @@ bool CalendarPreferencesCodec::Decode(const std::string& text, Preferences& out)
         }
     }
     if (!ValidPreferences(parsed)) return false;
+    if (schemaVersion < 7) {
+        const Preferences defaults;
+        for (std::size_t i = 0; i < parsed.profiles.size(); ++i) {
+            parsed.profiles[i].width = defaults.profiles[i].width;
+            parsed.profiles[i].height = defaults.profiles[i].height;
+        }
+    }
     out = std::move(parsed);
     return true;
 }
 bool CalendarPreferencesCodec::Encode(const Preferences& value, std::string& out) const {
     if (!ValidPreferences(value)) return false;
-    std::string text = "{\"version\":6,\"enabled\":";
+    std::string text = "{\"version\":8,\"enabled\":";
     text += value.enabled ? "true" : "false";
     text += ",\"theme\":\"" + std::string(ThemeName(value.theme)) + "\",\"locked\":";
     text += value.locked ? "true" : "false";

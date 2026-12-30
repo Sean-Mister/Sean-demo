@@ -32,7 +32,7 @@ struct Collection {
     std::optional<Bounds> bounds;
     // The default collection's enabled flag is also the module switch, even
     // when it is a child tab. Group topology must never overwrite that flag.
-    bool enabled=true,locked=false,frosted=false,transparent=false;  // New collections start on liquid glass.
+    bool enabled=true,locked=false,frosted=true,transparent=false;
     Mode mode=Mode::Expanded;
     Layout layout=Layout::Icons;
     Accent accent=Accent::None; // A tab's own marker, independent of its host's appearance.
@@ -55,6 +55,7 @@ struct Collection {
     // window each, so every window can be tuned on its own.
     int glassSlot=0;
     bool acrylic=false;
+    unsigned textColor=0xffffff;
 };
 inline constexpr int MaxGlassSlot=15;
 // Desktop entries that appear after the desktop was organized go to a
@@ -102,6 +103,9 @@ Change RemoveItem(Collection&,std::string_view);
 // out of a custom collection is dismissed in the desktop collections too, so
 // desktop sync does not bring it back.
 Change RemoveItem(State&,std::string_view collectionId,std::string_view itemId);
+// Updates every saved reference to a source file after the platform has
+// renamed it, preserving item identities and desktop synchronization state.
+Change RenameItemPaths(State&,std::string_view oldPath,std::string_view newPath,const TextKey& pathKey);
 // Records that the user took this desktop entry out of every collection.
 void DismissDesktopPath(State&,const std::string& path);
 Change Reorder(Collection&,const std::vector<std::string>& ids);

@@ -1,4 +1,5 @@
 #include "platform/windows/countdown/countdown_view.h"
+#include "platform/windows/widget_ui/reference_grid.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,8 @@ void DrawCountdown(WidgetCanvas& c,float width,float height,const countdown::Rea
     const float design=CountdownIsSquare(style)?152.f:320.f;
     const float k=std::clamp(std::min(width/design,height/152),.45f,4.f);
     const Frame f{k,(width-design*k)/2,(height-152*k)/2};
-    const auto rgb=static_cast<std::uint32_t>(look.color),accent=static_cast<std::uint32_t>(look.accent);
+    const auto rgb=static_cast<std::uint32_t>(look.BaseColor());
+    const auto accent=static_cast<std::uint32_t>(look.AccentColor());
     const float a=static_cast<float>(look.alpha)/255,aa=static_cast<float>(look.accentAlpha)/255;
     const auto title=Wide(r.title),lead=CountdownLead(r);
     const bool today=r.set&&r.days==0&&!r.countUp;
@@ -60,6 +62,21 @@ void DrawCountdown(WidgetCanvas& c,float width,float height,const countdown::Rea
         c.Text(lead,{x+titleWidth+gap,y,leadWidth+2,rowHeight},size,rgb,.92f*a,WidgetTextWeight::Normal);
     };
     switch(style){
+    case 4:{
+        if(look.grid)DrawReferenceGrid(c,width,height,k);
+        const float radius=std::min(22*k,height/2);
+        c.PushClip({0,0,width,32*k});
+        c.Rounded({0,0,width,height},radius,accent,aa);c.PopClip();
+        c.Text(title,{12*k,5*k,width-24*k,24*k},Fitted(c,title,14*k,width-24*k,kSemi),
+            0xffffff,aa,kSemi,WidgetTextAlign::Center);
+        const float size=Fitted(c,days,76*k,220*k,kBold);
+        const float numberWidth=c.MeasureText(days,size,kBold),unitWidth=23*k,gap=9*k;
+        const float x=(width-numberWidth-unitWidth-gap)/2;
+        c.Text(days,{x,38*k,numberWidth+2*k,91*k},size,rgb,a,kBold);
+        c.Text(L"天",{x+numberWidth+gap,93*k,unitWidth,24*k},18*k,rgb,a,kSemi);
+        c.Text(date,{12*k,height-28*k,width-24*k,22*k},Fitted(c,date,12*k,width-24*k,WidgetTextWeight::Normal),
+            rgb,.8f*a,WidgetTextWeight::Normal,WidgetTextAlign::Center);
+        break;}
     case 1:{
         // Centred on the strip: the heading, the number, the date.
         heading(f.Y(15),15.5f*k,280*k);

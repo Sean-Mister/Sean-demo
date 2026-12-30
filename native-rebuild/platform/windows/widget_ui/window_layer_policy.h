@@ -117,10 +117,13 @@ inline thread_local bool balancedIdle=false;
 inline thread_local bool balancedPolicyIdle=false;
 inline thread_local std::function<bool(const Context&)> balancedPolicy;
 inline thread_local bool fullscreenProtection=true;
-inline bool Protected(const RECT& bounds, const Context& state, bool hideFullscreen = true) {
-    return fullscreenProtection && (state.allDisplays || ((hideFullscreen || state.exclusive) &&
+inline bool ProtectedOnDisplays(const RECT& bounds, const Context& state, bool hideFullscreen = true) {
+    return state.allDisplays || ((hideFullscreen || state.exclusive) &&
         std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
-            [&](const RECT& display) { return Intersects(bounds, display); })));
+            [&](const RECT& display) { return Intersects(bounds, display); }));
+}
+inline bool Protected(const RECT& bounds, const Context& state, bool hideFullscreen = true) {
+    return fullscreenProtection && ProtectedOnDisplays(bounds,state,hideFullscreen);
 }
 inline thread_local Context context;
 inline thread_local bool enabled = false, applying = false;
@@ -148,8 +151,15 @@ inline const Entry* IslandPolicy(const Entry& entry) {
     return nullptr;
 }
 inline bool Overlay(const Entry& entry) {
-    const auto* island=IslandPolicy(entry);
-    return island && island->aboveApplications;
+    const Entry* current=&entry;
+    for(unsigned depth=0;depth<8;++depth) {
+        if(current->kind==Kind::Island)return current->aboveApplications;
+        if(current->kind==Kind::Popup&&current->aboveApplications)return true;
+        const auto parent=windows.find(current->owner);
+        if(parent==windows.end())break;
+        current=&parent->second;
+    }
+    return false;
 }
 inline bool Suppressed(HWND window) {
     return window && GetPropW(window, lume::window_ids::LayerSuppressedProp) != nullptr;
@@ -193,7 +203,9 @@ inline bool Blocked(HWND window, const Entry& entry, const Context& state, const
     if (IsRectEmpty(&bounds) && entry.owner) GetWindowRect(entry.owner, &bounds);
     const auto* island=IslandPolicy(entry);
     if (balancedIdle && entry.kind!=Kind::Editor) return true;
-    return Protected(bounds,state,island?island->hideFullscreen:true);
+    // The island exposes its own fullscreen switch. Desktop capture policy
+    // must not turn that explicit choice off along with ordinary widgets.
+    return island ? ProtectedOnDisplays(bounds,state,island->hideFullscreen) : Protected(bounds,state);
 }
 inline void HideCompanions(HWND owner) {
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
@@ -387,6 +399,38 @@ inline void ConfigureIsland(HWND window,bool aboveApplications,bool hideFullscre
     if(found==windows.end()||found->second.kind!=Kind::Island)return;
     found->second.aboveApplications=aboveApplications;found->second.hideFullscreen=hideFullscreen;
     if(enabled){context=ReadContext();Apply(window);}
+}
+inline void ConfigurePopupOverlay(HWND window,bool aboveApplications) {
+    const auto root=windows.find(window);
+    if(root==windows.end()||root->second.kind!=Kind::Popup||
+       root->second.aboveApplications==aboveApplications)return;
+    struct Member { HWND window; unsigned depth; bool overlay; };
+    std::vector<Member> family;
+    for(const auto& pair:windows) {
+        HWND current=pair.first;
+        for(unsigned depth=0;depth<8;++depth) {
+            if(current==window){family.push_back({pair.first,depth,Overlay(pair.second)});break;}
+            const auto ancestor=windows.find(current);
+            if(ancestor==windows.end()||!ancestor->second.owner)break;
+            current=ancestor->second.owner;
+        }
+    }
+    root->second.aboveApplications=aboveApplications;
+    if(enabled)context=ReadContext();
+    std::stable_sort(family.begin(),family.end(),[](const Member& a,const Member& b){return a.depth<b.depth;});
+    for(const auto& member:family) {
+        Apply(member.window);
+        const auto found=windows.find(member.window);
+        if(found==windows.end()||!IsWindow(member.window))continue;
+        const bool overlay=Overlay(found->second);
+        if(overlay==member.overlay)continue;
+        // Preserve visibility, focus and fullscreen suppression while changing
+        // the temporary Z band. A hidden popup must also lose stale topmost.
+        if(!overlay||(IsWindowVisible(member.window)&&!Suppressed(member.window))) {
+            SetWindowPos(member.window,overlay?HWND_TOPMOST:HWND_NOTOPMOST,0,0,0,0,
+                SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+        }
+    }
 }
 inline bool SetFullscreenBypass(HWND window,bool bypass) {
     const auto found=windows.find(window);

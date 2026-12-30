@@ -1,5 +1,7 @@
 #include "platform/windows/organizer/organizer_icon_protocol.h"
 #include "platform/windows/organizer/dock_shell_menu.h"
+#include "platform/windows/organizer/shell_menu_appearance.h"
+#include "platform/windows/organizer/shell_menu_content.h"
 #include "platform/windows/organizer/shell_open.h"
 #include "platform/windows/windows_settings.h"
 #include <windows.h>
@@ -19,6 +21,9 @@ using namespace lume::platform::windows::organizer_icon_ipc;
 using lume::platform::windows::AppendDockShellMenu;
 using lume::platform::windows::DockShellMenuAction;
 using lume::platform::windows::DockShellMenuOptions;
+using lume::platform::windows::ShellMenuAppearance;
+using lume::platform::windows::ShellMenuContent;
+using lume::platform::windows::ShellMenuContentOptions;
 using lume::platform::windows::ValidDockShellMenuOptions;
 template<class T>struct Com {
     T* value=nullptr;
@@ -189,19 +194,72 @@ struct PidlList {
     std::vector<PIDLIST_ABSOLUTE> values;
     ~PidlList(){for(const auto item:values)CoTaskMemFree(item);}
 };
-LRESULT CALLBACK ShellMenuOwnerProcedure(HWND hwnd,UINT message,WPARAM w,LPARAM l) {
-    auto* context=reinterpret_cast<IContextMenu*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
-    if(context&&(message==WM_INITMENUPOPUP||message==WM_DRAWITEM||message==WM_MEASUREITEM)){
-        Com<IContextMenu2> extended;
-        if(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(extended.Put())))&&
-           SUCCEEDED(extended->HandleMenuMsg(message,w,l)))return 0;
+constexpr UINT RenameCommand=DockCommandBase+static_cast<UINT>(DockShellMenuAction::RenameItem);
+using lume::platform::windows::ShellMenuAddToDock;
+using lume::platform::windows::ShellMenuAddToLaunchpad;
+constexpr UINT ShowAllCommand=0x8102;
+// The parent owns in-place editing. Keep the command on the root menu.
+bool InsertRename(HMENU menu,IContextMenu* context,bool english,bool traditional=false) {
+    int position=GetMenuItemCount(menu);
+    for(int i=0;i<GetMenuItemCount(menu);++i){
+        const UINT id=GetMenuItemID(menu,i);
+        if(id<ShellCommandFirst||id>ShellCommandLast)continue;
+        wchar_t verb[64]{};
+        if(context->GetCommandString(id-ShellCommandFirst,GCS_VERBW,nullptr,
+            reinterpret_cast<char*>(verb),_countof(verb))!=S_OK)continue;
+        if(!_wcsicmp(verb,L"rename")){
+            position=i;
+            if(!RemoveMenu(menu,i,MF_BYPOSITION))return false;
+            break;
+        }
+        if(!_wcsicmp(verb,L"properties"))position=i;
     }
-    if(context&&message==WM_MENUCHAR){
+    return InsertMenuW(menu,position,MF_BYPOSITION|MF_STRING,RenameCommand,
+                       english?L"Rename\tF2":traditional?L"重新命名\tF2":L"重命名\tF2")!=FALSE;
+}
+thread_local bool renamePressed=false;
+LRESULT CALLBACK MenuKeyFilter(int code,WPARAM w,LPARAM l){
+    if(code==MSGF_MENU){
+        const auto* event=reinterpret_cast<const MSG*>(l);
+        if(event->message==WM_KEYDOWN&&event->wParam==VK_F2){
+            renamePressed=true;EndMenu();return 1;
+        }
+    }
+    return CallNextHookEx(nullptr,code,w,l);
+}
+struct ShellMenuOwner {
+    IContextMenu* context=nullptr;
+    ShellMenuAppearance* appearance=nullptr;
+    ShellMenuContent* content=nullptr;
+};
+LRESULT CALLBACK ShellMenuOwnerProcedure(HWND hwnd,UINT message,WPARAM w,LPARAM l) {
+    const auto* owner=reinterpret_cast<ShellMenuOwner*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+    auto* context=owner?owner->context:nullptr;
+    if(owner&&owner->appearance&&message==WM_INITMENUPOPUP)
+        owner->appearance->BeforeInitialize(reinterpret_cast<HMENU>(w));
+    const bool syntheticCharacter=message==WM_MENUCHAR&&owner&&owner->content&&
+        !owner->content->NativePopup(reinterpret_cast<HMENU>(l));
+    if(context&&message==WM_MENUCHAR&&!syntheticCharacter){
         Com<IContextMenu3> extended;
         if(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(extended.Put())))){
             LRESULT result=0;
-            if(SUCCEEDED(extended->HandleMenuMsg2(message,w,l,&result)))return result;
+            if(extended->HandleMenuMsg2(message,w,l,&result)==S_OK&&HIWORD(result)!=MNC_IGNORE)return result;
         }
+    }
+    LRESULT styled=0;
+    if(owner&&owner->appearance&&owner->appearance->HandleMessage(message,w,l,styled))return styled;
+    if(context&&(message==WM_INITMENUPOPUP||message==WM_DRAWITEM||message==WM_MEASUREITEM)){
+        Com<IContextMenu2> extended;
+        const auto popup=message==WM_INITMENUPOPUP&&owner&&owner->content?
+            owner->content->NativePopup(reinterpret_cast<HMENU>(w)):reinterpret_cast<HMENU>(w);
+        const bool synthetic=message==WM_INITMENUPOPUP&&owner&&owner->content&&!popup;
+        const bool handled=!synthetic&&SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(extended.Put())))&&
+           SUCCEEDED(extended->HandleMenuMsg(message,message==WM_INITMENUPOPUP?reinterpret_cast<WPARAM>(popup):w,l));
+        if(owner&&owner->appearance&&message==WM_INITMENUPOPUP)
+            owner->appearance->AfterInitialize(reinterpret_cast<HMENU>(w));
+        if(handled)return 0;
+    }else if(owner&&owner->appearance&&message==WM_INITMENUPOPUP){
+        owner->appearance->AfterInitialize(reinterpret_cast<HMENU>(w));
     }
     return DefWindowProcW(hwnd,message,w,l);
 }
@@ -229,7 +287,6 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
     const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
     if(FAILED(initialized))return false;
     struct Apartment {~Apartment(){CoUninitialize();}} apartment;
-
     PidlList allocated;
     std::vector<PCIDLIST_ABSOLUTE> identifiers;
     allocated.values.reserve(paths.size());identifiers.reserve(paths.size());
@@ -247,16 +304,28 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
         return false;
     }
 
-    HMENU menu=CreatePopupMenu();
+    struct Popup {
+        HMENU value=CreatePopupMenu();
+        ~Popup(){if(value)DestroyMenu(value);}
+    } original;
+    HMENU menu=original.value;
     if(!menu)return false;
     const auto queried=context->QueryContextMenu(menu,0,ShellCommandFirst,ShellCommandLast,CMF_NORMAL);
     if(FAILED(queried)||(dock.actions&&GetMenuItemCount(menu)<=0)){
-        DestroyMenu(menu);
         return false;
     }
+    // Populate handlers that add their root commands lazily before grouping.
+    {
+        Com<IContextMenu2> extended;
+        if(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(extended.Put()))))
+            extended->HandleMenuMsg(WM_INITMENUPOPUP,reinterpret_cast<WPARAM>(menu),0);
+    }
+    const bool canRename=paths.size()==1&&paths.front().size()>3&&paths.front()[1]==L':';
+    const bool english=dock.actions?dock.english:PRIMARYLANGID(GetUserDefaultUILanguage())!=LANG_CHINESE;
+    if(canRename&&!InsertRename(menu,context.value,english,dock.actions&&dock.traditional))return false;
     const auto nativeCount=GetMenuItemCount(menu);
     if(dock.actions&&(!AppendMenuW(menu,MF_SEPARATOR,0,nullptr)||!AppendDockShellMenu(menu,dock,DockCommandBase))){
-        DestroyMenu(menu);return false;
+        return false;
     }
     if(probeOnly){
         const auto child=dock.actions?GetSubMenu(menu,nativeCount+1):nullptr;
@@ -264,45 +333,96 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
         const auto settingsId=DockCommandBase+static_cast<UINT>(DockShellMenuAction::Settings);
         const bool dockMenu=!dock.actions||(child&&GetMenuItemCount(menu)==nativeCount+2&&
             GetMenuStringW(menu,nativeCount+1,title,_countof(title),MF_BYPOSITION)>0&&
-            lstrcmpW(title,L"LumeDesktop")==0&&
+            lstrcmpW(title,L"Lume")==0&&
             GetMenuItemCount(child)==1&&GetMenuItemID(child,0)==settingsId);
-        const bool clean=dockMenu&&nativeCount>0&&!ContainsMenuLabel(menu,L"Lume 菜单")&&
+        const bool hasRename=GetMenuState(menu,RenameCommand,MF_BYCOMMAND)!=static_cast<UINT>(-1);
+        const bool clean=hasRename==canRename&&dockMenu&&nativeCount>0&&!ContainsMenuLabel(menu,L"Lume 菜单")&&
             !ContainsMenuLabel(menu,L"删除设置");
-        DestroyMenu(menu);return clean;
+        return clean;
     }
 
+    const bool traditional=dock.actions?dock.traditional:
+        PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE&&
+        SUBLANGID(GetUserDefaultUILanguage())!=SUBLANG_CHINESE_SIMPLIFIED&&
+        SUBLANGID(GetUserDefaultUILanguage())!=SUBLANG_CHINESE_SINGAPORE;
+    const auto text=[&](const wchar_t* simplified,const wchar_t* trad,const wchar_t* en){
+        return english?en:traditional?trad:simplified;
+    };
+    ShellMenuContentOptions contentOptions;
+    contentOptions.shellCommandFirst=ShellCommandFirst;contentOptions.shellCommandLast=ShellCommandLast;
+    contentOptions.showAllCommand=ShowAllCommand;contentOptions.renameCommand=RenameCommand;
+    contentOptions.showAllLabel=text(L"显示所有选项",L"顯示所有選項",L"Show all options");
+    contentOptions.moreActionsLabel=text(L"更多操作",L"更多操作",L"More actions");
+    contentOptions.copyPathLabel=text(L"复制文件地址(&A)",L"複製檔案位址(&A)",L"Copy file address");
+    contentOptions.createShortcutLabel=text(L"制作替身",L"製作替身",L"Create shortcut");
+    if(!dock.actions&&canRename){
+        contentOptions.appActions={
+            {ShellMenuAddToDock,text(L"添加到程序坞",L"加入程式塢",L"Add to Dock")},
+            {ShellMenuAddToLaunchpad,text(L"添加到启动台",L"加入啟動台",L"Add to Launchpad")}};
+    }
+    ShellMenuContent content(menu,context.value,contentOptions);
     WNDCLASSEXW cls{};cls.cbSize=sizeof(cls);cls.hInstance=GetModuleHandleW(nullptr);
     cls.lpfnWndProc=ShellMenuOwnerProcedure;cls.lpszClassName=ShellMenuOwnerClass;
-    if(!RegisterClassExW(&cls)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){DestroyMenu(menu);return false;}
+    if(!RegisterClassExW(&cls)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
     // This transparent one-pixel owner lets Shell extensions receive their
     // menu-drawing messages in the same STA that created the IContextMenu.
     HWND menuOwner=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_LAYERED,ShellMenuOwnerClass,L"",
         WS_POPUP,-32000,-32000,1,1,nullptr,nullptr,cls.hInstance,nullptr);
-    if(!menuOwner){DestroyMenu(menu);return false;}
+    if(!menuOwner)return false;
     SetLayeredWindowAttributes(menuOwner,0,0,LWA_ALPHA);
-    SetWindowLongPtrW(menuOwner,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(context.value));
+    auto appearance=std::make_unique<ShellMenuAppearance>(menuOwner,point);
+    ShellMenuOwner ownerState{context.value,appearance.get(),&content};
+    SetWindowLongPtrW(menuOwner,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&ownerState));
     ShowWindow(menuOwner,SW_SHOWNOACTIVATE);
     if(!IsWindow(parent)||(dockPhase&&InterlockedCompareExchange(dockPhase,DockShowing,DockPreparing)!=DockPreparing)||
        !SetForegroundWindow(menuOwner)||GetForegroundWindow()!=menuOwner){
         SetWindowLongPtrW(menuOwner,GWLP_USERDATA,0);
-        DestroyMenu(menu);DestroyWindow(menuOwner);return false;
+        DestroyWindow(menuOwner);return false;
     }
-    const UINT selected=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,
+    renamePressed=false;
+    const HHOOK filter=canRename?SetWindowsHookExW(WH_MSGFILTER,MenuKeyFilter,nullptr,GetCurrentThreadId()):nullptr;
+    UINT selected=TrackPopupMenuEx(content.Menu(),TPM_RETURNCMD|TPM_RIGHTBUTTON,
         point.x,point.y,menuOwner,nullptr);
+    appearance->Restore();
+    if(selected==ShowAllCommand){
+        ownerState.appearance=nullptr;ownerState.content=nullptr;
+        appearance.reset();
+        selected=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,
+            point.x,point.y,menuOwner,nullptr);
+    }
+    if(filter)UnhookWindowsHookEx(filter);
+    if(renamePressed&&canRename)selected=RenameCommand;
     if(selected>=ShellCommandFirst&&selected<=ShellCommandLast){
+        const bool launchpad=(dock.actions&lume::platform::windows::DockShellMenuBit(DockShellMenuAction::RemoveFromLaunchpad))!=0;
+        bool clipboard=false;
+        if(launchpad){
+            // A modal Shell dialog must not open behind a fullscreen launchpad.
+            // Clipboard verbs have no window and can leave the grid in place.
+            wchar_t verb[64]{};
+            if(context->GetCommandString(selected-ShellCommandFirst,GCS_VERBW,nullptr,
+                reinterpret_cast<char*>(verb),_countof(verb))==S_OK)
+                clipboard=!_wcsicmp(verb,L"copy")||!_wcsicmp(verb,L"cut")||
+                          !_wcsicmp(verb,L"copyaspath")||!_wcsicmp(verb,L"copypath");
+            if(!clipboard&&IsWindow(parent))PostMessageW(parent,WM_CLOSE,0,0);
+        }
         CMINVOKECOMMANDINFOEX invoke{};invoke.cbSize=sizeof(invoke);invoke.fMask=CMIC_MASK_UNICODE;
         invoke.hwnd=menuOwner;invoke.lpVerb=MAKEINTRESOURCEA(selected-ShellCommandFirst);
         invoke.lpVerbW=MAKEINTRESOURCEW(selected-ShellCommandFirst);invoke.nShow=SW_SHOWNORMAL;
         context->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
+        if(clipboard&&GetForegroundWindow()==menuOwner&&IsWindowVisible(parent))SetForegroundWindow(parent);
     }else{
         if(dockSelected&&selected>DockCommandBase&&
-           selected<=DockCommandBase+static_cast<UINT>(DockShellMenuAction::Reveal))
+           selected<=DockCommandBase+static_cast<UINT>(DockShellMenuAction::Last))
             *dockSelected=selected-DockCommandBase;
-        if(IsWindow(parent))SetForegroundWindow(parent);
+        if(IsWindowVisible(parent))SetForegroundWindow(parent);
     }
     SetWindowLongPtrW(menuOwner,GWLP_USERDATA,0);
-    DestroyMenu(menu);DestroyWindow(menuOwner);
-    if(!dock.actions&&IsWindow(parent))PostMessageW(parent,ContextMenuFinishedMessage,0,0);
+    DestroyWindow(menuOwner);
+    if(!dock.actions&&IsWindow(parent))PostMessageW(parent,ContextMenuFinishedMessage,
+        selected==RenameCommand&&canRename?RenameItem:
+        selected==ShellMenuAddToDock?AddToDock:
+        selected==ShellMenuAddToLaunchpad?AddToLaunchpad:0,
+        paths.size()==1?PathToken(paths.front()):0);
     return true;
 }
 bool ReadShellContextRequest(const Message& message,HWND& owner,POINT& point,
@@ -312,7 +432,8 @@ bool ReadShellContextRequest(const Message& message,HWND& owner,POINT& point,
        message.menuOwner>static_cast<std::uint64_t>(UINTPTR_MAX)||
        !message.menuPathCount||message.menuPathCount>MaxShellContextPaths||
        !message.menuPathLength||message.menuPathLength>=MaxPath||
-       message.menuPaths[message.menuPathLength-1]!=L'\0')return false;
+       message.menuPaths[message.menuPathLength-1]!=L'\0'||
+       (message.operation==Operation::DockContextMenu&&message.dockLanguage>2))return false;
     owner=reinterpret_cast<HWND>(static_cast<std::uintptr_t>(message.menuOwner));
     point={message.menuX,message.menuY};
     if(!IsWindow(owner))return false;
@@ -347,7 +468,7 @@ int ServeShellContextMenuRequests(HANDLE mapping,HANDLE request,HANDLE reply,HAN
             const bool dock=message->operation==Operation::DockContextMenu;
             message->dockSelected=0;
             const DockShellMenuOptions options{message->dockActions,static_cast<DockShellMenuAction>(message->dockMaterial),
-                                               message->dockEnglish!=0};
+                                               message->dockLanguage==1,message->dockLanguage==2};
             bool shown=false;
             if(valid&&(!dock||(paths.size()==1&&ValidDockShellMenuOptions(options))))
                 shown=ShowShellContextMenu(owner,point,paths,false,dock?options:DockShellMenuOptions{},
@@ -400,7 +521,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
         const bool valid=count<=2+static_cast<int>(MaxShellContextPaths);
         for(int index=2;valid&&index<count;++index)paths.emplace_back(args[index]);
         LocalFree(args);
-        const DockShellMenuOptions options{lume::platform::windows::DockShellMenuBit(DockShellMenuAction::Settings),
+        const DockShellMenuOptions options{lume::platform::windows::DockShellMenuBit(DockShellMenuAction::Settings)|
+            lume::platform::windows::DockShellMenuBit(DockShellMenuAction::RenameItem),
                                            DockShellMenuAction::None,true};
         return valid&&ShowShellContextMenu(nullptr,{},paths,true,dock?options:DockShellMenuOptions{})?0:12;
     }

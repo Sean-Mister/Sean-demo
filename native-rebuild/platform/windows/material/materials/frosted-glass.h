@@ -82,11 +82,8 @@ float roundedDistance(float2 p, float2 halfSize, float radius) {
 }
 float islandDistance(float2 p,float2 size,float shoulder,float radius) {
   float bounds=max(max(-p.x,p.x-size.x),max(-p.y,p.y-size.y));
-  if(p.y<shoulder) {
-    if(p.x<shoulder)return max(bounds,shoulder-length(p-float2(0,shoulder)));
-    if(p.x>size.x-shoulder)return max(bounds,shoulder-length(p-float2(size.x,shoulder)));
-    return bounds;
-  }
+  if(p.y<shoulder)
+    return max(bounds,shoulder-length(float2(min(p.x,size.x-p.x),p.y-shoulder)));
   if(p.y>size.y-radius) {
     if(p.x<shoulder+radius)return max(bounds,length(p-float2(shoulder+radius,size.y-radius))-radius);
     if(p.x>size.x-shoulder-radius)return max(bounds,length(p-float2(size.x-shoulder-radius,size.y-radius))-radius);
@@ -129,11 +126,76 @@ float annularPixelCoverage(float2 p, float innerRadius, float outerRadius, float
   }
   return coverage / 64.0;
 }
+// Match the two Beziers of PopoverGlass::Outline: x=12t+t^3, depth=9(1-3t^2+2t^3).
+// Moving the upper edge of the same lens keeps its light rim out of the join.
+float popoverDistance(float2 pos, float2 size, float radius, float tip) {
+  float unit = radius / 19.0;
+  float inset = 10.0 * unit;
+  float2 halfBody = float2(size.x, size.y-inset) * .5;
+  float dist = roundedDistance(pos-float2(halfBody.x,halfBody.y+inset),halfBody,radius);
+  float x = abs(pos.x-tip) / unit;
+  if (x < 13.0 && pos.y < inset+radius) {
+    float t = x/13.0;
+    t -= (t*(12.0+t*t)-x)/(12.0+3.0*t*t);
+    float edge = inset-9.0*unit*(1.0-smoothstep(0.0,1.0,t));
+    float slope = 54.0*t*(1.0-t)/(12.0+3.0*t*t);
+    dist = (edge-pos.y)*rsqrt(1.0+slope*slope);
+  }
+  return dist;
+}
+// Fullscreen launchpad: a stationary, opaque wallpaper field. Keep the mip's
+// entire filtering footprint on this monitor: clamping the sample centre
+// alone admits padding or another display's colour.
+float4 launchpadBackdrop(float2 screenPoint, float dpi) {
+  float2 local = screenPoint - lensOrigin;
+  if (any(local < 0) || any(local >= lensSize)) return 0;
+  float level = dpi >= 1.25 ? 5.0 : 4.0;
+  float block = exp2(level);
+  float2 first = ceil((sampleBoundsMin - 0.5 - outputOrigin) / block);
+  float2 last = floor((sampleBoundsMax + 0.5 - outputOrigin) / block);
+  float2 lo = (first + 0.5) * block;
+  float2 hi = (last - 0.5) * block;
+  if (any(lo > hi)) {
+    level = 0; block = 1;
+    lo = sampleBoundsMin - outputOrigin;
+    hi = sampleBoundsMax - outputOrigin;
+  }
+  // A nine-texel Gaussian, interpolated between adjacent mip texel centres.
+  // Pair taps only after applying the subpixel phase. Fixed fractional taps
+  // at this scale otherwise leave stripes around fine, high-contrast detail.
+  float sigma = min(2.25, 32.0 * clamp(dpi, 1.0, 2.0) / block);
+  float4 w = exp(-0.5 * float4(1,4,9,16) / (sigma * sigma));
+  float kernel[11] = {0,w.w,w.z,w.y,w.x,1,w.x,w.y,w.z,w.w,0};
+  float2 centre = (screenPoint - outputOrigin) / block - 0.5;
+  float2 phase = frac(centre);
+  float2 weights[5], coords[5];
+  [unroll] for (int i = 0; i < 5; ++i) {
+    float2 a = lerp(kernel[2*i+1], kernel[2*i], phase);
+    float2 b = lerp(kernel[2*i+2], kernel[2*i+1], phase);
+    weights[i] = a + b;
+    float2 tap = (floor(centre) - 3.5 + 2*i + b / weights[i]) * block;
+    coords[i] = clamp(tap, lo, hi) / outputSize;
+  }
+  float4 sum = 0;
+  [unroll] for (int y = 0; y < 5; ++y) {
+    [unroll] for (int x = 0; x < 5; ++x) {
+      sum += desktopTexture.SampleLevel(linearClamp, float2(coords[x].x, coords[y].y), level)
+          * weights[x].x * weights[y].y;
+    }
+  }
+  float3 color = sum.rgb / max(sum.a, 0.0001);
+  // A gentle luminance shoulder keeps white labels readable without adding
+  // an unrelated tint to dark or saturated wallpaper.
+  float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+  color *= 0.82 / (1.0 + 0.78 * luma * luma);
+  return float4(color, 1);
+}
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   float2 screenPoint = surfaceOrigin + uv * surfaceSize;
   float2 p = screenPoint - lensOrigin - lensSize * 0.5;
   float dpi = max(effect.w, 0.5);
   bool pane = effect.x < 0.0;
+  [branch] if (pane && optical.y == 8.0) return launchpadBackdrop(screenPoint, dpi);
   // Panel dimensions must not stretch the control's contiguous blur kernel.
   float scale = effect.z < 0.0 ? dpi
       : dpi * clamp(min(lensSize.x, lensSize.y) / (36.0 * dpi), 0.75, 1.5);
@@ -156,9 +218,15 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   }
   float mask = roundedPixelCoverage(p, effect.z < 0.0 ? lensSize * 0.5 : float2(radius, radius),
       effect.z < 0.0 ? min(-effect.z, radius) : radius, -inside);
-  if(optical.y<-.5) {
+  if(readability.w > 0 && effect.z < 0) {
+    float2 local = p+lensSize*.5;
+    inside = -popoverDistance(local,lensSize,-effect.z,readability.w);
+    mask = saturate(.5+inside);
+    shadowDistance = popoverDistance(local-float2(.5,1.4)*scale,lensSize,-effect.z,readability.w);
+  } else if(optical.y<-.5) {
     float2 islandPoint=p+lensSize*.5;
-    float shoulder=min(10*dpi,lensSize.y*.25),bottomRadius=min(28*dpi,lensSize.y*.25);
+    float shapeScale=readability.z>0?readability.z:dpi;
+    float shoulder=min(10*shapeScale,lensSize.y*.25),bottomRadius=min(28*shapeScale,lensSize.y*.25);
     float mix=saturate(-optical.y-1),capsuleRadius=min(-effect.z,radius);
     float distance=islandMorphDistance(islandPoint,lensSize,shoulder,bottomRadius,capsuleRadius,mix);
     inside=-distance;

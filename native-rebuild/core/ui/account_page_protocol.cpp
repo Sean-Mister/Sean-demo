@@ -17,10 +17,17 @@ std::optional<AccountPageCommand> ParseAccountPageJson(std::wstring_view text) n
         else if (action == "refresh") command.action = AccountAction::Refresh;
         else if (action == "updateName") command.action = AccountAction::UpdateName;
         else if (action == "chooseAvatar") command.action = AccountAction::ChooseAvatar;
+        else if (action == "membershipCheckout") command.action = AccountAction::MembershipCheckout;
+        else if (action == "membershipSnapshot") command.action = AccountAction::MembershipSnapshot;
+        else if (action == "membershipRetry") command.action = AccountAction::MembershipRetry;
         else return {};
         if (command.action == AccountAction::UpdateName) {
             if (j.size() != 4 || !j.contains("value") || !j["value"].is_string()) return {};
             command.value = account::NormalizeName(j["value"].get<std::string>());
+        } else if (command.action == AccountAction::MembershipCheckout) {
+            if (j.size() != 4 || !j.contains("planId") || !j["planId"].is_string()) return {};
+            command.value = j["planId"].get<std::string>();
+            if (!account::MembershipAmountFen(command.value)) return {};
         } else if (j.size() != 3) return {};
         return command;
     } catch (...) { return {}; }

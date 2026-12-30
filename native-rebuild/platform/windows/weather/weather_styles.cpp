@@ -206,8 +206,50 @@ void StyleFour(WidgetCanvas& canvas,const Facts& f,const Frame& m){
         canvas.Text(HourText(i,hour),{x-column/2,labelTop,column,13*s},10*s,0xffffff,kLabelAlpha,Normal,WidgetTextAlign::Center);
     }
 }
+void StyleRainfall(WidgetCanvas& c,const Facts& f,const Frame& m){
+    const float s=m.s,width=m.right-m.left;
+    City(c,f,m.left,m.top-2*s,14*s,width*.6f,1,Semibold);
+    c.Text(f.temp,{m.left-2*s,m.top+12*s,width*.56f,46*s},43*s,0xffffff,1,Light);
+    DrawWeatherIcon(c,f.icon,{m.right-27*s,m.top-5*s,27*s,27*s});
+    c.Text(Fit(c,f.condition,12*s,Medium,width*.44f),{m.right-width*.44f,m.top+25*s,width*.44f,16*s},
+        12*s,0xffffff,1,Medium,WidgetTextAlign::Right);
+    c.Text(f.high+L" / "+f.low,{m.right-width*.5f,m.top+43*s,width*.5f,14*s},11*s,0xffffff,.8f,Normal,WidgetTextAlign::Right);
+    const float top=m.top+82*s,bottom=m.bottom-2*s,column=width/6;
+    c.Text(L"降水量 mm",{m.left,m.top+68*s,width*.3f,13*s},9*s,0xffffff,.6f,Normal);
+    c.Text(L"逐小时降水预报",{m.left+width*.25f,m.top+68*s,width*.5f,13*s},9*s,0xffffff,.9f,Medium,WidgetTextAlign::Center);
+    c.Text(L"6小时后",{m.right-width*.28f,m.top+68*s,width*.28f,13*s},9*s,0xffffff,.6f,Normal,WidgetTextAlign::Right);
+    double maximum=1;bool any=false,wet=false;
+    if(f.data)for(const auto& hour:f.data->hourly)if(hour.precipitationAmount){
+        any=true;maximum=std::max(maximum,*hour.precipitationAmount);wet|=*hour.precipitationAmount>0;
+    }
+    if(!any) {
+        c.Line(m.left,bottom,m.right,bottom,0xffffff,.16f,s);
+        c.Text(L"暂无逐小时降水数据",{m.left,top+5*s,width,bottom-top},10*s,0xffffff,.62f,Normal,WidgetTextAlign::Center);
+    } else {
+        for(std::size_t i=0;i<6;++i) {
+            const auto* hour=f.data&&i<f.data->hourly.size()?&f.data->hourly[i]:nullptr;
+            const float x=m.left+column*(static_cast<float>(i)+.5f),bar=9*s;
+            c.Rounded({x-bar/2,top,bar,bottom-top},bar/2,0xffffff,.14f);
+            if(hour&&hour->precipitationAmount){
+                const double amount=*hour->precipitationAmount;
+                const float height=std::max(2*s,static_cast<float>(amount/maximum)*(bottom-top));
+                c.Rounded({x-bar/2,bottom-height,bar,height},bar/2,0xffffff,.96f);
+                auto number=std::to_wstring(std::round(amount*10)/10);
+                if(const auto decimal=number.find(L'.');decimal!=std::wstring::npos) {
+                    number.resize(decimal+2);
+                    if(number.back()==L'0')number.pop_back();
+                    if(number.back()==L'.')number.pop_back();
+                }
+                const float labelY=std::max(m.top+58*s,bottom-height-12*s);
+                c.Text(number,{x-column/2,labelY,column,10*s},8*s,0xffffff,.76f,Medium,WidgetTextAlign::Center);
+            } else c.Text(L"--",{x-column/2,bottom-12*s,column,10*s},8*s,0xffffff,.5f,Normal,WidgetTextAlign::Center);
+            c.Text(hour?HourText(i,*hour):L"--",{x-column/2,bottom+1*s,column,11*s},8.5f*s,0xffffff,.7f,Normal,WidgetTextAlign::Center);
+        }
+        if(!wet)c.Text(L"预计无降水",{m.left,m.top+52*s,width*.6f,13*s},9*s,0xffffff,.63f,Normal);
+    }
 }
-bool WeatherStyleValid(int style){return style>=1&&style<=4;}
+}
+bool WeatherStyleValid(int style){return style>=1&&style<=5;}
 void DrawWeatherStyle(WidgetCanvas& canvas,float w,float h,const WeatherReading& reading,std::string_view city,int style){
     const auto status=WeatherStatus(reading);
     const auto frame=FrameFor(w,h,!status.empty());
@@ -215,6 +257,7 @@ void DrawWeatherStyle(WidgetCanvas& canvas,float w,float h,const WeatherReading&
     if(style==2)StyleTwo(canvas,facts,frame);
     else if(style==3)StyleThree(canvas,facts,frame);
     else if(style==4)StyleFour(canvas,facts,frame);
+    else if(style==5)StyleRainfall(canvas,facts,frame);
     else StyleOne(canvas,facts,frame);
     if(!status.empty())Status(canvas,reading,frame);
 }
@@ -226,7 +269,7 @@ std::array<WidgetRect,9> WeatherTipRects(float w,float h,int style){
     // The overview area starts below the close control in the top corner.
     const float head=std::max(24.0f,m.top);
     if(style==3){rects[0]={m.left,head,118*s,m.bottom-head};return rects;}
-    const float top=style==4?m.top+50*s:m.bottom-kHours*s;
+    const float top=style==5?m.top+82*s:style==4?m.top+50*s:m.bottom-kHours*s;
     rects[0]={m.left,head,width,std::max(0.0f,top-head-4*s)};
     for(std::size_t i=0;i<6;++i)rects[i+2]={m.left+column*static_cast<float>(i),top,column,m.bottom-top};
     return rects;

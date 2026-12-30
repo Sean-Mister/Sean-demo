@@ -4,6 +4,7 @@
 #include "platform/windows/countdown/countdown_view.h"
 #include "platform/windows/widget_ui/LumeWidgetColorPicker.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/widget_ui/resource.h"
 #include "vendor/nlohmann/json.hpp"
 #include <utility>
 namespace lume::shell {
@@ -30,13 +31,20 @@ Stored Load(settings::IFileStore& files,const std::string& path){
     if(const auto found=json.find("countUp");found!=json.end()&&found->is_boolean())stored.event.countUp=found->get<bool>();
     number("style",1,kCountdownStyles,stored.look.style);number("color",0,0xffffff,stored.look.color);number("alpha",0,255,stored.look.alpha);
     number("accent",0,0xffffff,stored.look.accent);number("accentAlpha",0,255,stored.look.accentAlpha);
+    const auto boolean=[&](const char* key,bool fallback){
+        const auto found=json.find(key);return found!=json.end()&&found->is_boolean()?found->get<bool>():fallback;
+    };
+    stored.look.grid=boolean("grid",true);
+    stored.look.customColor=boolean("customColor",stored.look.color!=0xffffff);
+    stored.look.customAccent=boolean("customAccent",stored.look.accent!=0xffffff);
     return stored;
 }
 bool Save(settings::IFileStore& files,const std::string& path,const Stored& stored){
     if(path.empty())return true;
     const nlohmann::json json{{"version",1},{"preset",std::string(countdown::PresetName(stored.event.preset))},{"title",stored.event.title},
         {"date",stored.event.date},{"yearly",stored.event.yearly},{"countUp",stored.event.countUp},{"style",stored.look.style},{"color",stored.look.color},
-        {"alpha",stored.look.alpha},{"accent",stored.look.accent},{"accentAlpha",stored.look.accentAlpha}};
+        {"alpha",stored.look.alpha},{"accent",stored.look.accent},{"accentAlpha",stored.look.accentAlpha},
+        {"grid",stored.look.grid},{"customColor",stored.look.customColor},{"customAccent",stored.look.customAccent}};
     const auto pending=path+".tmp";
     if(files.Write(pending,json.dump())&&files.Rename(pending,path))return true;
     files.Remove(pending);return false;
@@ -59,12 +67,12 @@ std::wstring Quoted(const std::wstring& text){
     }
     return out+L"\"";
 }
-const std::vector<std::wstring> kStyleNames{L"样式一",L"样式二",L"样式三"};
+const std::vector<std::wstring> kStyleNames{L"样式一",L"样式二",L"样式三",L"样式四"};
 }
 struct CountdownSession::Impl{
     Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* files):
         shell(instance,std::move(path),std::move(notify),std::move(settings),files,Ports()),
-        filePath(shell.Path().empty()?std::string{}:shell.Path()+".event"),stored(Load(shell.Files(),filePath)){}
+        filePath(shell.Path().empty()?std::string{}:shell.Path()+".event"),stored(Load(shell.Files(),filePath)){shell.StyleLoaded();}
     WidgetShellPorts Ports(){
         WidgetShellPorts ports;
         ports.type="countdown";ports.windowTitle=L"Lume 倒数日";
@@ -76,11 +84,35 @@ struct CountdownSession::Impl{
             shownDay=today();DrawCountdown(canvas,w,h,countdown::Read(stored.event,shownDay),stored.look);
         };
         ports.menu=[this](HWND owner,POINT point,const widget::Preferences& prefs,bool canCreate){
-            // The event is edited on the settings page.
-            return LumeWidgetMenu::ShowPanel(owner,point,{},L"倒数日样式",kStyleNames,
-                stored.look.style,prefs.frosted,prefs.locked,canCreate?L"新建倒数日":nullptr,prefs.transparent,true,prefs.acrylic);
+            std::vector<LumeWidgetMenu::PanelEntry> actions{
+                {L"编辑倒数日",LumeWidgetMenu::PanelIcon::None,LumeWidgetMenu::CountdownEditCommand},
+                {L"基础色",LumeWidgetMenu::PanelIcon::Color,IDM_LUME_WIDGET_COLOR,
+                    static_cast<unsigned>(stored.look.BaseColor())},
+                {L"强调色",LumeWidgetMenu::PanelIcon::Color,LumeWidgetMenu::PanelAccentColorCommand,
+                    static_cast<unsigned>(stored.look.AccentColor())}
+            };
+            if(stored.look.style==4)actions.push_back(
+                {L"显示网格线",LumeWidgetMenu::PanelIcon::None,LumeWidgetMenu::CountdownGridCommand,{},stored.look.grid});
+            return LumeWidgetMenu::ShowPanel(owner,point,actions,L"倒数日样式",kStyleNames,
+                stored.look.style,prefs.frosted,prefs.locked,canCreate?L"新建倒数日":nullptr,prefs.transparent,true,prefs.acrylic,
+                widget::ScalePercent(prefs,CountdownIsSquare(stored.look.style)?190:400));
         };
         ports.command=[this](UINT command){
+            if(command==LumeWidgetMenu::CountdownEditCommand){Edit(shell.Handle());return;}
+            if(command==LumeWidgetMenu::CountdownGridCommand){
+                auto next=stored;next.look.grid=!next.look.grid;
+                const bool ok=Store(next);shell.Paint();shell.Notify_(!ok);return;
+            }
+            if(command>=IDM_LUME_WIDGET_SIZE_FIRST&&command<=IDM_LUME_WIDGET_SIZE_LAST) {
+                const int percent=50+(command-IDM_LUME_WIDGET_SIZE_FIRST)*10;
+                const auto reply=shell.HandlePage(static_cast<ui::PageCommand>(
+                    static_cast<int>(ui::PageCommand::CountdownScaleFirst)+percent-widget::MinScalePercent));
+                shell.Notify_(!reply.has_value());return;
+            }
+            if(command==IDM_LUME_WIDGET_COLOR||command==LumeWidgetMenu::PanelAccentColorCommand){
+                Pick(shell.Handle(),command==LumeWidgetMenu::PanelAccentColorCommand,true);
+                return;
+            }
             if(command>=LumeWidgetMenu::PanelStyleCommand&&command<LumeWidgetMenu::PanelStyleCommand+kCountdownStyles){
                 const bool ok=ApplyStyle(static_cast<int>(command-LumeWidgetMenu::PanelStyleCommand)+1);shell.Notify_(!ok);
             }
@@ -100,19 +132,19 @@ struct CountdownSession::Impl{
         };
         ports.extra=[this]{return Extra();};
         ports.resetOwn=[this]{
-            auto next=stored;next.look.color=0xffffff;next.look.alpha=255;next.look.accent=CountdownLook{}.accent;next.look.accentAlpha=255;
+            auto next=stored;next.look=CountdownLook{};next.look.style=stored.look.style;
             const bool saved=Store(next);shell.Paint();return saved;
         };
         return ports;
     }
     std::wstring Extra()const{
         const auto reading=countdown::Read(stored.event,today());
-        return L",\"style\":\""+std::to_wstring(stored.look.style)+L"\",\"color\":\""+widget_session::ColorText(stored.look.color)+
-            L"\",\"accent\":\""+widget_session::ColorText(stored.look.accent)+L"\",\"preset\":\""+
+        return L",\"style\":\""+std::to_wstring(stored.look.style)+L"\",\"color\":\""+widget_session::ColorText(stored.look.BaseColor())+
+            L"\",\"accent\":\""+widget_session::ColorText(stored.look.AccentColor())+L"\",\"preset\":\""+
             Wide(std::string(countdown::PresetName(stored.event.preset)))+L"\",\"title\":"+Quoted(Wide(reading.title))+
             L",\"date\":"+std::to_wstring(reading.set?calendar::DaysSinceUnixEpoch(reading.target):0)+
             L",\"yearly\":"+(stored.event.yearly?L"true":L"false")+L",\"mode\":\""+(stored.event.countUp?L"up":L"down")+L"\""+L",\"days\":"+std::to_wstring(reading.set?reading.days:0)+
-            L",\"set\":"+(reading.set?L"true":L"false");
+            L",\"set\":"+(reading.set?L"true":L"false")+L",\"grid\":"+(stored.look.grid?L"true":L"false");
     }
     bool Store(const Stored& next){
         if(!countdown::Valid(next.event)||!Save(shell.Files(),filePath,next)){shell.SetError(L"save");return false;}
@@ -145,28 +177,45 @@ struct CountdownSession::Impl{
             const bool saved=ApplyEvent(event);shell.Notify_(!saved);return saved;
         });
     }
-    std::optional<std::wstring> Pick(HWND owner,bool accent){
+    std::optional<std::wstring> Pick(HWND owner,bool accent,bool notify=false){
         if(shell.Busy()||!owner||!IsWindow(owner))return shell.State();
         PickerGraphics graphics;
-        int& rgb=accent?stored.look.accent:stored.look.color;int& alpha=accent?stored.look.accentAlpha:stored.look.alpha;
+        const int rgb=accent?stored.look.AccentColor():stored.look.BaseColor();
+        const int alpha=accent?stored.look.accentAlpha:stored.look.alpha;
         LumeWidgetColor color{static_cast<BYTE>((rgb>>16)&255),static_cast<BYTE>((rgb>>8)&255),static_cast<BYTE>(rgb&255),static_cast<BYTE>(alpha)};
         if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||shell.Busy())return shell.State();
         auto next=stored;
+        (accent?next.look.customAccent:next.look.customColor)=true;
         (accent?next.look.accent:next.look.color)=(color.red<<16)|(color.green<<8)|color.blue;
         (accent?next.look.accentAlpha:next.look.alpha)=color.alpha;
-        const bool saved=Store(next);shell.Paint();return shell.State(true,saved);
+        const bool saved=Store(next);shell.Paint();
+        if(notify)shell.Notify_(!saved);
+        return shell.State(true,saved);
     }
     std::optional<std::wstring> HandlePage(ui::PageCommand command,HWND owner){
         using C=ui::PageCommand;
         if(shell.Busy())return {};
+        if(command==C::WidgetResetAppearance){
+            auto next=stored;next.look={};
+            return shell.State(true,shell.ResetAppearance(stored,next,[this](const Stored& value){return Store(value);}));
+        }
         const auto in=[&](C first,C last){return command>=first&&command<=last;};
         const auto offset=[&](C first){return static_cast<int>(command)-static_cast<int>(first);};
+        if(command==C::CountdownHeader)return shell.State(true,ApplyStyle(4));
+        if(command==C::CountdownGridOn||command==C::CountdownGridOff) {
+            auto next=stored;next.look.grid=command==C::CountdownGridOn;
+            const bool ok=Store(next);shell.Paint();return shell.State(true,ok);
+        }
         if(in(C::CountdownStyleFirst,C::CountdownStyleLast))return shell.State(true,ApplyStyle(offset(C::CountdownStyleFirst)+1));
         if(command==C::CountdownColor)return Pick(owner,false);
         if(command==C::CountdownAccent)return Pick(owner,true);
         if(command==C::CountdownEdit){Edit(owner);return shell.State();}
         auto event=stored.event;
-        if(in(C::CountdownPresetFirst,C::CountdownPresetLast)){
+        if(command==C::CountdownResetCounting){
+            event.yearly=countdown::Event{}.yearly;
+            event.countUp=countdown::Event{}.countUp;
+        }
+        else if(in(C::CountdownPresetFirst,C::CountdownPresetLast)){
             const auto preset=static_cast<countdown::Preset>(offset(C::CountdownPresetFirst));
             if(preset==countdown::Preset::Custom&&event.preset!=countdown::Preset::Custom){
                 // From a holiday to an event of one's own: start from that holiday.

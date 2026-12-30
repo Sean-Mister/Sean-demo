@@ -56,19 +56,25 @@ bool CalendarController::Handle(Action action) {
         next.Active()->width = action.width;
         next.Active()->height = action.height;
         break;
+    case ActionType::ResetAppearance:
     case ActionType::Reset: {
         Preferences defaults;
-        defaults.theme = next.theme;
+        if (action.type == ActionType::ResetAppearance) {
+            next.theme = defaults.theme;
+            *next.Active() = *state_.Active();
+        } else {
+            defaults.theme = next.theme;
+            if (next.theme == Theme::Todo) next.boardView = defaults.boardView;
+        }
         next.ActiveAppearance() = defaults.ActiveAppearance();
         next.Active()->width = defaults.Active()->width;
         next.Active()->height = defaults.Active()->height;
-        if (next.theme == Theme::Todo) next.boardView = defaults.boardView;
         break;
     }
     default: return false;
     }
     if (!ValidPreferences(next)) return false;
-    const bool applied = action.type == ActionType::Reset ? runtime_.ApplyReset(next) :
+    const bool applied = (action.type == ActionType::Reset || action.type == ActionType::ResetAppearance) ? runtime_.ApplyReset(next) :
         action.type == ActionType::SelectTheme ? runtime_.ApplyTheme(next,useCurrentPosition) :
         action.type == ActionType::Bounds || action.type == ActionType::Size ? runtime_.ApplyBounds(next) : runtime_.Apply(next);
     if (!applied) {

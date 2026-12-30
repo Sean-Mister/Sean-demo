@@ -21,6 +21,9 @@ struct ApplicationSettingsTestPorts {
 struct ApplicationSettingsOptions {
     std::string preferencesPath;
     bool verification = false;
+    std::wstring startupValueName = L"Lume";
+    std::wstring startupProductName = L"Lume";
+    bool restoreStartup = true;
     ApplicationSettingsTestPorts testPorts;
     // Display-only data folder; the shell resolves it so this session carries no
     // platform dependency. Empty in tests.

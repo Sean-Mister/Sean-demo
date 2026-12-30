@@ -12,13 +12,15 @@ namespace lume::shell {
 class TodayTodoSession final {
 public:
     using Notify=std::function<void(const std::wstring&,bool)>;
+    using OpenEditor=std::function<void(const std::string&,calendar::Date,HWND,std::optional<RECT>)>;
 
     TodayTodoSession(HINSTANCE,std::string path,Notify,std::function<void()> settings,
                    platform::windows::CalendarTodoPort todos,
                    settings::IFileStore* files=nullptr,
-                   std::function<void(const std::string&,calendar::Date,HWND)> openTodoEditor={});
+                   OpenEditor openTodoEditor={});
     ~TodayTodoSession();
     bool Restore();
+    bool Add();
     void SetMaterialSelectionHandler(MaterialSelectionHandler);
     void SetGlassHandlers(std::function<void(uint32_t,uint32_t)> copy,std::function<void()> changed);
     uint32_t SelectedGlassScope()const;
@@ -27,6 +29,7 @@ public:
     std::optional<std::wstring> HandlePage(ui::PageCommand);
     // The settings page's 组件颜色: a colour picker over owner.
     std::wstring EditColor(HWND owner);
+    std::wstring EditTextColor(HWND owner);
     std::wstring State()const;
     void Shutdown();
     bool Running()const;

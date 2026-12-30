@@ -11,7 +11,7 @@
 namespace lume::shell {
 using namespace platform::windows;
 namespace {
-constexpr widget::Limits Limits{400,190,320,152,720,720};
+constexpr auto Limits=widget::DesktopWidgetLimits({400,190,320,152,720,720});
 constexpr UINT_PTR DateTimer=0xA11;
 SYSTEMTIME LocalNow(){SYSTEMTIME value{};GetLocalTime(&value);return value;}
 }
@@ -85,7 +85,7 @@ struct AlmanacSession::Impl {
         if(command==ui::PageCommand::Ready)return State();
         if(command>=ui::PageCommand::AlmanacScaleFirst&&command<=ui::PageCommand::AlmanacScaleLast){
             const int percent=widget::MinScalePercent+static_cast<int>(command)-static_cast<int>(ui::PageCommand::AlmanacScaleFirst);
-            const auto next=widget::Scaled(prefs,percent,Limits.defaultWidth,Limits);
+            const auto next=widget::Scaled(prefs,percent,Limits.defaultWidth,Limits.defaultHeight,Limits);
             const bool saved=Apply(next);return State(true,saved);
         }
         auto next=prefs;
@@ -96,6 +96,7 @@ struct AlmanacSession::Impl {
             case ui::PageCommand::AlmanacFrostedGlass:next.acrylic=false;next.frosted=true;next.transparent=false;break;
             case ui::PageCommand::AlmanacAcrylic:next.acrylic=true;next.frosted=false;next.transparent=false;break;
             case ui::PageCommand::AlmanacMaterialNone:next.acrylic=false;next.frosted=false;next.transparent=true;break;
+            case ui::PageCommand::WidgetResetAppearance:next=widget::DefaultAppearance(prefs,Limits);break;
             case ui::PageCommand::AlmanacReset:next=widget::Defaults(Limits);next.enabled=prefs.enabled;break;
             default:return {};
         }

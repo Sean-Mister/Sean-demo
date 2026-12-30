@@ -48,11 +48,8 @@ float rrSdf(float2 p, float2 halfSize, float radius) {
 }
 float islandDistance(float2 p,float2 size,float shoulder,float radius) {
   float bounds=max(max(-p.x,p.x-size.x),max(-p.y,p.y-size.y));
-  if(p.y<shoulder) {
-    if(p.x<shoulder)return max(bounds,shoulder-length(p-float2(0,shoulder)));
-    if(p.x>size.x-shoulder)return max(bounds,shoulder-length(p-float2(size.x,shoulder)));
-    return bounds;
-  }
+  if(p.y<shoulder)
+    return max(bounds,shoulder-length(float2(min(p.x,size.x-p.x),p.y-shoulder)));
   if(p.y>size.y-radius) {
     if(p.x<shoulder+radius)return max(bounds,length(p-float2(shoulder+radius,size.y-radius))-radius);
     if(p.x>size.x-shoulder-radius)return max(bounds,length(p-float2(size.x-shoulder-radius,size.y-radius))-radius);
@@ -234,7 +231,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   float shadow = (contact + ambient) * lower;
   float mask = roundedPixelCoverage(lensPoint - halfSize, halfSize, radius, distance);
   if(optical.y<-.5) {
-    float shoulder=min(10*dpiScale,lensSize.y*.25),bottomRadius=min(28*dpiScale,lensSize.y*.25);
+    float shapeScale=readability.z>0?readability.z:dpiScale;
+    float shoulder=min(10*shapeScale,lensSize.y*.25),bottomRadius=min(28*shapeScale,lensSize.y*.25);
     float mix=saturate(-optical.y-1);
     distance=islandMorphDistance(lensPoint,lensSize,shoulder,bottomRadius,radius,mix);
     mask=islandCoverage(lensPoint,lensSize,shoulder,bottomRadius,radius,mix,distance);

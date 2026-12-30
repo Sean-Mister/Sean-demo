@@ -1,7 +1,12 @@
 #include "platform/windows/music_desktop_controls.h"
+#include "platform/windows/widget_ui/vinyl_record.h"
+#include "platform/windows/widget_ui/media_timeline_labels.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
+#include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#ifndef LUME_SYSTEM_MEDIA_ONLY
 #include "platform/windows/music_metadata.h"
 #include "platform/windows/music_provider_http.h"
+#endif
 #include "platform/windows/widget_ui/direct_write_tooltip.h"
 
 #include <windowsx.h>
@@ -67,18 +72,24 @@ struct HString {
 
 void Check(HRESULT hr) { if (FAILED(hr)) throw hr; }
 
-std::wstring Time(double seconds) {
-    const auto total = static_cast<unsigned>(std::clamp(seconds, 0.0, 1e9));
-    const auto tail = total % 60;
-    return std::to_wstring(total / 60) + L":" + (tail < 10 ? L"0" : L"") + std::to_wstring(tail);
-}
-
 struct Layout {
-    WidgetRect artwork, title, artist, elapsed, remaining, seek, buttons[3];
+    WidgetRect artwork, title, artist, lyric, elapsed, remaining, seek, buttons[3];
     float titleSize, artistSize, timeSize;
 };
 
-Layout Arrange(float w, float h) {
+Layout Arrange(float w, float h, int style = 1) {
+    if(style==2||style==3) {
+        const float design=style==2?190.f:400.f,designHeight=190.f;
+        const float k=std::min(w/design,h/designHeight);
+        const float ox=(w-design*k)/2,oy=(h-designHeight*k)/2;
+        auto r=[&](float x,float y,float width,float height){return WidgetRect{ox+x*k,oy+y*k,width*k,height*k};};
+        if(style==2)return {r(34,33,122,122),r(17,158,156,18),r(17,176,156,12),
+            {},r(46,14,98,16),{},r(46,14,98,16),
+            {r(50,82,30,30),r(80,82,30,30),r(110,82,30,30)},11*k,9*k,11*k};
+        return {r(16,23,148,148),r(184,40,198,25),r(184,67,198,20),r(184,94,198,20),
+            {},{}, {},
+            {r(190,123,38,38),r(244,119,44,44),r(304,123,38,38)},16*k,11*k,10*k};
+    }
     const int tier = w >= 560 && h >= 280 ? 2 : w >= 400 && h >= 220 ? 1 : 0;
     const float px[] = {18, 26, 36}, py[] = {14, 22, 30}, pb[] = {10, 16, 24};
     const float cover[] = {48, 64, 88}, gap[] = {6, 12, 16};
@@ -91,7 +102,7 @@ Layout Arrange(float w, float h) {
     const float tx = x + cover[tier] + metaGap[tier], tw = w - x - tx - 16;
     const float timeWidth = tier == 2 ? 64.f : 54.f;
     Layout result{{x, cy, cover[tier], cover[tier]}, {tx, cy, tw, cover[tier]/2},
-        {tx, cy+cover[tier]/2, tw, cover[tier]/2},
+        {tx, cy+cover[tier]/2, tw, cover[tier]/2}, {},
         {x, sy, timeWidth, row[tier]}, {w-x-timeWidth, sy, timeWidth, row[tier]},
         {x+timeWidth+9, sy, content-2*timeWidth-18, row[tier]}, {},
         titleSize[tier], artistSize[tier], timeSize[tier]};
@@ -116,7 +127,7 @@ std::optional<Action> AppCommandAction(LPARAM value) {
 }
 
 void Ellipsis(WidgetCanvas& canvas, const std::wstring& text, WidgetRect rect,
-              float size, float alpha, bool bold = false) {
+              float size, float alpha, bool bold = false, WidgetTextAlign align=WidgetTextAlign::Left) {
     auto value = text;
     if (canvas.MeasureText(value, size, bold) > rect.width) {
         std::size_t low = 0, high = value.size();
@@ -128,7 +139,7 @@ void Ellipsis(WidgetCanvas& canvas, const std::wstring& text, WidgetRect rect,
         if (low && value[low-1] >= 0xd800 && value[low-1] <= 0xdbff) --low;
         value = value.substr(0, low)+L"\u2026";
     }
-    canvas.Text(value, rect, size, 0xffffff, alpha, bold);
+    canvas.Text(value, rect, size, 0xffffff, alpha, bold,align);
 }
 
 void Triangle(WidgetCanvas& canvas, float cx, float cy, float width, float height,
@@ -173,6 +184,9 @@ std::vector<BYTE> ArtworkBytes(const std::string& value) {
     return bytes;
 }
 
+// The system media session already supplies artwork as in-memory image data.
+// URL and local file lookups belong to the original built-in player only.
+#ifndef LUME_SYSTEM_MEDIA_ONLY
 std::vector<BYTE> FetchCover(const music::Track& track, const music::auth::Cancelled& cancelled,
                              const music::auth::Exchange& exchange = music::auth::SendHttp) {
     if (cancelled && cancelled()) return {};
@@ -278,6 +292,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> revision_{0};
 };
+#endif
 
 std::shared_ptr<const WidgetBitmap> DecodeCover(const std::vector<BYTE>& bytes) {
     if (bytes.empty()) return {};
@@ -417,12 +432,15 @@ MusicDesktopState ProjectMusicDesktopState(const music::MusicSnapshot& snapshot)
         state.album = Wide(track.album);
         state.duration = std::isfinite(track.duration) && track.duration > 0 && track.duration <= 1e9 ?
             track.duration : 0;
-        state.position = std::isfinite(snapshot.position) ? std::clamp(snapshot.position, 0.0, state.duration) : 0;
+        state.positionKnown = ready && std::isfinite(snapshot.position) && snapshot.position >= 0;
+        if (state.positionKnown)
+            state.position = std::min(snapshot.position, state.duration > 0 ? state.duration : 1e9);
     }
-    state.canToggle = valid && ready;
-    state.canSkip = state.canToggle && !snapshot.queue.empty();
-    state.canSeek = state.canToggle && state.duration > 0;
-    state.playing = state.canToggle && snapshot.playing;
+    state.hasTrack = valid && ready;
+    state.canToggle = state.hasTrack;
+    state.canPrevious = state.canNext = state.hasTrack && !snapshot.queue.empty();
+    state.canSeek = state.positionKnown && state.duration > 0;
+    state.playing = state.hasTrack && snapshot.playing;
     if (!ready || !valid) state.title = snapshot.status == music::PlaybackStatus::Error ?
         L"\u97f3\u4e50\u4fe1\u606f\u6682\u4e0d\u53ef\u7528" : L"\u6682\u65e0\u64ad\u653e";
     else if (state.title.empty()) state.title = L"\u672a\u77e5\u6b4c\u66f2";
@@ -431,12 +449,13 @@ MusicDesktopState ProjectMusicDesktopState(const music::MusicSnapshot& snapshot)
 
 std::optional<ui::MusicPageCommand> MusicDesktopCommand(
     const MusicDesktopState& state, Action action, double position) {
-    if (!state.canToggle || !state.session || state.trackId.empty()) return {};
+    if (!state.hasTrack || !state.session || state.trackId.empty()) return {};
     switch (action) {
-    case Action::Play: if (state.playing) return {}; break;
-    case Action::Pause: if (!state.playing) return {}; break;
-    case Action::Toggle: break;
-    case Action::Previous: case Action::Next: if (!state.canSkip) return {}; break;
+    case Action::Play: if (!state.canToggle || state.playing) return {}; break;
+    case Action::Pause: if (!state.canToggle || !state.playing) return {}; break;
+    case Action::Toggle: if (!state.canToggle) return {}; break;
+    case Action::Previous: if (!state.canPrevious) return {}; break;
+    case Action::Next: if (!state.canNext) return {}; break;
     case Action::Seek:
         if (!state.canSeek || !std::isfinite(position) || position < 0) return {};
         break;
@@ -449,9 +468,12 @@ std::optional<ui::MusicPageCommand> MusicDesktopCommand(
 }
 
 struct MusicDesktopControls::Impl {
-    Impl(HINSTANCE instance, CommandHandler handler, WidgetHandler widgetHandler, WakeHandler wake)
-        : instance(instance), handler(std::move(handler)), widgetHandler(std::move(widgetHandler)),
-          coverWorker(std::move(wake)) {
+    Impl(HINSTANCE instance, CommandHandler handler, WidgetHandler widgetHandler, [[maybe_unused]] WakeHandler wake)
+        : instance(instance), handler(std::move(handler)), widgetHandler(std::move(widgetHandler))
+#ifndef LUME_SYSTEM_MEDIA_ONLY
+        , coverWorker(std::move(wake))
+#endif
+    {
         WidgetWindowPorts ports;
         ports.glassScope = lume::platform::windows::glass_scope::Music;
         ports.supportsNoMaterial = false;
@@ -459,6 +481,24 @@ struct MusicDesktopControls::Impl {
         ports.draw = [this](WidgetCanvas& canvas, float w, float h) { Draw(canvas, w, h); };
         ports.interactiveAt = [this](float x, float y) { return Hit(x, y) >= 0; };
         ports.event = [this](HWND hwnd, UINT msg, WPARAM w, LPARAM l) { return Input(hwnd, msg, w, l); };
+        ports.contentVisibilityChanged = [this](bool) { UpdateVinylTimer(); };
+        ports.menu = [this](HWND hwnd,POINT at,const widget::Preferences& value) {
+            return LumeWidgetMenu::ShowPanel(hwnd,at,{},
+                L"音乐样式",{L"标准",L"黑胶唱片",L"横版唱片"},prefs.style,
+                value.frosted,value.locked,L"新建音乐",false,true,value.acrylic);
+        };
+        ports.command = [this](UINT command,const widget::Preferences&) {
+            if(command<LumeWidgetMenu::PanelStyleCommand||command>LumeWidgetMenu::PanelStyleCommand+2)return;
+            const auto style=static_cast<int>(command-LumeWidgetMenu::PanelStyleCommand)+1;
+            if(const auto select=styleHandler){select(style);return;}
+            auto next=prefs;
+            const int scale=std::clamp(widget::ScalePercent(next,MusicDesktopControls::StyleWidth(next.style),
+                MusicDesktopControls::StyleHeight(next.style)),80,180);
+            next.style=style;
+            next=widget::Scaled(next,scale,MusicDesktopControls::StyleWidth(next.style),
+                MusicDesktopControls::StyleHeight(next.style),MusicDesktopControls::Limits);
+            if(const auto callback=this->widgetHandler)callback(WidgetAction::Bounds,next);
+        };
         ports.action = [this](WidgetAction action, const widget::Preferences& bounds) {
             const auto request = materialHandler;
             if (request && (action == WidgetAction::Liquid || action == WidgetAction::Frosted || action == WidgetAction::Acrylic)) {
@@ -475,7 +515,9 @@ struct MusicDesktopControls::Impl {
                 window->Configure(prefs);
                 break;
             case WidgetAction::Reset:
-                prefs = widget::Defaults(MusicDesktopControls::Limits);
+                {const int style=prefs.style;
+                prefs = widget::Defaults(MusicDesktopControls::Limits);prefs.style=style;
+                prefs.width=MusicDesktopControls::StyleWidth(style);}
                 prefs.enabled = true; window->Configure(prefs); break;
             default: break;
             }
@@ -547,30 +589,78 @@ struct MusicDesktopControls::Impl {
         return true;
     }
     bool external = false;
-    void Update(const music::MusicSnapshot& snapshot) {
+    MusicDesktopCapabilities capabilities;
+    static constexpr UINT_PTR VinylTimer=0x74b1;
+    void AdvanceVinyl() {
+        const auto now=GetTickCount64();
+        if(vinylTick)vinylDegrees=std::fmod(vinylDegrees+static_cast<float>(now-vinylTick)*.012f,360.f);
+        vinylTick=now;
+    }
+    void UpdateVinylTimer() {
+        if(!window)return;
+        const bool active=!stopped&&prefs.style>=2&&state.playing&&window->ContentVisible()&&motion;
+        if(active&&!vinylTimer) {
+            vinylTick=GetTickCount64();
+            vinylTimer=SetTimer(window->Handle(),VinylTimer,33,nullptr)!=0;
+            if(!vinylTimer)vinylTick=0;
+        } else if(!active&&vinylTimer) {
+            AdvanceVinyl();vinylTick=0;
+            KillTimer(window->Handle(),VinylTimer);vinylTimer=false;
+        }
+    }
+    bool Configure(const widget::Preferences& next) {
+        if(stopped||!widget::Valid(next,MusicDesktopControls::Limits))return false;
+        const auto old=prefs;prefs=next;
+        if(old.style!=next.style)CancelGesture();
+        if(!window->Configure(next)){prefs=old;return false;}
+        BOOL enabled=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);motion=enabled!=FALSE;
+        UpdateVinylTimer();UpdateTooltips();return true;
+    }
+    void Update(const music::MusicSnapshot& snapshot, std::wstring lyric) {
         if (stopped) return;
         auto next = ProjectMusicDesktopState(snapshot);
-        if (external) next.canSeek = false;
-        const bool changedState=next.session!=state.session||next.trackId!=state.trackId||
+        if (external) {
+            next.percentage = capabilities.percentage;
+            next.positionKnown = next.positionKnown && capabilities.positionKnown;
+            if (next.percentage && (next.duration != 100 || snapshot.position > 100)) next.positionKnown = false;
+            if (!next.positionKnown) next.position = 0;
+            next.canSeek = next.canSeek && next.positionKnown && capabilities.canSeek;
+            next.canToggle = next.hasTrack && capabilities.canToggle;
+            next.canPrevious = next.hasTrack && capabilities.canPrevious;
+            next.canNext = next.hasTrack && capabilities.canNext;
+        }
+        next.lyric = std::move(lyric);
+        const bool transportChanged = next.canToggle != state.canToggle || next.canSeek != state.canSeek ||
+            next.canPrevious != state.canPrevious || next.canNext != state.canNext;
+        const bool newTarget = next.session != state.session || next.trackId != state.trackId;
+        const bool unitsChanged = next.percentage != state.percentage;
+        const bool changedState=newTarget||unitsChanged||
             next.title!=state.title||next.artist!=state.artist||next.album!=state.album||
             next.status!=state.status||next.duration!=state.duration||next.position!=state.position||
-            next.playing!=state.playing||next.canToggle!=state.canToggle||next.canSkip!=state.canSkip||next.canSeek!=state.canSeek;
+            next.playing!=state.playing||next.positionKnown!=state.positionKnown||
+            next.lyric!=state.lyric||transportChanged;
         const bool changedTooltip=next.title!=state.title||next.artist!=state.artist||next.album!=state.album||
-            next.playing!=state.playing||next.canToggle!=state.canToggle;
+            next.playing!=state.playing||transportChanged;
         bool changedCover=false;
-        if (next.session != state.session || next.trackId != state.trackId ||
-            next.canToggle != state.canToggle || next.canSeek != state.canSeek) {
+        // UIA clocks may round to seconds while SMTC supplies fractions. Keep
+        // an active scrub through that change or an unrelated button update.
+        const bool timelineChanged = unitsChanged || (seeking && std::abs(next.duration - seekDuration) > 1.);
+        if (newTarget || transportChanged || timelineChanged) {
             ++generation;
-            CancelGesture();
+            if (seeking && !newTarget && !timelineChanged && next.canSeek) gestureGeneration = generation;
+            else CancelGesture();
             std::lock_guard lock(inbox->mutex);
             inbox->generation = generation;
             inbox->pending.clear();
         }
-        const bool changedTrack = next.session != state.session || next.trackId != state.trackId ||
+        if(newTarget){vinylDegrees=0;if(vinylTick)vinylTick=GetTickCount64();}
+        const bool changedTrack = newTarget ||
             (snapshot.current && currentTrack &&
                 (snapshot.current->artwork != currentTrack->artwork ||
                  snapshot.current->source != currentTrack->source));
         state = std::move(next);
+        UpdateVinylTimer();
+        if (!Enabled(focus)) focus = -1;
         currentTrack = snapshot.current;
         if (changedTrack) {
             changedCover=true;
@@ -580,7 +670,7 @@ struct MusicDesktopControls::Impl {
             metadataDirty = true;
         }
         if (seeking) preview = std::clamp(preview, 0.0, state.duration);
-        const std::string* artwork = snapshot.current && state.canToggle ? &snapshot.current->artwork : nullptr;
+        const std::string* artwork = snapshot.current && state.hasTrack ? &snapshot.current->artwork : nullptr;
         const bool accepted = artwork && artwork->size() <= kArtworkLimit &&
             (artwork->compare(0, 22, "data:image/png;base64,") == 0 ||
              artwork->compare(0, 23, "data:image/jpeg;base64,") == 0);
@@ -590,7 +680,8 @@ struct MusicDesktopControls::Impl {
             artworkData = nextArtwork;
             cover.reset(); coverAttempted = false; metadataDirty = true;
         }
-        if (snapshot.current && state.canToggle && !accepted && window->Handle()) {
+#ifndef LUME_SYSTEM_MEDIA_ONLY
+        if (snapshot.current && state.hasTrack && !accepted && window->Handle()) {
             coverWorker.Request(*snapshot.current);
             if (auto bytes = coverWorker.Take(*snapshot.current)) {
                 changedCover=true;
@@ -599,10 +690,11 @@ struct MusicDesktopControls::Impl {
                 coverAttempted = true;
                 metadataDirty = true;
             }
-        } else if (!snapshot.current || !state.canToggle || accepted) {
+        } else if (!snapshot.current || !state.hasTrack || accepted) {
             coverWorker.Cancel();
             coverBytes.clear();
         }
+#endif
         if (state.title != published.title || state.artist != published.artist ||
             state.album != published.album || state.trackId != published.trackId) metadataDirty = true;
         if (controls&&(changedState||metadataDirty)) Publish();
@@ -635,11 +727,13 @@ struct MusicDesktopControls::Impl {
             }
         }
         UpdateTooltips();
-        if (state.canToggle && artworkData.empty()) {
+#ifndef LUME_SYSTEM_MEDIA_ONLY
+        if (state.hasTrack && artworkData.empty()) {
             // Update is called by the shell on a worker completion; Show starts
             // the current cover even when no playback notification follows.
             if (currentTrack) coverWorker.Request(*currentTrack);
         }
+#endif
         return true;
     }
     void UpdateTooltips() {
@@ -652,6 +746,7 @@ struct MusicDesktopControls::Impl {
             state.title + L"\n" + state.artist + L"\n" + state.album};
         SetWindowTextW(window->Handle(), (L"Lume Music: "+state.title).c_str());
         for (UINT_PTR id = 1; id <= 5; ++id) {
+            if (id <= 4 && !Enabled(static_cast<int>(id)-1)) tooltipText[id-1].clear();
             const auto r = id <= 3 ? layout.buttons[id-1] : id == 4 ? layout.seek :
                 WidgetRect{layout.title.x, layout.title.y, layout.title.width,
                     layout.title.height+layout.artist.height};
@@ -664,17 +759,25 @@ struct MusicDesktopControls::Impl {
         }
     }
     void CancelGesture() {
+        const bool held = pressed >= 0;
         pressed = -1; seeking = false;
-        if (window && window->Handle() && GetCapture() == window->Handle()) ReleaseCapture();
+        if (held && window && window->Handle() && GetCapture() == window->Handle()) ReleaseCapture();
     }
     void Hide() {
+        if(vinylTimer) {
+            AdvanceVinyl();vinylTick=0;
+            if(window->Handle())KillTimer(window->Handle(),VinylTimer);
+            vinylTimer=false;
+        }
         CancelGesture();
         if (window->Handle()) prefs = window->PreferredBounds();
         prefs.enabled = false;
         if (tooltip) { DestroyWindow(tooltip); tooltip = nullptr; }
         if (window->Handle()) RemoveWindowSubclass(window->Handle(), WidgetProc, 1);
         window->Stop();
+#ifndef LUME_SYSTEM_MEDIA_ONLY
         coverWorker.Cancel();
+#endif
         coverBytes.clear();
         cover.reset(); coverAttempted = false; focus = -1; hover = -1;
     }
@@ -790,8 +893,8 @@ struct MusicDesktopControls::Impl {
             }
             Check(controls->put_IsPlayEnabled(state.canToggle));
             Check(controls->put_IsPauseEnabled(state.canToggle));
-            Check(controls->put_IsNextEnabled(state.canSkip));
-            Check(controls->put_IsPreviousEnabled(state.canSkip));
+            Check(controls->put_IsNextEnabled(state.canNext));
+            Check(controls->put_IsPreviousEnabled(state.canPrevious));
             const auto status = !state.canToggle ? Media::MediaPlaybackStatus_Closed :
                 state.playing ? Media::MediaPlaybackStatus_Playing :
                 state.status == music::PlaybackStatus::Paused ? Media::MediaPlaybackStatus_Paused :
@@ -830,7 +933,9 @@ struct MusicDesktopControls::Impl {
     void Shutdown() {
         if (stopped) return;
         stopped = true; *alive = false;
+#ifndef LUME_SYSTEM_MEDIA_ONLY
         coverWorker.Stop();
+#endif
         Disable(); Hide();
         artworkData.clear(); handler = {}; widgetHandler = {}; state = {};
     }
@@ -839,14 +944,33 @@ struct MusicDesktopControls::Impl {
         GetClientRect(hwnd, &rect);
         const auto dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
         return Arrange(static_cast<float>(rect.right)*96/std::max(1u, dpi),
-            static_cast<float>(rect.bottom)*96/std::max(1u, dpi));
+            static_cast<float>(rect.bottom)*96/std::max(1u, dpi),prefs.style);
     }
-    bool Enabled(int control) const { return control == 3 ? state.canSeek :
-        control == 1 ? state.canToggle : (control == 0 || control == 2) && state.canSkip; }
+    bool Enabled(int control) const {
+        switch (control) {
+        case 0: return state.canPrevious;
+        case 1: return state.canToggle;
+        case 2: return state.canNext;
+        case 3: return prefs.style!=3&&state.canSeek;
+        default: return false;
+        }
+    }
     int Hit(float x, float y) const {
         const auto layout = Geometry();
         for (int i = 0; i < 3; ++i) if (Contains(layout.buttons[i], x, y)) return i;
-        return Contains(layout.seek, x, y) ? 3 : -1;
+        if (prefs.style == 2 && OverRecord(layout, x, y)) return 1;
+        // The thumb extends beyond both ends. Consume this area even for
+        // read-only tracks so a scrub cannot start a native window move.
+        auto band = layout.seek;
+        band.x -= 8;
+        band.width += 16;
+        return Contains(band, x, y) ? 3 : -1;
+    }
+    static bool OverRecord(const Layout& layout, float x, float y) {
+        const float rx=layout.artwork.width/2, ry=layout.artwork.height/2;
+        if(rx<=0||ry<=0)return false;
+        const float dx=(x-layout.artwork.x-rx)/rx,dy=(y-layout.artwork.y-ry)/ry;
+        return dx*dx+dy*dy<=1;
     }
     void SeekAt(float x) {
         const auto rect = Geometry().seek;
@@ -858,6 +982,15 @@ struct MusicDesktopControls::Impl {
             control == 1 ? Action::Toggle : Action::Next);
     }
     std::optional<LRESULT> Input(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+        if(msg==WM_TIMER&&w==VinylTimer) {
+            UpdateVinylTimer();
+            if(vinylTimer){AdvanceVinyl();window->Paint();}
+            return 0;
+        }
+        if(msg==WM_SETTINGCHANGE) {
+            BOOL enabled=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);
+            motion=enabled!=FALSE;UpdateVinylTimer();return {};
+        }
         if (msg == WM_SIZE || msg == WM_DPICHANGED) { UpdateTooltips(); return {}; }
         const auto dpi = std::max(1u, GetDpiForWindow(hwnd));
         const float x = static_cast<float>(GET_X_LPARAM(l))*96/dpi;
@@ -866,26 +999,39 @@ struct MusicDesktopControls::Impl {
             const auto hit = Hit(x, y);
             if (hit < 0) return {};
             if (!Enabled(hit)) return 0;
-            SetFocus(hwnd); focus = pressed = hit; gestureGeneration = generation;
+            const auto before = generation;
+            SetFocus(hwnd);
+            if (before != generation || !Enabled(hit) || hwnd != window->Handle()) return 0;
+            keyboardFocus = false;
+            focus = pressed = hit; gestureGeneration = generation;
             SetCapture(hwnd);
+            if (GetCapture() != hwnd || pressed != hit || gestureGeneration != generation) {
+                CancelGesture(); return 0;
+            }
             seeking = hit == 3;
-            if (seeking) SeekAt(x);
+            if (seeking) { seekDuration = state.duration; SeekAt(x); }
             window->Paint(); return 0;
         }
         if (msg == WM_MOUSEMOVE) {
             const int hit = Hit(x, y);
-            if (seeking) { SeekAt(x); window->Paint(); return 0; }
+            if (seeking) {
+                if (!(w & MK_LBUTTON) || GetCapture() != hwnd) CancelGesture();
+                else { SetCursor(LoadCursorW(nullptr, IDC_HAND)); SeekAt(x); }
+                window->Paint(); return 0;
+            }
+            if (Enabled(hit)) SetCursor(LoadCursorW(nullptr, IDC_HAND));
             if (hover != hit) { hover = hit; window->Paint(); }
             return {};
         }
         if (msg == WM_MOUSELEAVE) { hover = -1; window->Paint(); return {}; }
         if (msg == WM_LBUTTONUP && pressed >= 0) {
             const int control = pressed;
-            const bool accept = gestureGeneration == generation && Enabled(control) &&
+            const auto before = gestureGeneration;
+            const bool accept = GetCapture() == hwnd && before == generation && Enabled(control) &&
                 (seeking || Hit(x, y) == control);
             if (seeking) SeekAt(x);
             CancelGesture(); window->Paint();
-            if (accept) Activate(control);
+            if (accept && before == generation && Enabled(control)) Activate(control);
             return 0;
         }
         if (msg == WM_CAPTURECHANGED || msg == WM_KILLFOCUS) {
@@ -895,13 +1041,16 @@ struct MusicDesktopControls::Impl {
         }
         if (msg == WM_KEYDOWN) {
             if (w == VK_ESCAPE) { CancelGesture(); window->Paint(); return 0; }
+            if (pressed >= 0) return 0;
             if (w == VK_TAB) {
+                keyboardFocus = true;
                 const int step = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
                 if (focus < 0 && step < 0) focus = 0;
                 for (int i = 0; i < 4; ++i) {
                     focus = (focus+step+4)%4;
                     if (Enabled(focus)) break;
                 }
+                if (!Enabled(focus)) focus = -1;
                 window->Paint(); return 0;
             }
             if ((l & (1LL << 30)) != 0) return 0;
@@ -910,8 +1059,9 @@ struct MusicDesktopControls::Impl {
             }
             if (focus == 3 && state.canSeek) {
                 if (w == VK_LEFT || w == VK_RIGHT || w == VK_HOME || w == VK_END) {
+                    const double step = state.percentage ? 1. : 5.;
                     const double position = w == VK_HOME ? 0 : w == VK_END ? state.duration :
-                        std::clamp(state.position+(w == VK_LEFT ? -5 : 5), 0.0, state.duration);
+                        std::clamp(state.position+(w == VK_LEFT ? -step : step), 0.0, state.duration);
                     Dispatch(Action::Seek, position); return 0;
                 }
             }
@@ -919,12 +1069,13 @@ struct MusicDesktopControls::Impl {
         return {};
     }
     void Draw(WidgetCanvas& canvas, float w, float h) {
-        if (stopped || !std::isfinite(w) || !std::isfinite(h) || w < 320 || h < 152) return;
-        const auto layout = Arrange(w, h);
+        if (stopped || !std::isfinite(w) || !std::isfinite(h) || w < 152 || h < 152) return;
+        const auto layout = Arrange(w, h,prefs.style);
         if (!coverAttempted) {
             cover = DecodeCover(artworkData.empty() ? coverBytes : ArtworkBytes(artworkData));
             coverAttempted = true;
         }
+        if(prefs.style==2||prefs.style==3){DrawVinyl(canvas,w,h,layout);return;}
         const auto art = layout.artwork;
         canvas.Rounded(art, 6, 0xffffff, .08f);
         if (cover) canvas.ImageBitmap(cover, art);
@@ -936,12 +1087,11 @@ struct MusicDesktopControls::Impl {
         }
         Ellipsis(canvas, state.title.empty() ? L"\u6682\u65e0\u64ad\u653e" : state.title,
             layout.title, layout.titleSize, 1, true);
-        Ellipsis(canvas, state.canToggle ? (state.artist.empty() ? state.album : state.artist) : L"",
+        Ellipsis(canvas, state.hasTrack ? (state.artist.empty() ? state.album : state.artist) : L"",
             layout.artist, layout.artistSize, .7f);
-        const bool hasTimeline = state.duration > 0;
-        const auto position = hasTimeline ? std::clamp(seeking ? preview : state.position, 0.0, state.duration) : 0.0;
-        const auto elapsed = hasTimeline ? Time(position) : L"--:--";
-        const auto remaining = hasTimeline ? L"-"+Time(state.duration-position) : L"--:--";
+        const bool hasTimeline = state.positionKnown && state.duration > 0;
+        const auto position = seeking ? preview : state.position;
+        const auto [elapsed, remaining] = TimelineLabels(state.percentage, state.positionKnown, position, state.duration);
         const auto textWidth = std::max(canvas.MeasureText(elapsed, layout.timeSize),
             canvas.MeasureText(remaining, layout.timeSize));
         const float timeSize = layout.timeSize*std::min(1.f, layout.elapsed.width/std::max(1.f, textWidth));
@@ -949,10 +1099,13 @@ struct MusicDesktopControls::Impl {
         canvas.Text(remaining, layout.remaining, timeSize, 0xffffff, .72f, false, WidgetTextAlign::Right);
         const auto seek = layout.seek;
         const float progress = hasTimeline ? static_cast<float>(position/state.duration) : 0;
-        canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width, 6}, 3, 0xffffff, .34f);
+        if (hasTimeline) canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width, 6}, 3, 0xffffff, .34f);
         if (progress > 0) canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width*progress, 6}, 3, 0xffffff);
-        if (hasTimeline) canvas.Rounded({seek.x+seek.width*progress-5, seek.y+seek.height/2-5, 10, 10}, 5, 0xffffff);
-        if (focus == 3) canvas.Line(seek.x, seek.y+seek.height-1, seek.x+seek.width, seek.y+seek.height-1, 0xffffff);
+        if (state.canSeek) {
+            const float cx = seek.x+seek.width*progress, cy = seek.y+seek.height/2;
+            if (keyboardFocus && focus == 3) canvas.Rounded({cx-8, cy-8, 16, 16}, 8, 0xffffff, .2f);
+            canvas.Rounded({cx-5, cy-5, 10, 10}, 5, 0xffffff);
+        }
         for (int i = 0; i < 3; ++i) {
             const auto& button = layout.buttons[i];
             if (Enabled(i) && (hover == i || pressed == i || focus == i)) {
@@ -963,22 +1116,65 @@ struct MusicDesktopControls::Impl {
             DrawTransportIcon(canvas, layout.buttons[i], i, state.playing, Enabled(i));
         }
     }
+    void DrawVinyl(WidgetCanvas& c,float w,float h,const Layout& layout) {
+        const bool square=prefs.style==2;
+        const float k=std::min(w/(square?190.f:400.f),h/190.f);
+        const auto art=layout.artwork;
+        const float cx=art.x+art.width/2,cy=art.y+art.height/2;
+        const double position=seeking?preview:state.position;
+        const float progress=state.positionKnown&&state.duration>0 ?
+            static_cast<float>(std::clamp(position/state.duration,0.0,1.0)) : 0.f;
+        DrawVinylRecord(c,art,k,{cover,progress,vinylDegrees,square,state.hasTrack,state.playing});
+        Ellipsis(c,state.title.empty()?L"暂无播放":state.title,layout.title,layout.titleSize,1,false,
+            square?WidgetTextAlign::Center:WidgetTextAlign::Left);
+        Ellipsis(c,state.hasTrack?(square&&!state.lyric.empty()?state.lyric:
+            (state.artist.empty()?state.album:state.artist)):L"",layout.artist,layout.artistSize,.72f,false,
+            square?WidgetTextAlign::Center:WidgetTextAlign::Left);
+        if(!square)
+            Ellipsis(c,state.hasTrack?(state.lyric.empty()?L"暂无歌词":state.lyric):L"",
+                layout.lyric,11*k,.83f,false);
+        const auto labels=TimelineLabels(state.percentage,state.positionKnown,position,state.duration);
+        const auto total=TimelineLabels(state.percentage,false,0,state.duration).remaining;
+        if(square) {
+            c.Text(L"音乐",{w/2-35*k,(h-190*k)/2+3*k,70*k,14*k},10*k,0xffffff,.5f,true,WidgetTextAlign::Center);
+            const auto value=state.percentage?labels.elapsed:labels.elapsed+L" / "+total;
+            c.Text(value,layout.elapsed,layout.timeSize,0xffffff,.88f,false,WidgetTextAlign::Center);
+            if(hover==3||focus==3)c.Rounded(layout.seek,4*k,0xffffff,.08f);
+        }
+        const bool vinylControlsVisible=square&&
+            ((hover>=0&&hover<3)||(pressed>=0&&pressed<3)||(keyboardFocus&&focus>=0&&focus<3));
+        if(vinylControlsVisible)c.Ellipse({cx-43*k,cy-15*k,86*k,30*k},0x090b0e,.76f);
+        for(int i=0;i<3;++i) {
+            const bool highlighted=hover==i||pressed==i||(keyboardFocus&&focus==i);
+            if(square&&!vinylControlsVisible)continue;
+            const auto button=layout.buttons[i];
+            if(highlighted)c.Rounded(button,button.height/2,0xffffff,pressed==i?.24f:.17f);
+            DrawTransportIcon(c,button,i,state.playing,Enabled(i));
+        }
+    }
 
     HINSTANCE instance;
     CommandHandler handler;
     WidgetHandler widgetHandler;
     MaterialHandler materialHandler;
+    std::function<void(int)> styleHandler;
     std::unique_ptr<NativeWidgetWindow> window;
     widget::Preferences prefs = widget::Defaults(MusicDesktopControls::Limits);
     MusicDesktopState state, published;
     std::string artworkData;
     std::optional<music::Track> currentTrack;
+#ifndef LUME_SYSTEM_MEDIA_ONLY
     CoverWorker coverWorker;
+#endif
     std::vector<BYTE> coverBytes;
     std::shared_ptr<const WidgetBitmap> cover;
     std::array<std::wstring, 5> tooltipText;
     bool coverAttempted = false, metadataDirty = true, stopped = false;
-    bool seeking = false;
+    bool seeking = false, keyboardFocus = false;
+    bool vinylTimer=false,motion=true;
+    float vinylDegrees=0;
+    ULONGLONG vinylTick=0;
+    double seekDuration = 0;
     int pressed = -1, hover = -1, focus = -1;
     double preview = 0;
     std::uint64_t generation = 0, gestureGeneration = 0;
@@ -996,6 +1192,7 @@ struct MusicDesktopControls::Impl {
     HRESULT result = S_FALSE;
 };
 
+#ifndef LUME_SYSTEM_MEDIA_ONLY
 struct MusicCoverResolver::Impl {
     explicit Impl(std::function<void()> wake) : worker(std::move(wake)) {}
     CoverWorker worker;
@@ -1027,21 +1224,26 @@ std::string MusicCoverResolver::Resolve(const music::Track& track) {
     }
     return impl_->url;
 }
+#endif
 
 MusicDesktopControls::MusicDesktopControls(HINSTANCE instance, CommandHandler callback,
                                             WidgetHandler widgetCallback, WakeHandler wake)
     : impl_(std::make_unique<Impl>(instance, std::move(callback), std::move(widgetCallback), std::move(wake))) {}
 MusicDesktopControls::~MusicDesktopControls() = default;
-void MusicDesktopControls::Update(const music::MusicSnapshot& snapshot) { impl_->Update(snapshot); }
-void MusicDesktopControls::SetExternal(bool external) {
+void MusicDesktopControls::Update(const music::MusicSnapshot& snapshot, std::wstring lyric) {
+    impl_->Update(snapshot, std::move(lyric));
+}
+void MusicDesktopControls::SetExternal(bool external, MusicDesktopCapabilities capabilities) {
+    impl_->capabilities = capabilities;
     if (impl_->external == external) return;
+    impl_->CancelGesture();
     impl_->external = external; impl_->metadataDirty = true;
 }
 bool MusicDesktopControls::Configure(const widget::Preferences& prefs) {
-    if (impl_->stopped || !impl_->window->Configure(prefs)) return false;
-    impl_->prefs = prefs; return true;
+    return impl_->Configure(prefs);
 }
 void MusicDesktopControls::SetMaterialSelectionHandler(MaterialHandler handler) { impl_->materialHandler = std::move(handler); }
+void MusicDesktopControls::SetStyleSelectionHandler(std::function<void(int)> handler) { impl_->styleHandler = std::move(handler); }
 void MusicDesktopControls::SetGlassScope(std::uint32_t scope) { impl_->window->SetGlassScope(scope); }
 bool MusicDesktopControls::Show() { return impl_->Show(); }
 void MusicDesktopControls::Hide() { impl_->Hide(); }

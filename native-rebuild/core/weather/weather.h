@@ -37,6 +37,7 @@ struct ForecastHour {
     int weatherCode = 999;
     std::string condition;
     std::optional<bool> isDay;
+    std::optional<double> precipitationAmount; // Millimetres during this forecast hour.
 };
 struct ForecastDay {
     std::string date;

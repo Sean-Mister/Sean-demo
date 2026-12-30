@@ -24,7 +24,7 @@ bool DecodePreferences(const std::string& text,Preferences& out){
         if(styled){
             if(!value["style"].is_number_integer())return false;
             const auto style=value["style"].get<long long>();
-            if(style<1||style>4)return false;
+            if(style<1||style>5)return false;
             p.style=static_cast<int>(style);
         }
         p.city=value["city"].get<std::string>();
@@ -34,7 +34,7 @@ bool DecodePreferences(const std::string& text,Preferences& out){
 }
 bool EncodePreferences(const Preferences& p,std::string& out){
     std::string window;
-    if(!ValidCity(p.city)||p.style<1||p.style>4||!widget::Encode(p.window,window,WindowLimits))return false;
+    if(!ValidCity(p.city)||p.style<1||p.style>5||!widget::Encode(p.window,window,WindowLimits))return false;
     out="{\"city\":\""+p.city+"\",\"style\":"+std::to_string(p.style)+",\"window\":"+window+"}";return true;
 }
 LoadedPreferences PreferencesStore::Load(const std::string& path)const{

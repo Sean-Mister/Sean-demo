@@ -122,6 +122,26 @@ void CacheLifecycle() {
     Check(!mask.Apply(invalid, width, height, radius, mix, scale) && mask.Generation() == generation,
         "invalid bitmap does not disturb a valid cache");
 }
+void LightOutline() {
+    IslandShapeMask mask;
+    for (const float mix : {0.f, .5f, 1.f}) {
+        for (const auto background : {0xff000000u, 0x01000000u}) {
+            WidgetBitmap frame{200, 48, std::vector<std::uint32_t>(200 * 48, background)};
+            Check(mask.Apply(frame, 200, 48, 24, mix, 1.25f, true), "render the light outline");
+            const auto edge = frame.pixels[100];
+            Check((edge & 255) > 0 && (edge >> 24) >= (edge & 255) &&
+                  frame.pixels[200 * 47 + 100] == edge,
+                  "top and bottom strokes work on opaque and translucent panes");
+            Check(frame.pixels[200 * 24 + 100] == background && frame.pixels[200 * 3] == 0,
+                  "the outline leaves the interior intact and masks the corners");
+            const auto generation = mask.Generation();
+            std::fill(frame.pixels.begin(), frame.pixels.end(), background);
+            mask.Apply(frame, 200, 48, 24, mix, 1.25f, false);
+            Check(mask.Generation() == generation + 1 && frame.pixels[100] == background,
+                  "disabling the stroke invalidates only the sparse geometry");
+        }
+    }
+}
 void FractionalEdges() {
     IslandShapeMask mask;
     unsigned cases = 0;
@@ -273,8 +293,20 @@ void Benchmark() {
         << " entries=" << warm.EntryCount() << '/' << source.pixels.size() << '\n';
 }
 }
+void ShoulderContinuity() {
+    using namespace lume::dynamic_island;
+    for (const float scale : {.75f, 1.f, 1.25f, 1.5f, 2.f}) {
+        const float w=804*scale, h=188*scale, shoulder=10*scale;
+        for (const float x : {shoulder+.5f,w-shoulder-.5f}) {
+            const auto distance=[&](float y) { return AttachedShapeDistance(x,y,w,h,shoulder,28*scale); };
+            Check(std::abs(distance(shoulder-.5f)-distance(shoulder+.5f))<.03f,
+                  "arc and vertical wall meet without a one-pixel refraction jump");
+        }
+    }
+}
 int main() {
-    Equivalence(); FractionalEdges(); SmallFractionalEdges(); SeparatedEdgeBoundaries();
+    ShoulderContinuity();
+    Equivalence(); LightOutline(); FractionalEdges(); SmallFractionalEdges(); SeparatedEdgeBoundaries();
     OverlappingCornerFallback(); RandomGeometryEquivalence(); CacheLifecycle(); Benchmark();
     std::cout << "island shape mask failures=" << failures << '\n';
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

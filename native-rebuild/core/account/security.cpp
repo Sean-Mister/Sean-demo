@@ -205,16 +205,22 @@ Bytes Unbase64(std::string_view s) {
     return out;
 }
 std::string PkceChallenge(std::string_view verifier) { return Base64(Digest(verifier)); }
-std::string Transaction::Begin(std::int64_t now) {
+std::string LoginRedirectUri(std::uint16_t loopbackPort) {
+    if (!loopbackPort) return CallbackUri;
+    return "http://127.0.0.1:" + std::to_string(loopbackPort) + "/login";
+}
+std::string Transaction::Begin(std::int64_t now, std::uint16_t loopbackPort) {
     Cancel();
+    loopbackPort_ = loopbackPort;
     state = Base64(RandomBytes(32)); nonce = Base64(RandomBytes(32)); verifier = Base64(RandomBytes(32));
     expires = now + LoginTransactionSeconds; active = true;
     return std::string(Issuer) + "/login/oauth/authorize?client_id=" + ClientId +
-        "&response_type=code&redirect_uri=lume%3A%2F%2Flogin&scope=openid%20profile%20email%20phone%20offline_access" +
+        "&response_type=code&redirect_uri=" + UrlEncode(LoginRedirectUri(loopbackPort_)) +
+        "&scope=openid%20profile%20email%20phone%20offline_access" +
         "&state=" + state + "&nonce=" + nonce + "&code_challenge=" + PkceChallenge(verifier) + "&code_challenge_method=S256";
 }
 void Transaction::Cancel() {
-    active = false;
+    active = false; loopbackPort_ = 0;
     std::fill(state.begin(), state.end(), '\0'); std::fill(nonce.begin(), nonce.end(), '\0');
     std::fill(verifier.begin(), verifier.end(), '\0');
     state.clear(); nonce.clear(); verifier.clear(); expires = 0;
@@ -224,7 +230,8 @@ Grant Transaction::Complete(std::string_view uri, std::int64_t now) {
     if (now >= expires) { Cancel(); throw Failure(Error::CallbackExpired); }
     if (uri.size() > 8192 || uri.find_first_of("#\\\r\n\t ") != uri.npos) throw Failure(Error::CallbackInvalid);
     auto q = uri.find('?');
-    if (q == uri.npos || (uri.substr(0, q) != CallbackUri && uri.substr(0, q) != "lume://login/"))
+    const auto origin = uri.substr(0, q);
+    if (q == uri.npos || (origin != LoginRedirectUri(loopbackPort_) && (loopbackPort_ || origin != "lume://login/")))
         throw Failure(Error::CallbackInvalid);
     std::map<std::string, std::string> params;
     const std::set<std::string> allowed{"code", "state", "iss", "session_state", "error", "error_description", "error_uri"};
@@ -252,7 +259,19 @@ Grant Transaction::Complete(std::string_view uri, std::int64_t now) {
     }
     if (!params.count("code") || params["code"].empty() || params.count("error_description") || params.count("error_uri"))
         throw Failure(Error::CallbackInvalid);
-    Grant out{params["code"], nonce, verifier}; Cancel(); return out;
+    Grant out{params["code"], nonce, verifier, loopbackPort_}; Cancel(); return out;
+}
+bool ValidMembershipPaymentId(std::string_view id) noexcept {
+    return !id.empty() && id.size() <= 100 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_';
+    });
+}
+std::int64_t MembershipAmountFen(std::string_view planId) noexcept {
+    if (planId == "monthly") return 200;
+    if (planId == "yearly") return 800;
+    if (planId == "lifetime") return 1500;
+    return 0;
 }
 bool ValidTarget(Target target, std::string_view method, std::string_view url, bool bearer) noexcept {
     try {
@@ -288,6 +307,16 @@ bool ValidTarget(Target target, std::string_view method, std::string_view url, b
                     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                         (c >= '0' && c <= '9') || c == '-' || c == '_';
                 });
+        }
+        case Target::MembershipCheckout:
+            return auth && bearer && method == "POST" &&
+                u.path == "/api/lume/membership/checkout" && u.query.empty();
+        case Target::MembershipStatus: {
+            constexpr std::string_view prefix = "paymentId=";
+            return auth && bearer && method == "GET" &&
+                u.path == "/api/lume/membership/checkout-status" &&
+                u.query.substr(0, prefix.size()) == prefix &&
+                ValidMembershipPaymentId(u.query.substr(prefix.size()));
         }
         }
     } catch (...) {}

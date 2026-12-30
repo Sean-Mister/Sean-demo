@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <memory>
 #include <functional>
+#include <string_view>
 
 namespace lume::platform::windows {
 namespace control_center { class PanelWorker; }
@@ -15,6 +16,7 @@ class ControlCenterWindow final {
     // The panel follows the Dock's material: Lume liquid or frosted glass,
     // or an opaque dark panel for "none".
     enum class Material { Liquid, Frosted, None, Acrylic };
+    enum class Page { Home, Wifi, Bluetooth, Sound, Display, Focus, Battery };
     ControlCenterWindow();
     explicit ControlCenterWindow(std::shared_ptr<control_center::PanelWorker> worker, std::function<bool(HWND,const wchar_t*)> openSettings = {},
                                  std::shared_ptr<control_center::PanelWorker> bluetoothWorker = {});
@@ -24,7 +26,7 @@ class ControlCenterWindow final {
     // anchor: the control center icon on screen. Opens above it, or closes
     // when already open. A click that just closed the panel does not reopen it.
     bool Toggle(HINSTANCE instance, HWND owner, RECT anchor, Material material = Material::Liquid,
-                dock::Edge edge = dock::Edge::Bottom);
+                dock::Edge edge = dock::Edge::Bottom, Page page = Page::Home, bool fromMenuBar = false);
     // Read one system snapshot asynchronously into a hidden lightweight HWND.
     // No browser/canvas/material is created and no hidden polling is retained.
     bool Prewarm(HINSTANCE instance, HWND owner, Material material = Material::Liquid);
@@ -32,8 +34,11 @@ class ControlCenterWindow final {
     bool IsOpen() const noexcept;
     HWND Handle() const noexcept;
     static void SetEnglish(bool english);
+    static void SetLanguage(std::string_view language);
+    void RefreshLanguage();
   private:
-    bool Create(HINSTANCE instance, HWND owner, RECT anchor, Material material, bool show, dock::Edge edge = dock::Edge::Bottom);
+    bool Create(HINSTANCE instance, HWND owner, RECT anchor, Material material, bool show, dock::Edge edge = dock::Edge::Bottom,
+                Page page = Page::Home, bool fromMenuBar = false);
     struct Impl;
     std::shared_ptr<Impl> impl_;
     std::shared_ptr<control_center::PanelWorker> worker_;

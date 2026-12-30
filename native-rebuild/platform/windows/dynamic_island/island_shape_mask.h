@@ -15,21 +15,25 @@ namespace lume::platform::windows {
 class IslandShapeMask final {
 public:
     bool Apply(WidgetBitmap& bitmap, float width, float height, float radius,
-               float mix, float scale) {
+               float mix, float scale, bool lightOutline = false) {
         const std::size_t count = static_cast<std::size_t>(bitmap.width) * bitmap.height;
         if (!bitmap.width || !bitmap.height || count > MaxPixels || bitmap.pixels.size() != count ||
             !std::isfinite(width) || !std::isfinite(height) || !std::isfinite(radius) ||
             !std::isfinite(mix) || !std::isfinite(scale) || width <= 0 || height <= 0 ||
             width > 8192 || height > 8192 || radius < 0 || scale <= 0) return false;
-        const Key next{bitmap.width, bitmap.height, width, height, radius, mix, scale};
+        const Key next{bitmap.width, bitmap.height, width, height, radius, mix, scale, lightOutline};
         if (!valid_ || !(key_ == next)) Build(next);
         for (const auto& entry : entries_) {
             auto& pixel = bitmap.pixels[entry.index];
             if (!pixel) continue;
             if (!entry.coverage) { pixel = 0; continue; }
             std::uint32_t result = 0;
-            for (const unsigned shift : {0u, 8u, 16u, 24u})
-                result |= ((((pixel >> shift) & 255) * entry.coverage + 32) / 64) << shift;
+            for (const unsigned shift : {0u, 8u, 16u, 24u}) {
+                auto channel = (pixel >> shift) & 255;
+                // Source-over white before masking, including the premultiplied alpha.
+                if (entry.white) channel += ((255 - channel) * entry.white + 127) / 255;
+                result |= ((channel * entry.coverage + 32) / 64) << shift;
+            }
             pixel = result;
         }
         return true;
@@ -45,14 +49,15 @@ public:
 
 private:
     static constexpr std::size_t MaxPixels = 16777216;
-    struct Entry { std::uint32_t index; std::uint8_t coverage; };
+    struct Entry { std::uint32_t index; std::uint8_t coverage, white; };
     struct Key {
         unsigned bitmapWidth, bitmapHeight;
         float width, height, radius, mix, scale;
+        bool lightOutline;
         bool operator==(const Key& other) const {
             return bitmapWidth == other.bitmapWidth && bitmapHeight == other.bitmapHeight &&
                 width == other.width && height == other.height && radius == other.radius &&
-                mix == other.mix && scale == other.scale;
+                mix == other.mix && scale == other.scale && lightOutline == other.lightOutline;
         }
     };
     Key key_{};
@@ -65,8 +70,7 @@ private:
         key_ = key;
         valid_ = true;
         ++generation_;
-        // FinishShape bypasses masking entirely for the capsule endpoint.
-        if (key.mix <= 0) return;
+        if (key.mix <= 0 && !key.lightOutline) return;
         const float mix = std::clamp(key.mix, 0.f, 1.f);
         const unsigned liveWidth = std::min(key.bitmapWidth, static_cast<unsigned>(std::ceil(key.width)));
         const unsigned liveHeight = std::min(key.bitmapHeight, static_cast<unsigned>(std::ceil(key.height)));
@@ -100,10 +104,15 @@ private:
                     key.width, key.height, key.radius, mix, key.scale) <= 0 ? 1u : 0u;
             return coverage;
         };
+        // Keep just the sparse border, never a second full-size bitmap.
+        const float outlineReach = .5f + std::clamp(.75f * key.scale, 1.f, 1.5f);
         const auto record = [&](unsigned x, unsigned y, unsigned coverage) {
-            if (coverage < 64) entries_.push_back({
+            std::uint8_t white = 0;
+            if (key.lightOutline && coverage)
+                white = static_cast<std::uint8_t>(std::lround(145.f * std::clamp(outlineReach + distanceAt(x,y), 0.f, 1.f)));
+            if (coverage < 64 || white) entries_.push_back({
                     static_cast<std::uint32_t>(static_cast<std::size_t>(y) * key.bitmapWidth + x),
-                    static_cast<std::uint8_t>(coverage)});
+                    static_cast<std::uint8_t>(coverage), white});
         };
         // On separate left/right half-planes both source distances decrease
         // toward the centre. The attached outline needs enough room for its
@@ -160,14 +169,17 @@ private:
         };
         for (unsigned y = 0; y < liveHeight; ++y) {
             scan(y, 0, band, false);
-            if (band < right && static_cast<float>(y) + .9375f > key.height) {
+            const float centerY = static_cast<float>(y) + .5f;
+            if (band < right && (static_cast<float>(y) + .9375f > key.height ||
+                (key.lightOutline && std::min(centerY, key.height - centerY) < outlineReach))) {
                 // In this last partial row, every centre-strip x lies more
                 // than two pixels past both corner reaches. At the centre and
                 // all subpixels, y-height dominates the horizontal terms for
                 // both shapes. Evaluating the unchanged formula once therefore
                 // gives the identical coverage for every x in this strip.
                 const unsigned coverage = coverageAt(band, y);
-                if (coverage < 64) for (unsigned x = band; x < right; ++x) record(x, y, coverage);
+                if (coverage < 64 || key.lightOutline)
+                    for (unsigned x = band; x < right; ++x) record(x, y, coverage);
             }
             scan(y, right, liveWidth, true);
         }

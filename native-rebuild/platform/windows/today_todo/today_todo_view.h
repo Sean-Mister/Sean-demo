@@ -9,7 +9,9 @@ class TodayTodoView final {
 public:
     void Update(todo::RepositorySnapshot,const todo::ILocalTimePort&,todo::Millis);
     void Draw(WidgetCanvas&,float width,float height);
+    void SetTextColor(unsigned color){textColor_=color;}
     int Hit(float x,float y) const; // -1 background, otherwise the row under the pointer
+    CalendarRect VisibleRow(int hit) const;
     TodayTodoAction ActionAt(float x,float y) const;
     bool Scroll(float delta,bool absolute=false);
     float ScrollOffset()const{return scroll_;}
@@ -28,5 +30,6 @@ private:
     CalendarTodoView todos_;calendar::Date date_{};
     std::vector<std::size_t> rows_;float scroll_=0;
     float width_=320,height_=152;std::wstring error_;int hover_=-1;
+    unsigned textColor_=0xffffff;
 };
 }

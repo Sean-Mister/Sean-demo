@@ -17,8 +17,8 @@ public:
     void Stop();
     void Place();
     bool Summon(bool allowFullscreen = true);
-    void Restore();
-    void Consumed() { pending_ = false; }
+    void Restore(bool place = true);
+    void Consumed();
     // True only during shared foreground fullscreen/exclusive protection.
     // Ordinary maximized/background windows just cover the resident Dock.
     bool Summoned() const { return summoned_; }
@@ -26,8 +26,11 @@ public:
     bool Covered() const { return covered_; }
 private:
     void Request();
+    void EndLowering();
+    bool WaitingForGlass(HWND anchor);
     static void CALLBACK Event(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     HWND icons_ = nullptr, bar_ = nullptr;
+    ULONGLONG lowerDeadline_ = 0;
     std::array<HWINEVENTHOOK, 4> hooks_{};
     bool pending_ = false, covered_ = false, fallback_ = false, summoned_ = false, summonFullscreenBypass_ = false;
 };

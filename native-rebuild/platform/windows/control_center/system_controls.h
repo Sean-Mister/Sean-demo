@@ -1,5 +1,7 @@
 #pragma once
+#include "platform/windows/control_center/battery_status.h"
 #include <windows.h>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,8 +32,7 @@ struct State {
     int brightness = 0;           // 0-100 of the selected display
     std::wstring display;         // GDI device name, for example \\.\DISPLAY1
     std::vector<Choice> displays; // only displays whose brightness can be set
-    bool batteryAvailable = false, charging = false;
-    int battery = 0;
+    BatteryStatus battery;
 };
 // display: selected display (empty picks the first adjustable one).
 // readBrightness=false keeps the cached value (DDC/CI reads are slow).
@@ -44,6 +45,9 @@ bool SetMute(bool muted);
 bool SetOutput(const std::wstring& id);
 bool SetBrightness(const std::wstring& display, int percent);
 enum class TrayPlacement { Above, Below, Left, Right };
-// Opens the native notification overflow next to an anchor in screen pixels.
-bool OpenTrayOverflow(POINT anchor, TrayPlacement placement = TrayPlacement::Below);
+// The shell owns the popup and its menus. Only discovery is UI-thread safe.
+HWND VisibleTrayOverflow();
+bool CloseTrayOverflow(HWND expected);
+bool OpenTrayOverflow(POINT anchor, TrayPlacement placement = TrayPlacement::Below,
+                      const std::function<bool()>& cancelled = {});
 }  // namespace lume::platform::windows::control_center

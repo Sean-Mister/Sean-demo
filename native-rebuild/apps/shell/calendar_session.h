@@ -13,9 +13,10 @@ namespace lume::shell {
 // Notifications only carry a page state and whether settings needs attention.
 class CalendarSession final {
 public:
+    enum class Styles { All, WithoutTodoBoard };
     using Notify = std::function<void(const std::wstring&,bool)>;
     CalendarSession(HINSTANCE instance,std::string path,Notify notify,std::function<void()> openSettings,
-                    std::shared_ptr<TodoSession> todos={});
+                    std::shared_ptr<TodoSession> todos={},Styles styles=Styles::All);
     ~CalendarSession();
     CalendarSession(const CalendarSession&) = delete;
     CalendarSession& operator=(const CalendarSession&) = delete;
@@ -27,7 +28,7 @@ public:
     void RefreshTodos(){if(runtime_.IsRunning())runtime_.RefreshTodos();}
     void SetWeather(platform::windows::CalendarWeather weather){runtime_.SetWeather(std::move(weather));}
     void SetWeatherConsumer(std::function<void(bool)>);
-    // Whether this calendar shows the weather right now (样式四 while running).
+    // Whether this calendar shows the weather right now (Island while running).
     bool WeatherRequested() const { return weatherRequested_; }
     // 新建日历 in the right-click menu.
     void SetCreateHandler(std::function<void()> handler) { create_=std::move(handler); }
@@ -50,6 +51,7 @@ private:
     MaterialSelectionHandler materialSelection_;
     platform::windows::LocalSettingsFileStore files_;
     calendar::CalendarPreferencesStore store_{files_};
+    const Styles styles_;
     calendar::PreferencesLoadResult loaded_;
     std::shared_ptr<TodoSession> todos_;
     platform::windows::NativeCalendarRuntime runtime_;

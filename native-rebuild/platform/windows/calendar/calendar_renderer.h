@@ -35,6 +35,8 @@ struct CalendarRenderState {
     const todo::ILocalTimePort* time=nullptr;
     todo::Millis now=0;
     std::wstring todoStatus;
+    // Embedded hosts that provide their own shared material only need the foreground.
+    bool foregroundOnly=false;
 };
 struct CalendarPickerRenderState { int year=2026,month=1,focus=3; bool editing=false; std::wstring draft; calendar::Date selected,today; std::size_t caret=0; bool selectAll=false,materialReady=false,opaque=false; };
 // Shared Segoe UI / YaHei UI foreground. WidgetMaterialRuntime composes native

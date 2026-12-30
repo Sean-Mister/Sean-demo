@@ -1,5 +1,6 @@
 #include "core/account/backend.h"
 #include "tests/unit/support/account_backend_fixture.h"
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 using namespace lume::account;
@@ -14,10 +15,209 @@ void Unavailable(testing::FixtureTransport& http, Target stage, bool value) {
     if (stage == Target::Device) http.deviceUnavailable = value;
     if (stage == Target::ProfileRead) http.profileUnavailable = value;
 }
+// A rendezvous proves overlap without comparing scheduler-dependent times.
+class ColdStart final : public ITransport {
+public:
+    bool SupportsConcurrentGet() const noexcept override { return true; }
+    HttpResponse Send(const HttpRequest& request, const Cancellation& cancel) override {
+        if (request.target == Target::Discovery || request.target == Target::Jwks) {
+            Expect(request.bearer.empty() && request.body.empty() && request.method == "GET",
+                "public preflight never carries a credential");
+            std::unique_lock lock(mutex);
+            ++entered;
+            both.notify_all();
+            Expect(both.wait_for(lock, std::chrono::seconds(3), [&] { return entered == 2; }),
+                "both public endpoints must be in flight before either returns");
+            if (request.target == Target::Discovery && stop) stop->Cancel(false);
+            if (request.target == Target::Discovery && badIssuer)
+                return testing::FixtureTransport::Reply({{"issuer", "https://other.example"}});
+        }
+        if (request.target == Target::Device || request.target == Target::ProfileRead) {
+            Expect(subjectChecked && request.method == "GET" && request.bearer == "fixture-access",
+                "protected reads start only for the verified identity");
+            std::unique_lock lock(mutex);
+            ++protectedReads;
+            both.notify_all();
+            Expect(both.wait_for(lock, std::chrono::seconds(3), [&] { return protectedReads == 2; }),
+                "device and profile reads overlap during restore");
+        }
+        auto result = inner.Send(request, cancel);
+        if (request.target == Target::Userinfo) subjectChecked = true;
+        if (request.target == Target::Discovery || request.target == Target::Jwks) ++completed;
+        if (request.target == Target::Token) Expect(completed == 2, "grant waits for both public reads");
+        return result;
+    }
+    testing::FixtureTransport inner;
+    std::mutex mutex;
+    std::condition_variable both;
+    unsigned entered = 0, protectedReads = 0;
+    std::atomic<bool> subjectChecked{false};
+    std::atomic<unsigned> completed{0};
+    Cancellation* stop = nullptr;
+    bool badIssuer = false;
+};
+
+// Opt in only these restart scenarios. The other rotation fixtures exercise
+// clients that have just the original refresh credential on disk.
+class CachedStore final : public ICredentials {
+public:
+    std::optional<Credentials> Load() override {
+        if (locked) throw Failure(Error::Storage);
+        return primary.Load();
+    }
+    void Save(const Credentials& value) override { primary.Save(value); access.reset(); }
+    void Clear() override { primary.Clear(); access.reset(); }
+    std::string DeviceId() override { return primary.DeviceId(); }
+    void ReserveWallpaperDownload(std::int64_t day, std::string_view subject, unsigned limit) override {
+        primary.ReserveWallpaperDownload(day, subject, limit);
+    }
+    void ReleaseWallpaperDownload(std::int64_t day, std::string_view subject) override {
+        primary.ReleaseWallpaperDownload(day, subject);
+    }
+    std::optional<CachedAccess> LoadAccess(const Credentials&) override {
+        if (failRead) throw Failure(Error::Storage);
+        return access;
+    }
+    void SaveAccess(const Credentials&, const CachedAccess& value) override {
+        ++cacheWrites;
+        if (failWrite) throw Failure(Error::Storage);
+        access = value;
+    }
+    testing::MemoryCredentials primary;
+    std::optional<CachedAccess> access;
+    int cacheWrites = 0;
+    bool failRead = false, failWrite = false, locked = false;
+};
+struct CachedLogin {
+    std::shared_ptr<testing::FixtureTransport> http = std::make_shared<testing::FixtureTransport>();
+    std::shared_ptr<CachedStore> store = std::make_shared<CachedStore>();
+    Clock clock = [transport = http] { return transport->now; };
+    std::size_t first;
+    CachedLogin(const Grant& grant, const Cancellation& cancel) {
+        http->rotateRefreshTokens = true;
+        Backend initial(http, store, clock);
+        Expect(initial.Login(grant, cancel).vip && store->access && store->cacheWrites == 1 &&
+            store->Load()->refreshToken == "fixture-refresh-R0", "verified login seeds the optional cache");
+        first = http->Calls().size();
+    }
+};
+void TestCachedRestore(const Grant& grant, const Cancellation& cancel) {
+    {
+        CachedLogin setup(grant, cancel);
+        Backend restarted(setup.http, setup.store, setup.clock);
+        setup.store->locked = true;
+        Reject([&] { restarted.Restore(cancel); }, Error::Storage, "locked primary fails closed");
+        Expect(!restarted.Current() && setup.http->Calls().size() == setup.first &&
+            setup.store->primary.clears == 0, "no exchange or credential erasure on read failure");
+        setup.store->locked = false;
+        Expect(restarted.Restore(cancel).has_value(), "primary remains usable after lock is released");
+    }
+    {
+        CachedLogin setup(grant, cancel);
+        setup.http->now += 30;
+        setup.http->profileVip = false;
+        setup.http->displayName = "Renamed";
+        setup.http->avatarUrl = "https://static.lumedesktop.com/lume-avatars/u/x.png";
+        Backend restarted(setup.http, setup.store, setup.clock);
+        const auto profile = restarted.Restore(cancel);
+        const auto calls = setup.http->Calls();
+        const auto n = setup.first;
+        Expect(profile && profile->id == "fixture-user" && !profile->vip && profile->displayName == "Renamed" &&
+            restarted.HasPendingAvatar(), "cached access still reads current membership and defers the avatar");
+        Expect(calls.size() == n + 3 && calls[n].target == Target::Userinfo &&
+            calls[n + 1].target == Target::Device && calls[n + 2].target == Target::ProfileRead &&
+            calls[n + 1].headers.at("x-lume-device-id") == setup.store->DeviceId(),
+            "cached restore uses exactly three protected reads including the current device");
+        for (auto i = n; i < calls.size(); ++i)
+            Expect(calls[i].method == "GET" && calls[i].bearer == "fixture-access" && calls[i].body.empty(),
+                "cached checks use the verified bearer and never submit a grant");
+        Expect(setup.store->primary.saves == 1 && setup.store->cacheWrites == 1 &&
+            setup.store->access->savedAt == 1000, "restarts do not rotate or renew the access cache");
+    }
+    for (const auto stage : {Target::Userinfo, Target::Device, Target::ProfileRead}) {
+        CachedLogin setup(grant, cancel);
+        setup.http->wrongSubject = stage == Target::Userinfo;
+        setup.http->deviceInactive = stage == Target::Device;
+        setup.http->wrongAccount = stage == Target::ProfileRead;
+        Backend restarted(setup.http, setup.store, setup.clock);
+        Reject([&] { restarted.Restore(cancel); }, stage == Target::Device ? Error::DeviceInactive : Error::InvalidToken,
+            "cached access cannot survive identity substitution or device eviction");
+        Expect(!restarted.SignedIn() && !restarted.Current() && !setup.store->Load() && !setup.store->access &&
+            setup.http->tokenRequests == 1, "definitive rejection clears both stores without a refresh fallback");
+    }
+    for (const bool persistent : {false, true}) {
+        CachedLogin setup(grant, cancel);
+        if (persistent) setup.http->profileHttpStatus = 401;
+        else setup.http->rejectProfileOnce = true;
+        Backend restarted(setup.http, setup.store, setup.clock);
+        if (persistent) {
+            Reject([&] { restarted.Restore(cancel); }, Error::Service, "second protected 401 cannot loop");
+            Expect(!restarted.SignedIn() && !setup.store->access, "failed revalidation never caches an unverified profile");
+        } else {
+            Expect(restarted.Restore(cancel).has_value() && setup.store->cacheWrites == 2,
+                "an early 401 retries with a fully verified fresh grant");
+        }
+        Expect(setup.http->tokenRequests == 2 && setup.http->rejectedRefreshReuses == 0 &&
+            setup.store->Load()->refreshToken == "fixture-refresh-R1" && setup.http->deviceChecks == 2 &&
+            setup.http->profileReads == 3, "early expiry rotates once and rechecks device and profile");
+    }
+    for (const auto now : {999, 4540, 4600, 5000}) {
+        CachedLogin setup(grant, cancel);
+        setup.http->now = now;
+        if (now == 5000) setup.store->access->expiresAt = 9000; // Old cache, long-lived token.
+        Backend restarted(setup.http, setup.store, setup.clock);
+        Expect(restarted.Restore(cancel).has_value() && setup.http->tokenRequests == 2 &&
+            setup.http->Calls().at(setup.first).target == Target::Discovery &&
+            setup.store->Load()->refreshToken == "fixture-refresh-R1",
+            "clock rollback, expiry margin, expiry and excessive age skip cached access before sending it");
+    }
+    {
+        CachedLogin setup(grant, cancel);
+        setup.store->failRead = setup.store->failWrite = true;
+        Backend restarted(setup.http, setup.store, setup.clock);
+        Expect(restarted.Restore(cancel).has_value() && restarted.SignedIn() && setup.http->tokenRequests == 2 &&
+            setup.store->cacheWrites == 2 && !setup.store->access && setup.store->primary.clears == 0 &&
+            setup.store->Load()->refreshToken == "fixture-refresh-R1",
+            "optional cache I/O errors cannot prevent a verified restore or lose its rotated credential");
+    }
+}
 }
 int main() {
     const Grant grant{"fixture-code", "fixture-nonce", "fixture-verifier"};
     Cancellation cancel;
+    TestCachedRestore(grant, cancel);
+    for (const bool revoked : {true, false}) {
+        auto http = std::make_shared<ColdStart>();
+        auto store = std::make_shared<testing::MemoryCredentials>();
+        store->Save({"fixture-refresh", "fixture-user", "fixture-nonce"});
+        http->inner.deviceInactive = revoked;
+        http->inner.holdProfileRead = revoked;
+        http->inner.wrongSubject = !revoked;
+        Backend backend(http, store, [] { return 1000; });
+        Reject([&] { backend.Restore(cancel); }, revoked ? Error::DeviceInactive : Error::InvalidToken,
+            "failed identity or device must abort the restore");
+        Expect(!backend.SignedIn() && !store->Load() && !cancel.Cancelled() &&
+            http->protectedReads == (revoked ? 2u : 0u),
+            "eviction stops the outstanding read, wrong subject starts neither read");
+    }
+    for (const auto result : {Error::None, Error::Service, Error::InvalidResponse, Error::Cancelled}) {
+        auto http = std::make_shared<ColdStart>();
+        auto store = std::make_shared<testing::MemoryCredentials>();
+        store->Save({"fixture-refresh", "fixture-user", "fixture-nonce"});
+        Backend backend(http, store, [] { return 1000; });
+        Cancellation startup;
+        if (result == Error::Cancelled) http->stop = &startup;
+        if (result == Error::Service) http->inner.jwksStatus = 503;
+        if (result == Error::InvalidResponse) http->badIssuer = true;
+        if (result == Error::None) {
+            Expect(backend.Restore(startup).has_value() && http->inner.tokenRequests == 1 &&
+                http->inner.deviceChecks == 1 && http->inner.profileReads == 1, "complete verified cold restore");
+        } else {
+            Reject([&] { backend.Restore(startup); }, result, "reject failed cold preflight");
+            Expect(!backend.SignedIn() && http->inner.tokenRequests == 0 && store->saves == 1 && store->Load(),
+                "failed or cancelled preflight never consumes stored refresh grant");
+        }
+    }
     for (const auto status : {503u, 401u, 403u}) {
         auto http = std::make_shared<testing::FixtureTransport>();
         auto store = std::make_shared<testing::MemoryCredentials>();
@@ -136,11 +336,48 @@ int main() {
         Expect(!store->Load() && !backend.Current(), "save failure invalidates local account");
     }
     {
-        auto http=std::make_shared<testing::FixtureTransport>();auto store=std::make_shared<testing::MemoryCredentials>();
-        http->rotateRefreshTokens=true;Backend backend(http,store,[]{return 1000;});backend.Login(grant,cancel);
-        http->rejectDeviceOnce=true;backend.CheckDevice(cancel);
-        Expect(backend.SignedIn()&&store->Load()->refreshToken=="fixture-refresh-R1"&&http->rejectedRefreshReuses==0,
+        auto http = std::make_shared<testing::FixtureTransport>();
+        auto store = std::make_shared<testing::MemoryCredentials>();
+        http->rotateRefreshTokens = true;
+        Backend backend(http, store, [] { return 1000; });
+        backend.Login(grant, cancel);
+        const auto before = http->Calls().size();
+        http->rejectDeviceOnce = true;
+        backend.CheckDevice(cancel);
+        Expect(backend.SignedIn() && store->Load()->refreshToken == "fixture-refresh-R1" && http->rejectedRefreshReuses == 0,
             "early access expiry refreshes once before losing login");
+        const auto calls = http->Calls();
+        unsigned checks = 0;
+        for (auto i = before; i < calls.size(); ++i) {
+            if (calls[i].target != Target::Device) continue;
+            Expect(calls[i].method == "GET" && calls[i].headers.at("x-lume-device-id") == store->DeviceId(),
+                "early access expiry checks the same device without registering it");
+            ++checks;
+        }
+        Expect(checks == 2, "the rejected device GET and its verified refresh need no third device GET");
+        http->deviceInactive = true;
+        Reject([&] { backend.CheckDevice(cancel); }, Error::DeviceInactive,
+            "the next independent probe must still check the device online");
+        Expect(!backend.SignedIn() && !store->Load(), "the next probe still applies eviction");
+    }
+    for (bool revoked : {false, true}) {
+        auto http = std::make_shared<testing::FixtureTransport>();
+        auto store = std::make_shared<testing::MemoryCredentials>();
+        http->rotateRefreshTokens = true;
+        Backend backend(http, store, [] { return 1000; });
+        backend.Login(grant, cancel);
+        http->rejectDeviceOnce = true;
+        http->deviceInactive = revoked;
+        http->deviceHttpStatus = revoked ? 200 : 401;
+        Reject([&] { backend.CheckDevice(cancel); }, revoked ? Error::DeviceInactive : Error::Service,
+            "device verification failures during early refresh must reach the caller");
+        Expect(http->tokenRequests == 2 && http->deviceChecks == 1, "failed refresh must not loop");
+        if (revoked) {
+            Expect(!backend.SignedIn() && !store->Load(), "eviction during refresh clears the rotated grant");
+        } else {
+            Expect(backend.SignedIn() && store->Load()->refreshToken == "fixture-refresh-R1",
+                "downstream 401 keeps the rotated grant for revalidation");
+        }
     }
     {
         auto http = std::make_shared<testing::FixtureTransport>();

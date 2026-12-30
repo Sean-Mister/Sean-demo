@@ -214,11 +214,10 @@ float roundedBoxDistance(float2 p, float2 halfSize, float radius) {
 // corners below. p in lens px from the top left corner, y down.
 float islandDistance(float2 p, float2 size, float shoulder, float radius) {
   float bounds = max(max(-p.x, p.x - size.x), max(-p.y, p.y - size.y));
-  if (p.y < shoulder) {
-    if (p.x < shoulder) return max(bounds, shoulder - length(p - float2(0.0, shoulder)));
-    if (p.x > size.x - shoulder) return max(bounds, shoulder - length(p - float2(size.x, shoulder)));
-    return bounds;
-  }
+  // Continue the arc distance across its tangent so the central difference
+  // used for refraction and specular highlights stays continuous.
+  if (p.y < shoulder)
+    return max(bounds, shoulder - length(float2(min(p.x, size.x - p.x), p.y - shoulder)));
   if (p.y > size.y - radius) {
     if (p.x < shoulder + radius) return max(bounds, length(p - float2(shoulder + radius, size.y - radius)) - radius);
     if (p.x > size.x - shoulder - radius) return max(bounds, length(p - float2(size.x - shoulder - radius, size.y - radius)) - radius);
@@ -234,8 +233,9 @@ float shapeDistance(float2 q, float2 halfSize, float radius, float dpi) {
   [branch] if (optical.y < -0.5) {
     float2 size = halfSize * 2.0;
     float2 p = float2(q.x + halfSize.x, halfSize.y - q.y);
-    float shoulder = min(10.0 * dpi, size.y * 0.25);
-    float bottomRadius = min(28.0 * dpi, size.y * 0.25);
+    float shapeScale = readability.z > 0.0 ? readability.z : dpi;
+    float shoulder = min(10.0 * shapeScale, size.y * 0.25);
+    float bottomRadius = min(28.0 * shapeScale, size.y * 0.25);
     return lerp(roundedBoxDistance(p - halfSize, halfSize, radius), islandDistance(p, size, shoulder, bottomRadius),
                 saturate(-optical.y - 1.0));
   }

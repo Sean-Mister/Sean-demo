@@ -18,7 +18,8 @@ struct NotificationReceiverState {
     // QQ: disabled, package-required, access-required, requesting, denied,
     // connected, attention or error. attention is a content-free Shell fallback
     // when notification access or source metadata is unavailable. WeChat:
-    // disabled, starting, listening or error.
+    // disabled, starting, listening, connected (Windows Toast listener active)
+    // or error. A connected listener does not imply that WeChat publishes Toasts.
     std::string qq = "disabled", wechat = "disabled";
     bool qqRealtime = false;
 };
@@ -31,6 +32,7 @@ struct ReceivedIslandNotification {
 bool IsQQNotificationSource(std::wstring_view appUserModelId);
 bool IsQQExecutablePath(std::wstring_view path);
 bool IsWeChatExecutablePath(std::wstring_view path);
+bool IsWeChatNotificationSource(std::wstring_view appUserModelId);
 bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target);
 enum class QQNotificationAccess { Unspecified, Allowed, Denied, Unavailable };
 enum class QQNotificationChannel { Disabled, System, Attention, AccessRequired, Denied, Unavailable };
@@ -68,8 +70,8 @@ public:
     bool RequestAccess();
     NotificationReceiverState Snapshot() const;
     std::vector<ReceivedIslandNotification> Drain();
-    // Restores an existing application window. A history click can also open
-    // its verified Windows Start entry using locally discovered metadata.
+    // Both clicks reuse a running instance. History may start a verified
+    // application only when it is absent from the current Windows session.
     bool OpenApp(std::string_view source, NotificationOpenOrigin origin = NotificationOpenOrigin::Popup);
     void Shutdown();
 private:

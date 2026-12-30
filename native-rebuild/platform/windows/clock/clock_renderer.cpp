@@ -1,5 +1,7 @@
 #include "platform/windows/clock/clock_renderer.h"
+#include "platform/windows/clock/clock_card_styles.h"
 #include "platform/windows/widget_ui/widget_corner.h"
+#include "platform/windows/widget_ui/reference_grid.h"
 #include <d2d1.h>
 #include <dwrite_1.h>
 #include <wincodec.h>
@@ -85,7 +87,6 @@ private:
 
 const wchar_t* const kFontFiles[]={L"GeosansLight.ttf",L"Ruthligos.ttf",L"Quicksand.otf",
     L"Anurati.otf",L"Allura.otf",L"Futurist Fixed-width.ttf"};
-const wchar_t* const kFamilies[]={L"GeosansLight",L"Ruthligos",L"Quicksand",L"Anurati",L"Allura",L"Futurist Fixed-width"};
 
 std::filesystem::path FontDirectory() {
     wchar_t module[32768]{};
@@ -93,6 +94,21 @@ std::filesystem::path FontDirectory() {
     const auto adjacent=std::filesystem::path(std::wstring(module,length)).parent_path()/L"ui"/L"assets"/L"fonts";
     if (std::filesystem::is_directory(adjacent)) return adjacent;
     return std::filesystem::current_path()/L"ui"/L"assets"/L"fonts";
+}
+
+const wchar_t* SystemFontFallback(const wchar_t* family) {
+    if (wcscmp(family,L"GeosansLight")==0 || wcscmp(family,L"Anurati")==0 ||
+        wcscmp(family,L"Quicksand")==0) return L"Segoe UI";
+    if (wcscmp(family,L"Ruthligos")==0 || wcscmp(family,L"Allura")==0) return L"Segoe Script";
+    if (wcscmp(family,L"Futurist Fixed-width")==0) return L"Consolas";
+    return family;
+}
+
+bool HasPrivateFamily(IDWriteFontCollection* collection, const wchar_t* family) {
+    if (!collection) return false;
+    UINT32 index=0;
+    BOOL exists=FALSE;
+    return SUCCEEDED(collection->FindFamilyName(family,&index,&exists)) && exists;
 }
 
 std::wstring Two(unsigned value) { wchar_t buffer[16]{}; std::swprintf(buffer,16,L"%02u",value); return buffer; }
@@ -242,6 +258,10 @@ bool InsideRounded(float x,float y,float width,float height,float radius) {
 }
 
 struct ClockRenderer::State {
+    WidgetCanvas flipCanvas;
+    SYSTEMTIME flipTime{},previous{};
+    ULONGLONG flipStart=0;
+    bool haveFlip=false;
     HRESULT apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     Com<IDWriteFactory> write;
     Com<ID2D1Factory> draw;
@@ -258,6 +278,27 @@ struct ClockRenderer::State {
     }
 };
 
+namespace {
+void SolidPanel(ClockBitmap& bitmap,const clock::Appearance& p,unsigned dpi){
+    if(p.material!=clock::kMaterialSolid||!bitmap.width||!bitmap.height)return;
+    const float radius=std::clamp(bitmap.cornerRadius*dpi/96.f,0.f,std::min(bitmap.width,bitmap.height)/2.f);
+    for(unsigned y=0;y<bitmap.height;++y)for(unsigned x=0;x<bitmap.width;++x){
+        const float dx=std::max({radius-(x+.5f),(x+.5f)-(bitmap.width-radius),0.f});
+        const float dy=std::max({radius-(y+.5f),(y+.5f)-(bitmap.height-radius),0.f});
+        const float coverage=dx>0&&dy>0?std::clamp(radius+.5f-std::sqrt(dx*dx+dy*dy),0.f,1.f):1.f;
+        auto& pixel=bitmap.pixels[static_cast<std::size_t>(y)*bitmap.width+x];
+        const unsigned alpha=pixel>>24;
+        const unsigned back=static_cast<unsigned>((p.panelAlpha*(255-alpha)+127)/255);
+        unsigned result=static_cast<unsigned>(std::lround((alpha+back)*coverage))<<24;
+        for(unsigned shift:{0u,8u,16u}){
+            const unsigned color=std::min(255u,((pixel>>shift)&255)+(((p.panelColor>>shift)&255)*back+127)/255);
+            result|=static_cast<unsigned>(std::lround(color*coverage))<<shift;
+        }
+        pixel=result;
+    }
+}
+}
+
 ClockRenderer::ClockRenderer() = default;
 ClockRenderer::~ClockRenderer() = default;
 
@@ -273,18 +314,14 @@ bool ClockRenderer::Initialize() {
     const auto directory=FontDirectory();
     for (const auto* name:kFontFiles) {
         const auto path=directory/name;
-        if (!std::filesystem::is_regular_file(path)) return false;
-        files.push_back(path.wstring());
+        if (std::filesystem::is_regular_file(path)) files.push_back(path.wstring());
     }
-    candidate->loader=new FontLoader(std::move(files));
-    if (FAILED(candidate->write->RegisterFontCollectionLoader(candidate->loader))) return false;
-    candidate->registered=true;
-    const int key=1;
-    if (FAILED(candidate->write->CreateCustomFontCollection(candidate->loader,&key,sizeof(key),candidate->collection.put()))) return false;
-    // DirectWrite otherwise silently substitutes a system face. Require every original family.
-    for (const auto* family:kFamilies) {
-        UINT32 index=0; BOOL exists=FALSE;
-        if (FAILED(candidate->collection->FindFamilyName(family,&index,&exists)) || !exists) return false;
+    if (!files.empty()) {
+        candidate->loader=new FontLoader(std::move(files));
+        if (FAILED(candidate->write->RegisterFontCollectionLoader(candidate->loader))) return false;
+        candidate->registered=true;
+        const int key=1;
+        if (FAILED(candidate->write->CreateCustomFontCollection(candidate->loader,&key,sizeof(key),candidate->collection.put()))) return false;
     }
     state_=std::move(candidate);
     return true;
@@ -294,6 +331,99 @@ bool ClockRenderer::Render(clock::Style style, const clock::Appearance& appearan
                            const SYSTEMTIME& time, unsigned dpi, ClockBitmap& bitmap, bool interactive) {
     if (!clock::ValidAppearance(appearance) || clock::Index(style)>=clock::kStyleCount || dpi<48 || dpi>768 ||
         time.wMonth<1 || time.wMonth>12 || time.wDayOfWeek>6 || time.wHour>23 || time.wMinute>59 || time.wSecond>59 || !Initialize()) return false;
+    animating_=false;
+    if(style==clock::Style::Flip) {
+        auto& s=*state_;
+        const auto now=GetTickCount64();
+        BOOL effects=TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&effects,0);
+        const auto stamp=[](const SYSTEMTIME& t){return t.wHour*3600+t.wMinute*60+t.wSecond;};
+        if(!s.haveFlip||stamp(s.flipTime)!=stamp(time)||s.flipTime.wDay!=time.wDay) {
+            s.flipStart=s.haveFlip&&interactive&&appearance.animateFlip&&effects&&
+                ((stamp(time)-stamp(s.flipTime)+86400)%86400==1)?now:0;
+            s.previous=s.flipTime;s.flipTime=time;s.haveFlip=true;
+        }
+        const float phase=s.flipStart?std::min(1.f,static_cast<float>(now-s.flipStart)/360.f):1.f;
+        animating_=interactive&&appearance.animateFlip&&effects&&phase<1;
+        const float scale=appearance.scale/100.f;
+        const float width=(appearance.legacySize?320.f:400.f)*scale;
+        const float height=(appearance.legacySize?152.f:190.f)*scale;
+        const float k=width/400.f;
+        auto& c=s.flipCanvas;
+        if(!c.Begin(width,height,dpi))return false;
+        const auto base=static_cast<std::uint32_t>(appearance.customColor?appearance.color:0x303035);
+        const float alpha=appearance.customColor?appearance.alpha/255.f:1.f;
+        if(appearance.grid)DrawReferenceGrid(c,width,height,k);
+        if(appearance.showDate) {
+            const std::wstring date=std::wstring(L"星期")+L"日一二三四五六"[time.wDayOfWeek]+L"，"+
+                std::to_wstring(time.wMonth)+L"月"+std::to_wstring(time.wDay)+L"日，"+std::to_wstring(time.wYear);
+            c.Text(date,{16*k,20*k,368*k,25*k},16*k,base,alpha,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+        }
+        const auto digits=[&](const SYSTEMTIME& t){
+            const auto hour=appearance.twelveHour?(t.wHour%12?t.wHour%12:12):t.wHour;
+            return Two(hour)+Two(t.wMinute)+Two(t.wSecond);
+        };
+        const auto fresh=digits(time),old=digits(s.previous);
+        const float tileTop=(appearance.showDate?60.f:42.f)*k,tileHeight=105*k;
+        for(int i=0;i<6;++i) {
+            const WidgetRect tile{(22.5f+60*i)*k,tileTop,55*k,tileHeight};
+            const float hinge=tile.y+tile.height/2;
+            const WidgetRect text{tile.x,tile.y-8*k,tile.width,tile.height+10*k};
+            const auto face=[&](wchar_t ch,float fold=1.f,float brightness=1.f){
+                c.FoldText(std::wstring(1,ch),text,90*k,hinge,fold,base,alpha*brightness,WidgetTextWeight::Medium);
+            };
+            c.Rounded(tile,3*k,appearance.accent,appearance.accentAlpha/255.f);
+            const bool flip=animating_&&old[i]!=fresh[i];
+            c.PushClip({tile.x,tile.y,tile.width,tile.height/2});face(fresh[i]);c.PopClip();
+            c.PushClip({tile.x,hinge,tile.width,tile.height/2});face(flip?old[i]:fresh[i]);c.PopClip();
+            if(flip) {
+                const bool first=phase<.5f;
+                const float fold=std::abs(std::cos(phase*3.14159265f));
+                c.PushClip({tile.x,first?tile.y:hinge,tile.width,tile.height/2});
+                c.Rounded({tile.x,hinge-tile.height/2*fold,tile.width,tile.height*fold},3*k,
+                    appearance.accent,appearance.accentAlpha/255.f);
+                face(first?old[i]:fresh[i],fold,.72f+.28f*fold);c.PopClip();
+            }
+            c.Line(tile.x,hinge,tile.x+tile.width,hinge,base,.25f*alpha,k);
+        }
+        if(appearance.twelveHour)c.Text(time.wHour<12?L"AM":L"PM",{355*k,167*k,30*k,16*k},
+            10*k,base,alpha,true,WidgetTextAlign::Right);
+        WidgetBitmap frame;
+        if(!c.Finish(frame))return false;
+        bitmap.width=frame.width;bitmap.height=frame.height;bitmap.originX=bitmap.originY=0;
+        bitmap.panel=appearance.material!=clock::kMaterialNone;
+        bitmap.cornerRadius=bitmap.panel?22*k:0;
+        bitmap.pixels=std::move(frame.pixels);
+        if(bitmap.panel||interactive)
+            for(auto& pixel:bitmap.pixels)if((pixel>>24)==0)pixel=0x01000000;
+        SolidPanel(bitmap,appearance,dpi);
+        return true;
+    }
+    state_->haveFlip=false;
+    if(style>=clock::Style::Gradient) {
+        const bool card=clock::IsCard(style);
+        const float k=appearance.scale/100.f;
+        const float width=card?clock::CardWidth(appearance):400*k;
+        const float height=card?clock::CardHeight(appearance):190*k;
+        auto& c=state_->flipCanvas;
+        if(!c.Begin(width,height,dpi))return false;
+        DrawClockCardStyle(c,style,appearance,time,width,height,weather_);
+        WidgetBitmap frame;if(!c.Finish(frame))return false;
+        bitmap.width=frame.width;bitmap.height=frame.height;bitmap.originX=bitmap.originY=0;
+        bitmap.panel=appearance.material!=clock::kMaterialNone;bitmap.cornerRadius=bitmap.panel?22*k:0;
+        bitmap.pixels=std::move(frame.pixels);
+        if(bitmap.panel||interactive) {
+            const float px=dpi/96.f,radius=bitmap.cornerRadius*px;
+            for(unsigned y=0;y<bitmap.height;++y)for(unsigned x=0;x<bitmap.width;++x) {
+                auto& pixel=bitmap.pixels[static_cast<std::size_t>(y)*bitmap.width+x];
+                if(bitmap.panel&&!InsideRounded(x+.5f,y+.5f,static_cast<float>(bitmap.width),static_cast<float>(bitmap.height),radius))
+                    pixel=0;
+                else if((pixel>>24)==0)pixel=0x01000000;
+            }
+        }
+        SolidPanel(bitmap,appearance,dpi);
+        return true;
+    }
     const float scale=static_cast<float>(appearance.scale)/100.0f;
     const bool modern=style==clock::Style::Simple || style==clock::Style::LargeDate;
     const bool card=clock::IsCard(style);
@@ -303,8 +433,8 @@ bool ClockRenderer::Render(clock::Style style, const clock::Appearance& appearan
     // letters close up so the weekday can be set large.
     const float designWidth=style==clock::Style::Welfare ? 360.0f : style==clock::Style::Mond ? 430.0f : modern ? 440.0f : 520.0f;
     const float designHeight=style==clock::Style::Welfare ? 150.0f : style==clock::Style::Mond ? 165.0f : modern ? 152.0f : 225.0f;
-    const float baseWidth=appearance.legacySize ? 320.0f : 400.0f;
-    const float baseHeight=appearance.legacySize ? 152.0f : 190.0f;
+    const float baseWidth=appearance.legacySize ? 320.0f : static_cast<float>(clock::kDefaultStripWidth);
+    const float baseHeight=appearance.legacySize ? 152.0f : static_cast<float>(clock::kDefaultStripHeight);
     const float stripWidth=baseWidth*scale,stripHeight=baseHeight*scale;
     float unit=card ? scale : scale*std::min((baseWidth-32.0f)/designWidth,(baseHeight-28.0f)/designHeight);
     float width=designWidth*unit;
@@ -328,7 +458,9 @@ bool ClockRenderer::Render(clock::Style style, const clock::Appearance& appearan
         const float opacity=static_cast<float>(alpha*(appearance.customColor ? appearance.alpha : 255))/(255.0f*255.0f);
         const auto tint=D2D1::ColorF(static_cast<float>((rgb>>16)&255)/255.0f,static_cast<float>((rgb>>8)&255)/255.0f,
                                     static_cast<float>(rgb&255)/255.0f,opacity);
-        if (FAILED(state_->write->CreateTextFormat(family,modern ? nullptr : state_->collection.get(),weight,
+        const bool privateFamily=!modern && HasPrivateFamily(state_->collection.get(),family);
+        const auto actualFamily=privateFamily ? family : SystemFontFallback(family);
+        if (FAILED(state_->write->CreateTextFormat(actualFamily,privateFamily ? state_->collection.get() : nullptr,weight,
             DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,points*(4.0f/3.0f)*unit,L"en-US",format.put()))) { success=false; return; }
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -419,7 +551,8 @@ bool ClockRenderer::Render(clock::Style style, const clock::Appearance& appearan
     bitmap.cornerRadius=0;
     if (hitBody) {
         bitmap.cornerRadius=card ? widget_corner::PanelRadius(glassScope_,fullWidth,fullHeight) :
-            std::min(widget_corner::Resolve(glassScope_,22.0f*scale,scale),std::min(fullWidth,fullHeight)/2.0f);
+            std::min(widget_corner::Resolve(glassScope_,clock::kDefaultCornerRadius*scale,scale),
+                std::min(fullWidth,fullHeight)/2.0f);
     }
     Com<IWICBitmap> surface;
     Com<ID2D1RenderTarget> target;
@@ -452,6 +585,7 @@ bool ClockRenderer::Render(clock::Style style, const clock::Appearance& appearan
             if ((pixel>>24)==0 && InsideRounded(static_cast<float>(x)+0.5f,static_cast<float>(y)+0.5f,bodyWidth,bodyHeight,radius)) pixel=0x01000000u;
         }
     }
+    SolidPanel(bitmap,appearance,dpi);
     return true;
 }
 } // namespace lume::platform::windows

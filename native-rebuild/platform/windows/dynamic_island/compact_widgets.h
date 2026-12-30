@@ -13,9 +13,12 @@ struct CompactData {
     std::optional<double> battery,disk;
     bool plugged=false,hasBattery=false,charging=false;
     unsigned files=0;
-    ULONGLONG refreshed=0,diskAt=0;
-    void Refresh();
+    ULONGLONG powerAt=0,diskAt=0;
+    void Refresh(bool needPower, bool needDisk);
 };
+inline bool CompactSampleFresh(const std::optional<performance::Snapshot>& sample) {
+    return sample && GetTickCount64() - sample->monotonicMillis < 6000;
+}
 struct CompactValue {
     std::wstring text=L"—",secondary;
     std::optional<double> progress,secondProgress;
@@ -25,5 +28,6 @@ struct CompactValue {
 CompactValue ReadCompact(dynamic_island::CompactWidget,const CompactData&,const dynamic_island::Weather&,
     const std::optional<performance::Snapshot>&,bool english=false);
 void DrawCompact(WidgetCanvas&,dynamic_island::CompactWidget,WidgetRect,const CompactData&,
-    const dynamic_island::Weather&,const std::optional<performance::Snapshot>&,bool english,float alpha,bool right=false);
+    const dynamic_island::Weather&,const std::optional<performance::Snapshot>&,bool english,float alpha,
+    bool right=false,bool centered=false);
 }

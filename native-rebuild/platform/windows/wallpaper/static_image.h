@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objidl.h>
 
 #include <atomic>
 #include <cstddef>
@@ -18,6 +19,8 @@ struct StaticImageSource {
     std::uint64_t bytes = 0;
     std::function<bool(std::uint64_t, char*, std::size_t, std::size_t&)> read;
 };
+// Seekable, read-only stream. The caller owns the returned reference.
+IStream* OpenMediaStream(StaticImageSource source);
 
 enum class StaticImageLoad { Loaded, Unsupported, Failed };
 

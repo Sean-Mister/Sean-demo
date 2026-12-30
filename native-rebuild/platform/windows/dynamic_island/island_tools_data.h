@@ -1,4 +1,5 @@
 #pragma once
+#include "core/dynamic_island/clipboard_policy.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include <windows.h>
 #include <oleidl.h>
@@ -16,6 +17,7 @@ inline constexpr std::size_t IslandClipboardMaxLimit=1000;
 inline constexpr std::size_t IslandTextLimit=65536;
 struct IslandClip {
     std::uint64_t id=0;
+    std::uint64_t firstCopy=0,lastUse=0,uses=0;
     enum class Kind { Text, Files, Image };
     Kind kind=Kind::Text;
     std::wstring text;
@@ -51,11 +53,17 @@ public:
     std::function<void(const std::wstring&)> openFile;
     // UI-thread observer; disk workers only persist immutable snapshots.
     std::function<void()> onChanged;
-    DWORD selfCopySequence=0;
+    DWORD selfCopySequence=0,recordedSequence=0;
     bool clipboardEnabled=true,stashEnabled=true;
     std::size_t clipboardLimit=IslandClipboardLimit;
-    void ApplyPreferences(bool clipboard,bool stash,std::size_t limit);
-    bool Remember(IslandClip);
+    using Policy = dynamic_island::ClipboardPolicy;
+    Policy policy;
+    void ApplyPreferences(bool clipboard,bool stash,std::size_t limit, Policy next = {});
+    bool Accepts(const IslandClip&) const;
+    bool MarkUsed(std::uint64_t id);
+    bool Expire();
+    void ClearHistory();
+    bool Remember(IslandClip, bool freshSequence = false);
     std::shared_ptr<const IslandClip> FindClip(std::uint64_t id) const;
     bool RemoveClip(std::uint64_t id);
     void Changed();
@@ -66,6 +74,7 @@ private:
     std::uint64_t nextClipId_=1;
     std::uint64_t AllocateClipId();
     bool TrimHistory();
+    void SortHistory();
     void Changed(IslandClip* image);
 };
 }

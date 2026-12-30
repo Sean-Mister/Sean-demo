@@ -3,7 +3,13 @@
 #include "core/settings/file_store.h"
 namespace lume::widget {
 enum class LoadState { Fresh,Loaded,Recovered,Failed };
-struct LoadedPreferences {Preferences value;LoadState state=LoadState::Fresh;};
+struct LoadedPreferences {
+    Preferences value;
+    LoadState state=LoadState::Fresh;
+    bool migratedSize=false;
+    // Some widgets store the style separately from their geometry.
+    bool NeedsStyleSize() const { return migratedSize||state==LoadState::Fresh; }
+};
 class PreferencesStore final {
 public:
     PreferencesStore(settings::IFileStore& files,Limits limits):files_(files),limits_(limits){}

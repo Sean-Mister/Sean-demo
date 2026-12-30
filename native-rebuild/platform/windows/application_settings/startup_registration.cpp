@@ -7,7 +7,6 @@ namespace lume::platform::windows {
 namespace {
 using namespace application_settings;
 constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t RunValue[] = L"Lume";
 constexpr DWORD MaxBytes = 65536;
 struct RegistryKey {
     HKEY value = nullptr;
@@ -15,9 +14,9 @@ struct RegistryKey {
 };
 class StartupRegistration final : public IStartupRegistration {
 public:
-    StartupRegistration(bool verification, StartupTaskHooks task)
+    StartupRegistration(bool verification, StartupTaskHooks task, std::wstring valueName)
         : verification_(verification), executable_(verification ? L"" : ApplicationSettingsExecutablePath()),
-          task_(std::move(task)) {}
+          task_(std::move(task)), valueName_(valueName.empty() ? L"Lume" : std::move(valueName)) {}
     bool Read(StartupEntry& entry) override {
         entry = {};
         if (verification_) return true;
@@ -48,12 +47,12 @@ public:
         if (!ReadValue(key.value, previous) || !Owned(previous)) return false;
         if (SameStartupEntry(previous, entry)) { SyncTask(entry); return true; }
         if (!entry.exists) {
-            const auto deleted = RegDeleteValueW(key.value, RunValue);
+            const auto deleted = RegDeleteValueW(key.value, valueName_.c_str());
             const bool ok = deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND;
             if (ok) SyncTask(entry);
             return ok;
         }
-        const bool ok = RegSetValueExW(key.value, RunValue, 0, entry.type, entry.bytes.data(),
+        const bool ok = RegSetValueExW(key.value, valueName_.c_str(), 0, entry.type, entry.bytes.data(),
                                        static_cast<DWORD>(entry.bytes.size())) == ERROR_SUCCESS;
         if (ok) SyncTask(entry);
         return ok;
@@ -72,14 +71,14 @@ private:
         const auto kind = ClassifyStartupEntry(entry, executable_);
         return kind == StartupEntryKind::Missing || kind == StartupEntryKind::Current || kind == StartupEntryKind::Legacy;
     }
-    static bool ReadValue(HKEY key, StartupEntry& entry) {
+    bool ReadValue(HKEY key, StartupEntry& entry) const {
         entry = {};
         DWORD type = 0, size = 0;
-        const auto queried = RegQueryValueExW(key, RunValue, nullptr, &type, nullptr, &size);
+        const auto queried = RegQueryValueExW(key, valueName_.c_str(), nullptr, &type, nullptr, &size);
         if (queried == ERROR_FILE_NOT_FOUND) return true;
         if (queried != ERROR_SUCCESS || size > MaxBytes) return false;
         StartupEntry result{true, type, std::vector<std::uint8_t>(size)};
-        if (RegQueryValueExW(key, RunValue, nullptr, &type, result.bytes.data(), &size) != ERROR_SUCCESS ||
+        if (RegQueryValueExW(key, valueName_.c_str(), nullptr, &type, result.bytes.data(), &size) != ERROR_SUCCESS ||
             size > result.bytes.size()) return false;
         result.type = type;
         result.bytes.resize(size);
@@ -89,14 +88,30 @@ private:
     bool verification_ = false;
     std::wstring executable_;
     StartupTaskHooks task_;
+    std::wstring valueName_;
 };
 }
-StartupTaskHooks SystemStartupTaskHooks() {
-    return {EnsureStartupTask, RemoveStartupTask, RunEntryDisabledByUser};
+StartupTaskHooks SystemStartupTaskHooks(std::wstring productName) {
+    auto ensureName = productName;
+    auto removeName = std::move(productName);
+    return {
+        [name = std::move(ensureName)](const std::wstring& executable, const std::wstring& arguments) {
+            return EnsureStartupTask(executable, arguments, name);
+        },
+        [name = std::move(removeName)] { return RemoveStartupTask(name); },
+        {}
+    };
 }
 std::shared_ptr<application_settings::IStartupRegistration> CreateApplicationStartupRegistration(
-    bool verification, StartupTaskHooks task) {
-    return std::make_shared<StartupRegistration>(verification, std::move(task));
+    bool verification, StartupTaskHooks task, std::wstring startupValueName, std::wstring startupProductName) {
+    if (startupValueName.empty()) startupValueName = L"Lume";
+    if (startupProductName.empty()) startupProductName = L"Lume";
+    if (task.ensure && task.remove && !task.disabledByUser) {
+        task.disabledByUser = [value = startupValueName] {
+            return RunEntryDisabledByUser(value);
+        };
+    }
+    return std::make_shared<StartupRegistration>(verification, std::move(task), std::move(startupValueName));
 }
 std::wstring ApplicationSettingsExecutablePath() {
     for (DWORD size = 512; size <= 32768; size *= 2) {

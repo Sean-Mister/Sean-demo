@@ -12,14 +12,18 @@
 #include "platform/windows/organizer/shell_drag.h"
 #include "platform/windows/lume_window_ids.h"
 #include <algorithm>
+#include <array>
 #include <objbase.h>
 #include <windowsx.h>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <shlobj.h>
 #include <string_view>
 #include <tuple>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 using namespace lume::platform::windows;
@@ -40,6 +44,23 @@ HWND FixtureWindow(const wchar_t* className) {
     return search.found;
 }
 void Check(bool ok, const char* text) { if (!ok) { std::cerr << "FAIL: " << text << '\n'; ++failures; } }
+unsigned MaxAlphaIn(const WidgetBitmap& bitmap, const RECT& window, RECT region) {
+    region.left = std::max(region.left, window.left);
+    region.top = std::max(region.top, window.top);
+    region.right = std::min(region.right, window.right);
+    region.bottom = std::min(region.bottom, window.bottom);
+    unsigned maximum = 0;
+    for (LONG y = region.top; y < region.bottom; ++y)
+        for (LONG x = region.left; x < region.right; ++x) {
+            const auto localX = x - window.left, localY = y - window.top;
+            if (localX < 0 || localY < 0 || static_cast<unsigned>(localX) >= bitmap.width ||
+                static_cast<unsigned>(localY) >= bitmap.height)
+                continue;
+            maximum = std::max(maximum, bitmap.pixels[static_cast<std::size_t>(localY) * bitmap.width +
+                                                       static_cast<unsigned>(localX)] >> 24);
+        }
+    return maximum;
+}
 void Pump(DWORD milliseconds = 0) {
     const auto end = GetTickCount64() + milliseconds;
     do {
@@ -176,14 +197,97 @@ int OrganizerDragScenario() {
     std::cout << "organizer to Dock target and ordinary-icon pin route passed\n";
     return 0;
 }
-int IsolatedOrganizerDrag() {
-    const auto name = L"LumeOrganizerDockDrag-" + std::to_wstring(GetCurrentProcessId());
+void ClickDuringMotion() {
+    const std::vector<Item> items{{Kind::Pinned, "a.exe", "A", false, 0},
+                                  {Kind::Pinned, "b.exe", "B", false, 1},
+                                  {Kind::Pinned, "c.exe", "C", false, 2},
+                                  {Kind::Separator, {}, {}, false},
+                                  {Kind::Running, "d.exe", "D", true},
+                                  {Kind::Running, "e.exe", "E", true}};
+    DockAppearance look;
+    look.transparent = true;
+    look.iconScale = 50;
+    look.positionMode = lume::dock::PositionLeft;
+    std::vector<std::size_t> activated;
+    DockWindowPorts ports;
+    ports.publishSlots = false;
+    ports.activate = [&](std::size_t i, HWND) { activated.push_back(i); };
+    ports.windowsFor = [](const Item&) { return std::vector<lume::dock::ProgramWindow>{}; };
+    DockWindow dock(GetModuleHandleW(nullptr), ports);
+    Check(dock.Show(items, look), "show isolated Dock for click regression");
+    const HWND layer = dock.Handle();
+    const auto down = [&](LPARAM at) {
+        activated.clear();
+        SendMessageW(layer, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    };
+    const auto up = [&](LPARAM at) {
+        SendMessageW(layer, WM_LBUTTONUP, 0, at);
+        Check(GetCapture() != layer, "release capture at the end of a gesture");
+    };
+    const auto point = IconAt(dock, 2);
+    const auto icon = dock.IconBounds(2);
+    const auto margin = (icon.right - icon.left) / 3;
+    const auto nearLeft = IconAt(dock, 2, -margin);
+    SendMessageW(layer, WM_MOUSEMOVE, 0, nearLeft);
+    down(nearLeft);
+    Pump(400);
+    Check(dock.IconBounds(2).left > icon.left + margin, "left-aligned magnification moves the pressed icon");
+    up(nearLeft);
+    Check(activated == std::vector<std::size_t>{2}, "stationary release activates the original magnifying icon once");
+
+    SendMessageW(layer, WM_MOUSELEAVE, 0, 0);
+    Pump(500);
+    down(point);
+    const int jitter = MulDiv(4, static_cast<int>(GetDpiForWindow(layer)), 96);
+    const auto drift = IconAt(dock, 2, jitter);
+    SendMessageW(layer, WM_MOUSEMOVE, MK_LBUTTON, drift);
+    up(drift);
+    Check(activated == std::vector<std::size_t>{2}, "small Dock scale does not turn normal click jitter into a drag");
+
+    const auto start = IconAt(dock, 4);
+    POINT screen{GET_X_LPARAM(start), GET_Y_LPARAM(start)};
+    ClientToScreen(layer, &screen);
+    down(start);
+    auto refreshed = items;
+    refreshed.erase(refreshed.begin());
+    Check(dock.Show(refreshed, look), "refresh while pressing a running app");
+    Pump(400);
+    ScreenToClient(layer, &screen);
+    up(MAKELPARAM(screen.x, screen.y));
+    Check(activated == std::vector<std::size_t>{3}, "refresh remaps the running app instead of dropping or redirecting a click");
+    const auto removed = IconAt(dock, 3);
+    down(removed);
+    refreshed.erase(refreshed.begin() + 3);
+    Check(dock.Show(refreshed, look), "remove pressed app during refresh");
+    up(removed);
+    Check(activated.empty(), "a replacement in the same slot is never activated");
+    Pump(400);
+    const auto first = IconAt(dock, 0);
+    down(first);
+    SendMessageW(layer, WM_CANCELMODE, 0, 0);
+    Check(GetCapture() != layer, "cancel mode releases the pending click");
+    up(first);
+    Check(activated.empty(), "a cancelled press cannot activate an app");
+    down(first);
+    ReleaseCapture();
+    up(first);
+    Check(activated.empty(), "capture loss cancels a pending click");
+    down(first);
+    const auto away = IconAt(dock, 1);
+    SendMessageW(layer, WM_MOUSEMOVE, MK_LBUTTON, away);
+    SendMessageW(layer, WM_MOUSEMOVE, MK_LBUTTON, first);
+    up(first);
+    Check(activated.empty(), "a real drag back to the original slot is not a click");
+    dock.Stop();
+}
+int IsolatedDockScenario(const wchar_t* scenario) {
+    const auto name = L"LumeDockWindowTest-" + std::to_wstring(GetCurrentProcessId());
     HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    Check(desktop != nullptr, "create private organizer-to-Dock test desktop");
+    Check(desktop != nullptr, "create private Dock test desktop");
     if (!desktop) return 1;
     wchar_t executable[32768]{};
     Check(GetModuleFileNameW(nullptr, executable, 32768) != 0, "find drag fixture executable");
-    std::wstring command = std::wstring(L"\"") + executable + L"\" --organizer-drag-scenario";
+    std::wstring command = std::wstring(L"\"") + executable + L"\" " + scenario;
     std::wstring location = std::wstring(L"WinSta0\\") + name;
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.lpDesktop = location.data();
     startup.dwFlags = STARTF_USESTDHANDLES;
@@ -199,7 +303,7 @@ int IsolatedOrganizerDrag() {
     Check(bounded, "bound the private drag fixture process");
     const bool started = bounded && CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
-    Check(started, "start organizer drag on its private desktop");
+    Check(started, "start Dock scenario on its private desktop");
     DWORD code = 1;
     if (started) {
         const bool assigned = AssignProcessToJobObject(job, child.hProcess) != FALSE;
@@ -307,10 +411,314 @@ void SystemItemDrops() {
     Check(discarded == "C:/Apps/a.exe" && placed == 99, "a Dock icon dragged onto the bin leaves the Dock");
     bin.Stop();
 }
+void SpecialItemReflections() {
+    auto bitmap = std::make_shared<WidgetBitmap>();
+    bitmap->width = bitmap->height = 32;
+    bitmap->pixels.assign(32 * 32, 0xffffffff);
+    DockWindowPorts ports;
+    ports.publishSlots = false;
+    ports.icon = [bitmap](const Item& item) -> std::shared_ptr<const WidgetBitmap> {
+        if (item.kind == Kind::Launchpad || item.kind == Kind::NotificationArea || item.kind == Kind::SystemTray)
+            return bitmap;
+        return {};
+    };
+    DockWindow dock(GetModuleHandleW(nullptr), std::move(ports));
+    DockAppearance look;
+    look.transparent = true;
+    look.reflection = true;
+    look.reflectionRatio = 50;
+    look.reflectionTransparency = 50;
+    const std::vector<Item> items{
+        {Kind::Launchpad, {}, "Launchpad", false},
+        {Kind::StartMenu, {}, "Start menu", false},
+        {Kind::NotificationArea, {}, "Notification area", false},
+        {Kind::SystemTray, {}, "Control center", false},
+    };
+    Check(dock.Show(items, look), "special Dock items show for reflection rendering");
+    Pump(100);
+    Check(dock.Paint(), "special Dock icon layer paints reflections");
+    RECT layer{};
+    GetWindowRect(dock.Handle(), &layer);
+    const auto& rendered = dock.IconLayerBitmap();
+    for (const auto index : {0u, 1u, 2u, 3u}) {
+        const RECT icon = dock.IconBounds(index);
+        const RECT reflection{icon.left, icon.bottom + 4, icon.right, icon.bottom + 20};
+        Check(MaxAlphaIn(rendered, layer, reflection) > 8,
+              "built-in Dock item has visible reflected pixels below its icon");
+    }
+    dock.Stop();
+}
+void WriteArtworkPreview(const WidgetBitmap& bitmap, int scale) {
+    wchar_t directory[32768]{};
+    const DWORD length = GetEnvironmentVariableW(L"LUME_DOCK_ARTWORK_OUTPUT", directory, 32768);
+    if (!length) return;
+    Check(length < 32768, "Dock artwork preview directory fits the Windows path buffer");
+    if (length >= 32768) return;
+    const std::filesystem::path output(directory);
+    std::error_code error;
+    std::filesystem::create_directories(output, error);
+    Check(!error, "create optional Dock artwork preview directory");
+    if (error) return;
+    const auto pixelsSize = bitmap.pixels.size() * sizeof(std::uint32_t);
+    BITMAPFILEHEADER fileHeader{};
+    fileHeader.bfType = 0x4d42;
+    fileHeader.bfOffBits = sizeof(fileHeader) + sizeof(BITMAPV4HEADER);
+    fileHeader.bfSize = fileHeader.bfOffBits + static_cast<DWORD>(pixelsSize);
+    BITMAPV4HEADER imageHeader{};
+    imageHeader.bV4Size = sizeof(imageHeader);
+    imageHeader.bV4Width = static_cast<LONG>(bitmap.width);
+    imageHeader.bV4Height = -static_cast<LONG>(bitmap.height);
+    imageHeader.bV4Planes = 1;
+    imageHeader.bV4BitCount = 32;
+    imageHeader.bV4V4Compression = BI_BITFIELDS;
+    imageHeader.bV4SizeImage = static_cast<DWORD>(pixelsSize);
+    imageHeader.bV4RedMask = 0x00ff0000;
+    imageHeader.bV4GreenMask = 0x0000ff00;
+    imageHeader.bV4BlueMask = 0x000000ff;
+    imageHeader.bV4AlphaMask = 0xff000000;
+    imageHeader.bV4CSType = LCS_sRGB;
+    const auto file = output / (L"dock-glyphs-" + std::to_wstring(scale) + L".bmp");
+    std::ofstream stream(file, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(&fileHeader), sizeof(fileHeader));
+    stream.write(reinterpret_cast<const char*>(&imageHeader), sizeof(imageHeader));
+    stream.write(reinterpret_cast<const char*>(bitmap.pixels.data()), static_cast<std::streamsize>(pixelsSize));
+    Check(stream.good(), "write optional actual Dock icon layer preview");
+}
+WidgetBitmap ReadTrayArtworkReference() {
+    wchar_t overridePath[32768]{};
+    const DWORD length = GetEnvironmentVariableW(L"LUME_DOCK_TRAY_SOURCE", overridePath, 32768);
+    Check(length < 32768, "system tray reference path fits the Windows path buffer");
+    if (length >= 32768) return {};
+    const std::filesystem::path file = length ? std::filesystem::path(overridePath) :
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+            L"ui/assets/dock/system-tray.png";
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    const bool opened =
+        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnLoad, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+        SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                                         WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    Check(opened, "decode original system-tray.png as an independent artwork reference");
+    if (!opened) return {};
+    WidgetBitmap reference;
+    const bool dimensions = SUCCEEDED(converter->GetSize(&reference.width, &reference.height)) &&
+        reference.width && reference.height && reference.width <= 4096 && reference.height <= 4096;
+    Check(dimensions, "original system tray artwork has valid dimensions");
+    if (!dimensions) return {};
+    reference.pixels.resize(static_cast<std::size_t>(reference.width) * reference.height);
+    const bool copied = SUCCEEDED(converter->CopyPixels(nullptr, reference.width * 4,
+        static_cast<UINT>(reference.pixels.size() * sizeof(std::uint32_t)),
+        reinterpret_cast<BYTE*>(reference.pixels.data())));
+    Check(copied, "read original system tray artwork pixels");
+    if (!copied) return {};
+    return reference;
+}
+bool ReferenceArtworkForeground(std::uint32_t pixel) {
+    const unsigned red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;
+    return (pixel >> 24) > 200 && (77 * red + 150 * green + 29 * blue) / 256 > 200;
+}
+bool RenderedArtworkForeground(std::uint32_t pixel) {
+    const unsigned red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;
+    return (pixel >> 24) > 120 && std::min({red, green, blue}) > 100 &&
+        std::max({red, green, blue}) - std::min({red, green, blue}) < 12;
+}
+RECT ArtworkMaskBounds(const WidgetBitmap& bitmap, RECT region,
+                       bool (*foreground)(std::uint32_t)) {
+    region.left = std::max(0L, region.left);
+    region.top = std::max(0L, region.top);
+    region.right = std::min(static_cast<LONG>(bitmap.width), region.right);
+    region.bottom = std::min(static_cast<LONG>(bitmap.height), region.bottom);
+    RECT bounds{region.right, region.bottom, region.left, region.top};
+    bool found = false;
+    for (LONG y = region.top; y < region.bottom; ++y) {
+        for (LONG x = region.left; x < region.right; ++x) {
+            if (!foreground(bitmap.pixels[static_cast<std::size_t>(y) * bitmap.width +
+                                          static_cast<unsigned>(x)])) continue;
+            bounds.left = std::min(bounds.left, x);
+            bounds.top = std::min(bounds.top, y);
+            bounds.right = std::max(bounds.right, x + 1);
+            bounds.bottom = std::max(bounds.bottom, y + 1);
+            found = true;
+        }
+    }
+    return found ? bounds : RECT{};
+}
+double TrayArtworkMaskOverlap(const WidgetBitmap& reference, const WidgetBitmap& rendered,
+                              const RECT& layer, const RECT& icon) {
+    const RECT source = ArtworkMaskBounds(reference,
+        {0, 0, static_cast<LONG>(reference.width), static_cast<LONG>(reference.height)},
+        ReferenceArtworkForeground);
+    const RECT target = ArtworkMaskBounds(rendered,
+        {icon.left - layer.left, icon.top - layer.top,
+         icon.right - layer.left, icon.bottom - layer.top},
+        RenderedArtworkForeground);
+    const LONG sourceWidth = source.right - source.left, sourceHeight = source.bottom - source.top;
+    const LONG targetWidth = target.right - target.left, targetHeight = target.bottom - target.top;
+    if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) return 0;
+    std::size_t intersection = 0, combined = 0;
+    // Crop each white mark to its own bounds before normalizing. This checks
+    // the original contour independently of its overall size within the Dock.
+    for (LONG y = 0; y < sourceHeight; ++y) {
+        const LONG targetY = target.top +
+            std::min(targetHeight - 1, static_cast<LONG>((y + .5) * targetHeight / sourceHeight));
+        for (LONG x = 0; x < sourceWidth; ++x) {
+            const bool expected = ReferenceArtworkForeground(reference.pixels[
+                static_cast<std::size_t>(source.top + y) * reference.width +
+                static_cast<unsigned>(source.left + x)]);
+            const LONG targetX = target.left +
+                std::min(targetWidth - 1, static_cast<LONG>((x + .5) * targetWidth / sourceWidth));
+            const bool actual = RenderedArtworkForeground(rendered.pixels[
+                static_cast<std::size_t>(targetY) * rendered.width + static_cast<unsigned>(targetX)]);
+            if (expected && actual) ++intersection;
+            if (expected || actual) ++combined;
+        }
+    }
+    return combined ? static_cast<double>(intersection) / combined : 0;
+}
+int DockArtworkScenario() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Check(SUCCEEDED(OleInitialize(nullptr)), "initialize isolated Dock artwork fixture");
+    const auto trayReference = ReadTrayArtworkReference();
+    auto marker = std::make_shared<WidgetBitmap>();
+    marker->width = marker->height = 32;
+    marker->pixels.assign(32 * 32, 0xffff00ff);
+    const std::vector<Item> items{
+        {Kind::Launchpad, {}, "Launchpad", false},
+        {Kind::NotificationArea, {}, "Notification area", false},
+        {Kind::SystemTray, {}, "Control center", false},
+        {Kind::Pinned, "C:\\LumeArtworkFixture\\app.exe", "Application", false},
+    };
+    for (const int scale : {50, 100, 120}) {
+        std::vector<std::size_t> activated;
+        DockWindowPorts ports;
+        ports.publishSlots = false;
+        // A conspicuous injected image must still appear for applications,
+        // while the three built-in controls retain their vector artwork.
+        ports.icon = [marker](const Item&) -> std::shared_ptr<const WidgetBitmap> { return marker; };
+        ports.activate = [&](std::size_t index, HWND) { activated.push_back(index); };
+        DockWindow dock(GetModuleHandleW(nullptr), std::move(ports));
+        DockAppearance look;
+        look.transparent = true;
+        look.iconScale = scale;
+        Check(dock.Show(items, look), "show isolated Dock artwork at requested scale");
+        Pump(180);
+        Check(dock.Paint(), "render actual Dock artwork for pixel checks");
+        RECT layer{};
+        GetWindowRect(dock.Handle(), &layer);
+        const auto rendered = dock.IconLayerBitmap();
+        Check(rendered.width && rendered.height && rendered.pixels.size() ==
+              static_cast<std::size_t>(rendered.width) * rendered.height,
+              "Dock artwork exposes a complete native icon layer");
+        std::array<LONG, 3> glyphWidths{};
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            const RECT icon = dock.IconBounds(index);
+            std::size_t total = 0, visible = 0, white = 0, magenta = 0;
+            for (LONG y = icon.top; y < icon.bottom; ++y) {
+                for (LONG x = icon.left; x < icon.right; ++x) {
+                    const LONG localX = x - layer.left, localY = y - layer.top;
+                    if (localX < 0 || localY < 0 || static_cast<unsigned>(localX) >= rendered.width ||
+                        static_cast<unsigned>(localY) >= rendered.height) continue;
+                    ++total;
+                    const auto pixel = rendered.pixels[static_cast<std::size_t>(localY) * rendered.width +
+                                                       static_cast<unsigned>(localX)];
+                    const unsigned alpha = pixel >> 24, red = (pixel >> 16) & 255,
+                                   green = (pixel >> 8) & 255, blue = pixel & 255;
+                    if (alpha > 24) ++visible;
+                    if (alpha > 100 && red > 100 && green > 100 && blue > 100 &&
+                        std::max({red, green, blue}) - std::min({red, green, blue}) < 12) ++white;
+                    if (alpha > 100 && red > green + 80 && blue > green + 80) ++magenta;
+                }
+            }
+            Check(total > 0, "each Dock artwork slot is present in the rendered layer");
+            if (index < 3) {
+                Check(white > total / 40, "built-in Dock control contains a visible white vector glyph");
+                Check(visible > total / 40 && visible < total * 2 / 3,
+                      "built-in Dock control remains a glyph without a filled tile");
+                Check(magenta == 0, "built-in Dock control ignores the supplied bitmap artwork");
+                const LONG corner = std::max(1L, std::min(icon.right - icon.left, icon.bottom - icon.top) / 12);
+                const RECT topLeft{icon.left, icon.top, icon.left + corner, icon.top + corner};
+                const RECT bottomRight{icon.right - corner, icon.bottom - corner, icon.right, icon.bottom};
+                Check(MaxAlphaIn(rendered, layer, topLeft) <= 8 &&
+                      MaxAlphaIn(rendered, layer, bottomRight) <= 8,
+                      "built-in Dock glyph corners remain transparent");
+                const RECT visibleBounds = ArtworkMaskBounds(rendered,
+                    {icon.left - layer.left, icon.top - layer.top,
+                     icon.right - layer.left, icon.bottom - layer.top},
+                    RenderedArtworkForeground);
+                glyphWidths[index] = visibleBounds.right - visibleBounds.left;
+                if (index == 1) {
+                    const double overlap = TrayArtworkMaskOverlap(trayReference, rendered, layer, icon);
+                    std::cout << "System tray foreground mask IoU at " << scale << "%: " << overlap << '\n';
+                    Check(overlap >= .72,
+                          "system tray retains the original large dots and thick rounded chevron");
+                }
+            } else {
+                Check(magenta > total * 3 / 4, "ordinary application retains its supplied bitmap icon");
+            }
+            const auto at = IconAt(dock, index);
+            SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, at);
+            SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, at);
+            Check(GetCapture() != dock.Handle(), "Dock artwork click releases mouse capture");
+        }
+        const auto [minimum, maximum] = std::minmax_element(glyphWidths.begin(), glyphWidths.end());
+        std::cout << "Dock visible glyph widths at " << scale << "%: "
+                  << glyphWidths[0] << ", " << glyphWidths[1] << ", " << glyphWidths[2] << '\n';
+        Check(*minimum > 0 && *maximum <= *minimum * 1.15 + 1,
+              "three built-in Dock glyphs have similar visible widths within one pixel tolerance");
+        Check(activated == std::vector<std::size_t>({0, 1, 2, 3}),
+              "all three built-in controls and the application preserve their click targets");
+        const RECT first = dock.IconBounds(0), last = dock.IconBounds(2);
+        const LONG margin = std::max(4L, (first.right - first.left) / 6);
+        const LONG left = std::max(0L, first.left - layer.left - margin);
+        const LONG top = std::max(0L, first.top - layer.top - margin);
+        const LONG right = std::min(static_cast<LONG>(rendered.width), last.right - layer.left + margin);
+        const LONG bottom = std::min(static_cast<LONG>(rendered.height), first.bottom - layer.top + margin);
+        WidgetBitmap controls;
+        controls.width = static_cast<unsigned>(right - left);
+        controls.height = static_cast<unsigned>(bottom - top);
+        controls.pixels.reserve(static_cast<std::size_t>(controls.width) * controls.height);
+        for (LONG y = top; y < bottom; ++y) {
+            const auto row = rendered.pixels.begin() + static_cast<std::size_t>(y) * rendered.width;
+            controls.pixels.insert(controls.pixels.end(), row + left, row + right);
+        }
+        WriteArtworkPreview(controls, scale);
+        dock.Stop();
+    }
+    OleUninitialize();
+    if (!failures) std::cout << "Isolated Dock vector artwork and clicks passed at 50, 100 and 120 percent\n";
+    return failures ? 1 : 0;
+}
 }  // namespace
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-only") return IsolatedOrganizerDrag();
+    if (argc == 2 && std::string_view(argv[1]) == "--artwork") return IsolatedDockScenario(L"--artwork-scenario");
+    if (argc == 2 && std::string_view(argv[1]) == "--artwork-scenario") return DockArtworkScenario();
+    if (argc == 2 && std::string_view(argv[1]) == "--click-only") return IsolatedDockScenario(L"--click-scenario");
+    if (argc == 2 && std::string_view(argv[1]) == "--click-scenario") {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (FAILED(OleInitialize(nullptr))) return 1;
+        ClickDuringMotion();
+        OleUninitialize();
+        if (!failures) std::cout << "Isolated animated Dock click and cancellation checks passed\n";
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-only") return IsolatedDockScenario(L"--organizer-drag-scenario");
     if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-scenario") return OrganizerDragScenario();
+    if (argc == 2 && std::string_view(argv[1]) == "--special-item-reflections-only")
+        return IsolatedDockScenario(L"--special-item-reflections-scenario");
+    if (argc == 2 && std::string_view(argv[1]) == "--special-item-reflections-scenario") {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        SpecialItemReflections();
+        CoUninitialize();
+        return failures ? 1 : 0;
+    }
     const bool hoverOnly = argc == 2 && std::string_view(argv[1]) == "--hover-only";
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -326,6 +734,7 @@ int main(int argc, char** argv) {
         CoUninitialize();
         return failures ? 1 : 0;
     }
+    SpecialItemReflections();
     const std::vector<Item> items{{Kind::Launchpad, {}, "Launchpad", false}, {Kind::Lume, {}, "Lume", true, 0},
                                   {Kind::Pinned, "C:\\Apps\\a.exe", "A", true, 0}, {Kind::Pinned, "C:\\Apps\\b.exe", "B", false, 1},
                                   {Kind::Pinned, "C:\\Apps\\c.exe", "C", false, 2}, {Kind::Separator, {}, {}, false},
@@ -350,7 +759,7 @@ int main(int argc, char** argv) {
     std::size_t activated = DockWindow::None, context = 99;
     std::tuple<std::size_t, std::size_t, std::size_t> moved{99, 99, 99};
     unsigned iconReads=0;
-    DockWindow dock(GetModuleHandleW(nullptr), {[&](const Item&)->std::shared_ptr<const WidgetBitmap>{++iconReads;return {};}, [&](std::size_t i) { activated = i; },
+    DockWindow dock(GetModuleHandleW(nullptr), {[&](const Item&)->std::shared_ptr<const WidgetBitmap>{++iconReads;return {};}, [&](std::size_t i, HWND) { activated = i; },
                                                 [&](std::size_t i, POINT) { context = i; },
                                                 [&](std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
                                                     moved = {index, pinnedSlot, lumePosition};
@@ -618,7 +1027,7 @@ int main(int argc, char** argv) {
             {Kind::SystemTray, {}, "控制中心", false}};
         std::size_t trayActivated = DockWindow::None;
         DockWindowPorts trayPorts;
-        trayPorts.activate = [&](std::size_t index) { trayActivated = index; };
+        trayPorts.activate = [&](std::size_t index, HWND) { trayActivated = index; };
         DockWindow trayDock(GetModuleHandleW(nullptr), trayPorts);
         Check(trayDock.Show(trayItems, false), "control center Dock shows");Pump(500);
         const RECT tray = trayDock.IconBounds(3);
@@ -797,15 +1206,35 @@ int main(int argc, char** argv) {
 
     // Launchpad layout and behaviour.
     const auto layout = LaunchpadWindow::LayoutFor(1100, 620);
-    Check(layout.search.x + layout.search.width < layout.add.x &&
+    Check(layout.search.width == 640 && layout.add.x == layout.search.x + layout.search.width + 12 &&
           std::abs((layout.add.y + layout.add.height / 2) - (layout.search.y + layout.search.height / 2)) < .01f &&
-          layout.add.width == layout.add.height, "a round add button sits right of the search field");
+          layout.add.width == layout.add.height, "the long search field and separate add button are centered together");
+    const auto expanded = LaunchpadWindow::MaximizedLayoutFor({0, 0, 2560, 1440}, 120);
+    Check(std::abs((expanded.search.x + expanded.add.x + expanded.add.width) / 2 - expanded.width / 2) < .01f &&
+          expanded.add.x > expanded.search.x + expanded.search.width &&
+          (LaunchpadWindow::MaximizeAvailable ? expanded.maximize.x > expanded.search.x + expanded.search.width
+                                              : expanded.maximize.width == 0 && expanded.maximize.height == 0) &&
+          LaunchpadWindow::Hit(expanded, 21, 0, 2, expanded.add.x + 17, expanded.add.y + 17).kind ==
+              LaunchpadWindow::HitKind::Add, "the header controls are centered and the add menu remains reachable");
     const auto first = LaunchpadWindow::Cell(layout, 0), last = LaunchpadWindow::Cell(layout, 20);
     Check(first.y >= layout.grid.y && last.y + last.height <= layout.grid.y + layout.grid.height + .01f, "3 rows fit the grid");
     Check(LaunchpadWindow::Hit(layout, 21, 0, 2, layout.add.x + 4, layout.add.y + 20).kind == LaunchpadWindow::HitKind::Add, "add hit");
     Check(LaunchpadWindow::Hit(layout, 21, 0, 2, layout.previous.x + 4, layout.previous.y + 4).kind == LaunchpadWindow::HitKind::None,
           "previous disabled on the first page");
-    Check(LaunchpadWindow::Hit(layout, 21, 0, 2, layout.next.x + 4, layout.next.y + 4).kind == LaunchpadWindow::HitKind::Next, "next hit");
+    const auto nextDot = LaunchpadWindow::PagerDot(layout, 0, 2, 1);
+    const auto dotHit = LaunchpadWindow::Hit(layout, 21, 0, 2,
+        nextDot.x + nextDot.width / 2, nextDot.y + nextDot.height / 2);
+    Check(dotHit.kind == LaunchpadWindow::HitKind::Page && dotHit.index == 1, "the page dot opens its page");
+    Check(LaunchpadWindow::Hit(layout, 21, 0, 2, layout.width - 38, 42).kind ==
+        (LaunchpadWindow::MaximizeAvailable ? LaunchpadWindow::HitKind::Maximize : LaunchpadWindow::HitKind::None),
+        "the maximize hit area follows feature availability");
+    Check(LaunchpadWindow::PagerDot(layout, 0, 1, 0).width == 0 &&
+          LaunchpadWindow::PagerDot(layout, 0, 100, 99).width == 0,
+          "single-page and distant page dots have no hit area");
+    const auto distant = LaunchpadWindow::PagerDot(layout, 98, 100, 99);
+    Check(LaunchpadWindow::Hit(layout, 21, 98, 100,
+        distant.x + distant.width / 2, distant.y + distant.height / 2).index == 99,
+        "a bounded row still reaches the last page");
     const auto cellHit = LaunchpadWindow::Hit(layout, 21, 0, 2, last.x + last.width / 2, last.y + last.height / 2);
     Check(cellHit.kind == LaunchpadWindow::HitKind::Item && cellHit.index == 20, "cell hit");
     Check(LaunchpadWindow::Hit(layout, 3, 0, 1, last.x + last.width / 2, last.y + last.height / 2).kind == LaunchpadWindow::HitKind::None,

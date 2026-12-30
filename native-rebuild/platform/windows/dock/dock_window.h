@@ -41,7 +41,8 @@ struct DockSystemTrayStatus {
 };
 struct DockWindowPorts {
     std::function<std::shared_ptr<const WidgetBitmap>(const dock::Item&)> icon;
-    std::function<void(std::size_t index)> activate;
+    // Captured before preview dismissal or asynchronous window activation.
+    std::function<void(std::size_t index, HWND minimizeCandidate)> activate;
     // index is npos for the empty background.
     std::function<void(std::size_t index, POINT screen)> context;
     // items[index] dropped at a primary Dock insertion slot. `pinnedSlot`
@@ -96,11 +97,18 @@ public:
     bool Paint();
     bool SummonTemporarily(bool allowFullscreen = true);
     bool IsTemporarilySummoned() const;
+    // Hide the active screen's Dock without changing its enabled preference.
+    void SetLaunchpadCover(bool covered, bool closing = false);
+    // Visual only: the launchpad still owns input until coverage is released.
+    void SetLaunchpadReturnOpacity(BYTE opacity);
     bool OwnsInputWindow(HWND window) const;
     void RestoreDesktopLayer();
     bool ContainsPreviewPoint(POINT screen) const;
+    // A member can disappear without changing the group's Dock item.
+    void RefreshPreview();
     // Coalesce asynchronous icon completions into one queued redraw.
     void RequestPaint();
+    void RefreshLanguage();
     HWND Handle() const;       // icon layer (input)
     HWND BarHandle() const;    // glass bar
     bool Visible() const;
@@ -147,7 +155,7 @@ public:
     // Testing: the composited card bitmap while the gallery is open.
     const WidgetBitmap& PreviewBitmap() const;
     // Testing: the last composited icon layer, including drag feedback.
-    const WidgetBitmap& IconLayerBitmap() const;
+    WidgetBitmap IconLayerBitmap() const;
     // Testing: retained minimize snapshots, including entries without pixels.
     std::size_t CachedSnapshotCount() const;
     bool HasCachedSnapshot(std::uint64_t window) const;

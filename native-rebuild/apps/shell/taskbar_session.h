@@ -16,6 +16,7 @@ public:
     bool Apply(taskbar::Preferences);
     bool RevealForTray();
     taskbar::Preferences Preferences() const;
+    platform::windows::TaskbarRuntimeStatus Snapshot() const;
     std::wstring State() const;
     bool Running() const;
     bool HasWork() const;

@@ -12,9 +12,7 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $install = if (Test-Path -LiteralPath $vswhere) {
     & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 }
-if (-not $install -and (Test-Path -LiteralPath 'C:\BuildTools\VC\Auxiliary\Build\vcvarsall.bat')) {
-    $install = 'C:\BuildTools'
-}
+if (-not $install) { throw 'Visual Studio C++ x64/x86 tools are required.' }
 $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvarsall.bat'
 if (-not (Test-Path -LiteralPath $vcvars)) { throw 'Existing MSVC x86/x64 build tools are required; this script does not install them.' }
 $bitsList = if ($Architecture -eq 'Both') { @('32','64') } else { @($Architecture) }
@@ -24,8 +22,7 @@ foreach ($bits in $bitsList) {
     $machine = if ($bits -eq '32') { 'x86' } else { 'x64' }
     $testing = if ($IncludeVerification) { 'ON' } else { 'OFF' }
     $targets = if ($IncludeVerification) { 'LumeMinimizeHost lume-minimize-animation-runtime-test' } else { 'LumeMinimizeHost' }
-    $command = '""{0}" {1} >nul && set "VSLANG=1033" && cmake -S "{2}" -B "{3}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING={4} && cmake --build "{3}" --target {5} --parallel 2"' -f $vcvars,$machine,$source,$build,$testing,$targets
-    & $env:COMSPEC /d /s /c $command *> $buildLog
+    & (Join-Path $source 'build-companion.cmd') $vcvars $machine $source $build $testing $targets *> $buildLog
     if ($LASTEXITCODE -ne 0) {
         Get-Content -LiteralPath $buildLog -Tail 50
         throw "Minimize animation $bits-bit build failed. Full log: $buildLog"

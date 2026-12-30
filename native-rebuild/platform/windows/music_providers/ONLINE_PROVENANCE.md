@@ -29,7 +29,7 @@ QQ 公开逐行歌词另外参考下述有固定版本的成熟开源实现：
 
 ## 对应关系
 
-历史树只读根目录：`H:/refactor/history/lume1.0.1/third_party/folia-major/upstream`。
+历史树只读根目录：`upstream`。
 Folia 历史版本：`fa057895f916d0c2482785a150dce51ad6fc928c`。
 
 | 平台 | 实际参考模块 |

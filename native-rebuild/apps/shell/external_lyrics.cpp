@@ -103,12 +103,15 @@ std::optional<Candidate> Match(const Json& page, const Request& request) {
 }  // namespace
 
 struct ExternalLyrics::Impl {
+    explicit Impl(std::function<void()> ready) : ready(std::move(ready)) {}
+
     std::mutex mutex;
     std::condition_variable wake;
     std::atomic<bool> stop{false};
     bool done = false;
     std::optional<Request> pending;
     std::atomic<std::uint64_t> generation{0};
+    const std::function<void()> ready;
     // Results by track, oldest first out. A network failure retries after a minute.
     struct Entry { dynamic_island::LyricCues cues; bool failed = false; ULONGLONG at = 0; };
     std::map<std::string, Entry> cache;
@@ -166,18 +169,23 @@ struct ExternalLyrics::Impl {
             if (generation.load() != request.generation) { std::lock_guard lock(mutex); if (stop) return; continue; }
             entry.failed = entry.failed || !entry.cues;
             entry.at = GetTickCount64();
-            std::lock_guard lock(mutex);
-            if (stop) return;
-            if (!cache.count(request.key)) {
-                order.push_back(request.key);
-                while (order.size() > 32) { cache.erase(order.front()); order.pop_front(); }
+            {
+                std::lock_guard lock(mutex);
+                if (stop) return;
+                if (!cache.count(request.key)) {
+                    order.push_back(request.key);
+                    while (order.size() > 32) { cache.erase(order.front()); order.pop_front(); }
+                }
+                cache[request.key] = std::move(entry);
             }
-            cache[request.key] = std::move(entry);
+            if (ready) {
+                try { ready(); } catch (...) {}
+            }
         }
     }
 };
 
-ExternalLyrics::ExternalLyrics() : impl_(std::make_shared<Impl>()) {
+ExternalLyrics::ExternalLyrics(std::function<void()> wake) : impl_(std::make_shared<Impl>(std::move(wake))) {
     worker_ = std::thread([state = impl_] {
         state->Run();
         std::lock_guard lock(state->mutex);
@@ -210,7 +218,7 @@ void ExternalLyrics::Apply(dynamic_island::Media& media) {
     auto& s = *impl_;
     const auto now = GetTickCount64();
     media.lyrics.reset();
-    if (!media.available || media.title.empty() || !media.positionKnown) { Clear(); return; }
+    if (!media.available || media.title.empty() || !media.positionKnown || media.percentage) { Clear(); return; }
     const auto key = media.app + "\n" + text::Utf8(media.title) + "\n" + text::Utf8(media.artist);
     if (key != s.key) {
         s.key = key;

@@ -5,11 +5,11 @@ LoadedPreferences PreferencesStore::Load(const std::string& path)const{
     if(path.empty()){result.state=LoadState::Failed;return result;}
     std::string text;
     if(files_.Exists(path)){
-        if(files_.Read(path,text)&&Decode(text,result.value,limits_)){result.state=LoadState::Loaded;return result;}
+        if(files_.Read(path,text)&&Decode(text,result.value,limits_,&result.migratedSize)){result.state=LoadState::Loaded;return result;}
         result.state=LoadState::Failed;
     }
     if(files_.Exists(path+".bak")){
-        if(files_.Read(path+".bak",text)&&Decode(text,result.value,limits_))result.state=LoadState::Recovered;
+        if(files_.Read(path+".bak",text)&&Decode(text,result.value,limits_,&result.migratedSize))result.state=LoadState::Recovered;
         else result.state=LoadState::Failed;
     }
     return result;

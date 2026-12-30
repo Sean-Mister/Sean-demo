@@ -9,13 +9,12 @@
 ; two periods being displayed).
 ;
 ; Maintained by Zhenghan Yang
-; Email: 847320916@QQ.com
 ; Translation based on network resource
 ; The latest Translation is on https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation
 ;
 
 [LangOptions]
-; The following three entries are very important. Be sure to read and 
+; The following three entries are very important. Be sure to read and
 ; understand the '[LangOptions] section' topic in the help file.
 LanguageName=简体中文
 ; If Language Name display incorrect, uncomment next line

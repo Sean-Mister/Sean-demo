@@ -4,7 +4,7 @@ The taskbar core, `ProgramLog.dll`, and `Xaml.dll` dynamically import the
 Microsoft Visual C++ runtime. The following unmodified, release-mode DLLs are
 copied from the official Visual Studio Build Tools redistributable directory:
 
-`C:\BuildTools\VC\Redist\MSVC\14.44.35112\<architecture>\Microsoft.VC143.CRT`
+`VC/Redist/MSVC/` (Visual Studio installation directory)
 
 The installed directory version is **14.44.35112**. The actual file and product
 version of every distributed runtime DLL is **14.44.35211.0**. No files are

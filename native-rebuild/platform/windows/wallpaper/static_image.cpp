@@ -17,6 +17,7 @@ namespace lume::platform::windows::wallpaper {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr std::uint64_t MaximumPixels = 64ull * 1024 * 1024;
+constexpr std::uint64_t MaximumJpegPixels = 128ull * 1024 * 1024;
 constexpr std::size_t MaximumRead = 65536;
 
 bool Cancelled(const std::atomic<bool>* cancellation) {
@@ -27,6 +28,32 @@ bool ValidPixels(std::uint64_t width, std::uint64_t height) {
     return width && height && width <= static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) &&
         height <= static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) &&
         width <= MaximumPixels / height;
+}
+
+// The desktop may be much smaller than a camera JPEG. Decode large JPEGs
+// directly at a native reduction (normally 1/2, 1/4 or 1/8) before the
+// ordinary crop, orientation and exact-size scaler. Never ask WIC to
+// materialize an oversized frame if the decoder cannot downsample it.
+bool DecodeReducedJpeg(IWICImagingFactory* factory, IWICBitmapSourceTransform* decoder,
+                       UINT width, UINT height, UINT scaledWidth, UINT scaledHeight,
+                       ComPtr<IWICBitmap>& reduced) {
+    const UINT halfWidth = (width + 1) / 2, halfHeight = (height + 1) / 2;
+    UINT w = (std::min)(scaledWidth, halfWidth), h = (std::min)(scaledHeight, halfHeight);
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    BOOL supported = FALSE;
+    if (FAILED(decoder->DoesSupportTransform(WICBitmapTransformRotate0, &supported)) || !supported ||
+        FAILED(decoder->GetClosestSize(&w, &h)) || !ValidPixels(w, h) || w > halfWidth || h > halfHeight ||
+        FAILED(decoder->GetClosestPixelFormat(&format)) ||
+        (format != GUID_WICPixelFormat24bppBGR && format != GUID_WICPixelFormat8bppGray &&
+         format != GUID_WICPixelFormat32bppBGR && format != GUID_WICPixelFormat32bppCMYK)) return false;
+    ComPtr<IWICBitmapLock> lock;
+    UINT stride = 0, capacity = 0;
+    BYTE* data = nullptr;
+    return SUCCEEDED(factory->CreateBitmap(w, h, format, WICBitmapCacheOnLoad, &reduced)) &&
+        SUCCEEDED(reduced->Lock(nullptr, WICBitmapLockWrite, &lock)) &&
+        SUCCEEDED(lock->GetStride(&stride)) && SUCCEEDED(lock->GetDataPointer(&capacity, &data)) &&
+        SUCCEEDED(decoder->CopyPixels(nullptr, w, h, &format, WICBitmapTransformRotate0,
+                                      stride, capacity, data));
 }
 
 struct Apartment {
@@ -340,8 +367,15 @@ StaticImageLoad Decode(const std::wstring& localPath, const StaticImageSource* s
     if (FAILED(decoder->GetFrame(0, &frame)) ||
         FAILED(frame->GetSize(&sourceWidth, &sourceHeight)))
         return fail("Cannot read static image dimensions");
-    if (!ValidPixels(sourceWidth, sourceHeight))
-        return fail("Static image source exceeds the 64M pixel limit or has invalid dimensions");
+    ComPtr<IWICBitmapSourceTransform> jpeg;
+    if (!ValidPixels(sourceWidth, sourceHeight)) {
+        GUID format{};
+        if (!sourceWidth || !sourceHeight || sourceWidth > 65535 || sourceHeight > 65535 ||
+            sourceWidth > MaximumJpegPixels / sourceHeight ||
+            FAILED(decoder->GetContainerFormat(&format)) || format != GUID_ContainerFormatJpeg ||
+            FAILED(frame.As(&jpeg)))
+            return fail("Static image source exceeds the pixel limit or has invalid dimensions");
+    }
     const auto orientation = Orientation(frame.Get());
     const bool swapAxes = orientation >= 5;
     const auto orientedWidth = swapAxes ? sourceHeight : sourceWidth;
@@ -355,8 +389,8 @@ StaticImageLoad Decode(const std::wstring& localPath, const StaticImageSource* s
         else targetWidth = (std::max)(1u, static_cast<unsigned>(
             static_cast<std::uint64_t>(orientedWidth) * targetHeight / orientedHeight));
     }
-    // Valid source/canvas dimensions are at most 64M each, so these products
-    // and the ceiling additions fit in uint64_t without narrowing first.
+    // Source and canvas dimensions are bounded, so these products and the
+    // ceiling additions fit in uint64_t without narrowing first.
     const auto scaledWidth = cover && wider ?
         (static_cast<std::uint64_t>(orientedWidth) * targetHeight + orientedHeight - 1) /
             orientedHeight : static_cast<std::uint64_t>(targetWidth);
@@ -382,9 +416,19 @@ StaticImageLoad Decode(const std::wstring& localPath, const StaticImageSource* s
         originalTop = originalScaledHeight - originalCropHeight - originalTop;
     WICRect crop{static_cast<INT>(originalLeft), static_cast<INT>(originalTop),
                  static_cast<INT>(originalCropWidth), static_cast<INT>(originalCropHeight)};
+    ComPtr<IWICBitmap> reduced;
+    IWICBitmapSource* input = frame.Get();
+    if (jpeg) {
+        if (Cancelled(cancellation) ||
+            !DecodeReducedJpeg(factory.Get(), jpeg.Get(), sourceWidth, sourceHeight,
+                               originalScaledWidth, originalScaledHeight, reduced) ||
+            state->failed.load(std::memory_order_relaxed))
+            return fail("Cannot decode large JPEG within the pixel limit");
+        input = reduced.Get();
+    }
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+        FAILED(converter->Initialize(input, GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
         return fail("Cannot convert static image pixels");
     StaticImage image;
@@ -426,6 +470,13 @@ StaticImageLoad Decode(const std::wstring& localPath, const StaticImageSource* s
     return StaticImageLoad::Loaded;
 }
 }  // namespace
+
+IStream* OpenMediaStream(StaticImageSource source) {
+    if (!source.bytes || !source.read) return nullptr;
+    auto state = std::make_shared<ReadState>();
+    state->source = std::move(source);
+    return new SourceStream(std::move(state));
+}
 
 StaticImageLoad LoadStaticImage(const std::wstring& localPath, const StaticImageSource* source,
     int width, int height, bool cover, const std::atomic<bool>* cancellation,

@@ -15,7 +15,7 @@ struct OrganizerHit {
     std::size_t index=0;
 };
 struct OrganizerViewState {
-    bool searchOpen=false,filtered=false,temporaryExpanded=false,titleEditing=false,searchEditing=false;
+    bool searchOpen=false,filtered=false,temporaryExpanded=false,titleEditing=false,searchEditing=false,itemEditing=false;
     std::string query;
     std::vector<std::size_t> visible;
     std::optional<std::size_t> selected;
@@ -37,7 +37,7 @@ struct OrganizerViewState {
 };
 struct OrganizerCell {
     std::size_t index=0;
-    WidgetRect bounds;
+    WidgetRect bounds,label;
 };
 struct OrganizerLayout {
     WidgetRect title,search,searchInput,searchClear,viewport;

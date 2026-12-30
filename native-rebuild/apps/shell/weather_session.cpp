@@ -16,14 +16,12 @@
 namespace lume::shell {
 using namespace platform::windows;
 namespace {
-WeatherBackendFactory DefaultBackend(const std::string& path,const weather::Clock& clock){
+std::unique_ptr<IWeatherBackend> DefaultBackend(const std::string& path,const weather::Clock& clock,bool manualOnly){
     std::filesystem::path directory;
     if(!path.empty())directory=std::filesystem::u8path(path).parent_path();
-    return [directory,clock]{
-        WeatherBackendOptions options;options.clock=clock;
-        if(!directory.empty())options.cache=LocalWeatherCache(directory);
-        return CreateWeatherBackend(std::move(options));
-    };
+    WeatherBackendOptions options;options.clock=clock;options.manualLocationOnly=manualOnly;
+    if(!directory.empty())options.cache=LocalWeatherCache(directory);
+    return CreateWeatherBackend(std::move(options));
 }
 // Whether Windows lets desktop apps use location (the settings the page links
 // to): device-wide switch, the user's switch and "let desktop apps access".
@@ -58,7 +56,10 @@ struct WeatherSession::Impl {
         store(files?*files:localFiles),loaded(store.Load(this->path)),prefs(loaded.value),
         runtimeCity(prefs.city),
         window(instance,L"Lume 天气",weather::WindowLimits,WithMenu(lume::platform::windows::WithGlassScope(WidgetWindowPorts{
-            [this](WidgetCanvas& canvas,float w,float h){DrawWeather(canvas,w,h,reading,runtimeCity,prefs.style);tooltip.Resize(w,h,prefs.style);},
+            [this](WidgetCanvas& canvas,float w,float h){
+                if(runtimeCity.empty()){DrawWeatherLocationHint(canvas,w,h,locationHint);return;}
+                DrawWeather(canvas,w,h,reading,runtimeCity,prefs.style);tooltip.Resize(w,h,prefs.style);
+            },
             [this](WidgetAction action,const auto& bounds){Native(action,bounds);},
             [this]{Updated();},
             [this]{if(!stopped&&!applying&&this->notify)this->notify(State(),false);},
@@ -70,12 +71,18 @@ struct WeatherSession::Impl {
             {},
             true
         },lume::platform::windows::glass_scope::Weather))),
-        worker(factory?std::move(factory):DefaultBackend(this->path,clock?clock:weather::Clock{WeatherNow}),
+        worker(factory?std::move(factory):WeatherBackendFactory{[this,clock]{
+                return DefaultBackend(this->path,clock,manualOnly);
+            }},
             [this]{
                 const auto hwnd=target.load();
                 if(hwnd&&!pending.exchange(true)&&!PostMessageW(hwnd,NativeWidgetWindow::UpdateMessage,0,0))pending=false;
-            },clock?std::move(clock):weather::Clock{WeatherNow}){}
+            },clock?clock:weather::Clock{WeatherNow}){}
     ~Impl(){Shutdown();}
+    const std::string& EffectiveCity(const weather::Preferences& value)const{
+        return manualOnly&&(value.city=="auto"||(preferShared&&!fallbackCity.empty()))?fallbackCity:value.city;
+    }
+    bool NeedsLocation()const{return EffectiveCity(prefs).empty();}
     std::wstring State(bool applied=false,bool saved=false)const{
         const auto material=window.MaterialState();
         const char* status=material==WidgetMaterialState::Ready?"native-ready":material==WidgetMaterialState::Starting?"native-starting":
@@ -88,8 +95,12 @@ struct WeatherSession::Impl {
             {"materialStatus",status},{"loadStatus",load},{"error",error},{"city",prefs.city},{"style",std::to_string(prefs.style)},
             {"width",prefs.window.width},{"height",prefs.window.height},{"result",applied?"applied":"snapshot"},{"saved",saved},
             {"loading",reading.loading},{"weatherError",DataError(reading.error)},{"cacheWriteFailed",reading.cacheWriteFailed},
-            {"hasWeather",reading.snapshot.has_value()},{"systemLocation",SystemLocationAccess()}
+            {"hasWeather",reading.snapshot.has_value()},{"systemLocation",manualOnly?"manual":SystemLocationAccess()}
         };
+        if(manualOnly){
+            value["needsLocation"]=NeedsLocation();
+            value["effectiveCity"]=EffectiveCity(prefs);
+        }
         if(reading.snapshot){
             const auto& data=*reading.snapshot;
             value["source"]=data.source==weather::Source::Qweather?"qweather":"met-norway";
@@ -99,7 +110,7 @@ struct WeatherSession::Impl {
         }
         return WeatherText(value.dump());
     }
-    bool Running()const{return window.Handle()!=nullptr&&worker.Running();}
+    bool Running()const{return window.Handle()!=nullptr&&(runtimeCity.empty()||worker.Running());}
     static LRESULT CALLBACK Dispatch(HWND hwnd,UINT message,WPARAM w,LPARAM l){
         auto* self=reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
         if(message==WM_NCCREATE){
@@ -118,18 +129,63 @@ struct WeatherSession::Impl {
         return receiver!=nullptr;
     }
     void StopWidget(){tooltip.Stop();window.Stop();}
-    void StopRuntime(){
+    void StopData(){
         target=nullptr;worker.Stop();pending=false;
         const auto hwnd=receiver;MSG message{};
         if(hwnd)while(PeekMessageW(&message,hwnd,NativeWidgetWindow::UpdateMessage,NativeWidgetWindow::UpdateMessage,PM_REMOVE)){}
-        reading={};StopWidget();
+        reading={};
         if(receiver){DestroyWindow(receiver);receiver=nullptr;}
     }
+    void StopRuntime(){StopData();StopWidget();}
+    void SetManualLocationOnly(std::function<void()> open){
+        if(stopped)return;
+        openLocation=std::move(open);
+        if(manualOnly)return;
+        // Join any previous worker before changing its factory's location policy.
+        const bool active=window.Handle()||sharedConsumer;
+        if(active)StopData();
+        manualOnly=true;
+        runtimeCity=EffectiveCity(prefs);
+        if(active&&!Runtime(prefs))error="runtime";
+    }
+    bool SetFallbackCity(std::string city,bool prefer){
+        if(stopped||applying||!manualOnly)return false;
+        if(city=="auto")city.clear();
+        if(!city.empty()&&!weather::ValidCity(city))return false;
+        if(city==fallbackCity&&prefer==preferShared)return true;
+        const auto before=EffectiveCity(prefs);
+        const auto previousPreference=preferShared;
+        const auto previous=std::move(fallbackCity);
+        fallbackCity=std::move(city);
+        preferShared=prefer;
+        if(before==EffectiveCity(prefs))return true;
+        // Instance factories supply this before Restore, including for new slots.
+        if(!window.Handle()&&!sharedConsumer){runtimeCity=EffectiveCity(prefs);return true;}
+        applying=true;
+        const bool ok=Runtime(prefs);
+        if(!ok){
+            fallbackCity=previous;preferShared=previousPreference;
+            error=Runtime(prefs)?"runtime":"rollback";
+        }
+        else if(error=="runtime")error.clear();
+        applying=false;
+        if(window.Handle())window.Paint();
+        return ok;
+    }
     bool Runtime(const weather::Preferences& value){
-        if(!value.window.enabled&&!sharedConsumer){StopRuntime();runtimeCity=value.city;return window.Configure(value.window);}
+        const auto& city=EffectiveCity(value);
+        if(!value.window.enabled&&!sharedConsumer){StopRuntime();runtimeCity=city;return window.Configure(value.window);}
+        if(city.empty()){
+            // A shared consumer (calendar/island) needs no HWND, timer, cache
+            // or backend until a city is selected. A desktop card shows help.
+            if(receiver)StopData();
+            runtimeCity.clear();tooltip.Stop();
+            if(!value.window.enabled)StopWidget();
+            return window.Configure(value.window)&&(!value.window.enabled||window.Start());
+        }
         // Clear old-city data before Configure can paint the new window state.
-        if(runtimeCity!=value.city||!worker.Running()){
-            reading={};reading.loading=true;runtimeCity=value.city;
+        if(runtimeCity!=city||!worker.Running()){
+            reading={};reading.loading=true;runtimeCity=city;
         }
         if(value.window.enabled){
             if(!window.Configure(value.window)||!window.Start())return false;
@@ -141,7 +197,7 @@ struct WeatherSession::Impl {
         }
         if(!EnsureReceiver()){StopRuntime();return false;}
         target=receiver;
-        if(!worker.Start(value.city)){StopRuntime();return false;}
+        if(!worker.Start(runtimeCity)){StopRuntime();return false;}
         return true;
     }
     bool SetSharedConsumer(bool active){
@@ -162,18 +218,25 @@ struct WeatherSession::Impl {
     bool Apply(weather::Preferences next){
         if(stopped||applying)return false;
         applying=true;const auto previous=prefs;
+        // A location command changes only the stable city ID. Do not start a
+        // forecast for a selection the General page could not persist.
+        const bool saveCityFirst=manualOnly&&next.city!=previous.city;
+        if(saveCityFirst&&!store.Save(path,next)){error="save";applying=false;return false;}
         if(!Runtime(next)){
             const bool layer=window.PlacementFailed();
-            const bool rollback=Runtime(previous);error=layer?"layer":rollback?"runtime":"rollback";applying=false;return false;
+            const bool persisted=!saveCityFirst||store.Save(path,previous);
+            const bool rollback=Runtime(previous);
+            error=!persisted?"rollback":layer?"layer":rollback?"runtime":"rollback";applying=false;return false;
         }
-        if(next.window.enabled)next.window=widget::Clamped(window.PreferredBounds(),weather::WindowLimits);
-        if(!store.Save(path,next)){
+        if(!saveCityFirst&&next.window.enabled)next.window=widget::Clamped(window.PreferredBounds(),weather::WindowLimits);
+        if(!saveCityFirst&&!store.Save(path,next)){
             const bool rollback=Runtime(previous);error=rollback?"save":"rollback";applying=false;return false;
         }
         prefs=std::move(next);loaded.state=widget::LoadState::Loaded;error.clear();applying=false;return true;
     }
     void Refresh(){
         if(stopped||applying||(!window.Handle()&&!sharedConsumer))return;
+        if(runtimeCity.empty())return;
         // Also permits recovery if backend construction failed asynchronously.
         if(!worker.Running()&&!worker.Start(runtimeCity))return;
         worker.Refresh();reading=worker.Latest();tooltip.Update(reading);window.Paint();
@@ -184,6 +247,7 @@ struct WeatherSession::Impl {
         if(command==ui::PageCommand::Ready)return State();
         if(command==ui::PageCommand::WeatherRefresh){Refresh();return State();}
         if(command==ui::PageCommand::WeatherLocationSettings){
+            if(manualOnly){if(openLocation)openLocation();return State();}
             // Opens Windows' location privacy page; the user decides there.
             ShellExecuteW(nullptr,L"open",L"ms-settings:privacy-location",nullptr,nullptr,SW_SHOWNORMAL);
             return State();
@@ -191,7 +255,8 @@ struct WeatherSession::Impl {
         if(command>=ui::PageCommand::WeatherScaleFirst&&command<=ui::PageCommand::WeatherScaleLast){
             const int percent=widget::MinScalePercent+static_cast<int>(command)-static_cast<int>(ui::PageCommand::WeatherScaleFirst);
             auto next=prefs;
-            next.window=widget::Scaled(next.window,percent,weather::WindowLimits.defaultWidth,weather::WindowLimits);
+            next.window=widget::Scaled(next.window,percent,weather::WindowLimits.defaultWidth,
+                                       weather::WindowLimits.defaultHeight,weather::WindowLimits);
             const bool saved=Apply(std::move(next));
             if(saved&&window.Handle())window.Paint();
             return State(true,saved);
@@ -210,7 +275,13 @@ struct WeatherSession::Impl {
             case PageCommand::WeatherFrostedGlass:next.window.acrylic=false;next.window.frosted=true;next.window.transparent=false;break;
             case PageCommand::WeatherAcrylic:next.window.acrylic=true;next.window.frosted=false;next.window.transparent=false;break;
             case PageCommand::WeatherMaterialNone:next.window.acrylic=false;next.window.frosted=false;next.window.transparent=true;break;
-            case PageCommand::WeatherReset:next=weather::Preferences{};next.window.enabled=prefs.window.enabled;break;
+            case PageCommand::WidgetResetAppearance:
+                next.window=widget::DefaultAppearance(prefs.window,weather::WindowLimits);
+                next.style=weather::Preferences{}.style;break;
+            case PageCommand::WeatherReset:
+                next=weather::Preferences{};next.window.enabled=prefs.window.enabled;
+                if(manualOnly)next.city=prefs.city;
+                break;
             case PageCommand::WeatherCityAuto:next.city="auto";break;
             case PageCommand::WeatherCityBeijing:next.city="beijing";break;
             case PageCommand::WeatherCityShanghai:next.city="shanghai";break;
@@ -224,24 +295,33 @@ struct WeatherSession::Impl {
             case PageCommand::WeatherStyle1:next.style=1;break;
             case PageCommand::WeatherStyle2:next.style=2;break;
             case PageCommand::WeatherStyle3:next.style=3;break;
-            case PageCommand::WeatherStyle4:next.style=4;break;
+            case PageCommand::WeatherRainfall:next.style=5;break;
+            case PageCommand::WeatherStyle4:
+                if(!offerHourlyCurve)return {};
+                next.style=4;break;
             default:return {};
         }
         const bool saved=Apply(std::move(next));if(saved&&window.Handle())window.Paint();return State(true,saved);
     }
-    // The right-click menu also lists the four styles, as the settings page does.
     WidgetWindowPorts WithMenu(WidgetWindowPorts ports){
         ports.menu=[this](HWND owner,POINT point,const widget::Preferences& appearance){
-            return LumeWidgetMenu::ShowWeather(owner,point,prefs.style,appearance.frosted,appearance.locked,create?L"新建天气":nullptr,appearance.transparent,true,appearance.acrylic,prefs.city);
+            return LumeWidgetMenu::ShowWeather(owner,point,prefs.style,appearance.frosted,appearance.locked,create?L"新建天气":nullptr,
+                appearance.transparent,true,appearance.acrylic,runtimeCity,manualOnly,offerHourlyCurve);
         };
         ports.command=[this](UINT command,const widget::Preferences&){
             if(stopped||applying)return;
-            if(const auto city=LumeWidgetMenu::WeatherLocationFromCommand(command)){
+            if(manualOnly&&command==LumeWidgetMenu::WeatherOpenLocation){
+                if(const auto open=openLocation?openLocation:openSettings)open();
+                return;
+            }
+            if(const auto city=LumeWidgetMenu::WeatherLocationFromCommand(command);!manualOnly&&city){
                 auto next=prefs;next.city=*city;
                 const bool ok=Apply(std::move(next));if(ok&&window.Handle())window.Paint();if(notify)notify(State(ok,ok),!ok);return;
             }
-            if(command<LumeWidgetMenu::WeatherStyleCommand||command>LumeWidgetMenu::WeatherStyleCommand+3)return;
-            auto next=prefs;next.style=static_cast<int>(command-LumeWidgetMenu::WeatherStyleCommand)+1;
+            if(command!=LumeWidgetMenu::WeatherRainfallCommand&&
+               (command<LumeWidgetMenu::WeatherStyleCommand||command>LumeWidgetMenu::WeatherStyleCommand+(offerHourlyCurve?3u:2u)))return;
+            auto next=prefs;next.style=command==LumeWidgetMenu::WeatherRainfallCommand?5:
+                static_cast<int>(command-LumeWidgetMenu::WeatherStyleCommand)+1;
             const bool ok=Apply(std::move(next));if(ok&&window.Handle())window.Paint();if(notify)notify(State(),!ok);
         };
         return ports;
@@ -265,7 +345,10 @@ struct WeatherSession::Impl {
             case WidgetAction::Acrylic:next.window.acrylic=true;next.window.frosted=false;next.window.transparent=false;break;
             case WidgetAction::Transparent:next.window.acrylic=false;next.window.frosted=false;next.window.transparent=true;break;
             case WidgetAction::Solid:return;
-            case WidgetAction::Reset:next=weather::Preferences{};next.window.enabled=prefs.window.enabled;break;
+            case WidgetAction::Reset:
+                next=weather::Preferences{};next.window.enabled=prefs.window.enabled;
+                if(manualOnly)next.city=prefs.city;
+                break;
             case WidgetAction::Bounds:next.window=bounds;break;
             case WidgetAction::Settings:case WidgetAction::Refresh:case WidgetAction::Create:return;
         }
@@ -281,6 +364,10 @@ struct WeatherSession::Impl {
     HINSTANCE instance;HWND receiver=nullptr;
     std::string path;Notify notify;std::function<void()> openSettings;MaterialSelectionHandler materialSelection;
     std::function<void()> create;
+    std::function<void()> openLocation;
+    std::wstring locationHint=L"请在通用 → 位置中选择城市";
+    bool manualOnly=false,preferShared=false,offerHourlyCurve=true;
+    std::string fallbackCity;
     LocalSettingsFileStore localFiles;weather::PreferencesStore store;
     weather::LoadedPreferences loaded;weather::Preferences prefs;
     std::string runtimeCity,error;WeatherReading reading;
@@ -292,6 +379,18 @@ WeatherSession::WeatherSession(HINSTANCE instance,std::string path,Notify notify
     settings::IFileStore* files,WeatherBackendFactory factory,weather::Clock clock):
     impl_(std::make_unique<Impl>(instance,std::move(path),std::move(notify),std::move(settings),files,std::move(factory),std::move(clock))){}
 WeatherSession::~WeatherSession()=default;
+void WeatherSession::ExcludeHourlyCurve(){
+    impl_->offerHourlyCurve=false;
+    if(impl_->prefs.style==4)impl_->prefs.style=weather::Preferences{}.style;
+}
+void WeatherSession::SetManualLocationOnly(std::function<void()> open){impl_->SetManualLocationOnly(std::move(open));}
+void WeatherSession::SetLocationHint(std::wstring text){
+    if(text.empty()||text==impl_->locationHint)return;
+    impl_->locationHint=std::move(text);
+    if(impl_->NeedsLocation()&&impl_->window.Handle())impl_->window.Paint();
+}
+bool WeatherSession::SetFallbackCity(std::string city,bool preferShared){return impl_->SetFallbackCity(std::move(city),preferShared);}
+bool WeatherSession::NeedsLocation()const{return impl_->NeedsLocation();}
 bool WeatherSession::Restore(){return impl_->Restore();}
 void WeatherSession::SetMaterialSelectionHandler(MaterialSelectionHandler handler){impl_->materialSelection=std::move(handler);}
 void WeatherSession::SetCreateHandler(std::function<void()> handler){impl_->create=std::move(handler);}

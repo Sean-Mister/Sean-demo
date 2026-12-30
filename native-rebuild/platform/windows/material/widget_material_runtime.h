@@ -19,6 +19,7 @@ public:
     // The liquid glass settings of one scope (LumeMaterialParameters::studioScope),
     // for the surfaces attached now and later. Null restores the defaults. Any thread.
     static void SetStudioSettings(uint32_t scope,const LumeStudioSettings*);
+    static void SetWallpaper(const RECT* monitor,const wchar_t* still,bool cover=false,DWORD fadeMs=0);
 private:
     HMODULE module_=nullptr;
     LumeMaterialHandle handle_=0;

@@ -56,22 +56,25 @@ int main() {
     Expect(runtime.appearance.x == initialPosition.x && runtime.appearance.y == initialPosition.y,
         "disabled style switch keeps the current position");
     Expect(controller.Handle({ActionType::Enable,1}) && runtime.running && runtime.style == Style::Mond, "enable selected real runtime");
-    Expect(persisted.schemaVersion == 3 && persisted.widgets.size() == 1 && persisted.widgets.front().x == 42,
+    Expect(persisted.schemaVersion == lume::settings::kCurrentSchemaVersion && persisted.widgets.size() == 1 && persisted.widgets.front().x == 42,
         "clock save merges into the latest application settings and preserves other modules");
-    Expect(controller.Handle({ActionType::Position,-300,100}), "menu updates coordinates");
+    const Action horizontal{ActionType::Position,-300,100,0,0,0,PositionMode::Horizontal};
+    Expect(controller.Handle(horizontal), "menu updates coordinates");
     Expect(controller.Handle({ActionType::Scale,170}), "menu updates size");
     Expect(controller.Handle({ActionType::Color,0x123456,128}), "menu updates RGB and alpha");
     Expect(controller.Handle({ActionType::Lock,1}), "menu locks position");
     Expect(controller.Handle({ActionType::SelectStyle,0}), "switch to independent style");
-    Expect(runtime.appearance.x == -300 && runtime.appearance.y == 100 && !runtime.appearance.locked,
+    Expect(runtime.appearance.x == -300 && runtime.appearance.y == 100 && !runtime.appearance.locked &&
+           runtime.appearance.positionMode == PositionMode::Horizontal,
         "style switch keeps position and restores independent appearance");
-    Expect(controller.Handle({ActionType::Position,420,260}), "move the newly selected style");
+    Expect(controller.Handle({ActionType::Position,420,260}) && persisted.clock.Active().positionMode == PositionMode::Custom,
+           "manually moving the newly selected style clears alignment");
     Expect(controller.Handle({ActionType::SelectStyle,2}) && runtime.appearance.x == 420 && runtime.appearance.y == 260,
         "third style follows the latest position instead of its saved default");
     Expect(controller.Handle({ActionType::SelectStyle,1}), "return style");
     Expect(runtime.appearance.x == 420 && runtime.appearance.y == 260 && runtime.appearance.scale == 170 &&
-           runtime.appearance.alpha == 128 && runtime.appearance.locked && runtime.appearance.legacySize,
-           "returning style keeps latest position and restores independent appearance and size basis");
+           runtime.appearance.alpha == 128 && runtime.appearance.locked && !runtime.appearance.legacySize,
+           "returning style keeps latest position and restores its appearance and selected current size basis");
     const int priorSaves = saves;
     Expect(!controller.Handle({ActionType::Scale,55}) && !controller.Handle({ActionType::Position,32768,0}) &&
         !controller.Handle({ActionType::Color,-1,20}) && !controller.Handle({ActionType::SelectStyle,static_cast<int>(kStyleCount)}), "invalid actions rejected");
@@ -92,12 +95,12 @@ int main() {
         if (Retired(static_cast<Style>(style))) { Expect(!controller.Handle({ActionType::SelectStyle,style}), "a retired style cannot be selected"); continue; }
         Expect(controller.Handle({ActionType::SelectStyle,style}) &&
                controller.Handle({ActionType::Color,0x123456 + style,(style * 64) % 256}) &&
-               controller.Handle({ActionType::Scale,170 + style * 10}),
+               controller.Handle({ActionType::Scale,style < 14 ? 170 + style * 10 : 300}),
                "customize every style including fully transparent text");
     }
     for (const auto style : {Style::AnalogClassic, Style::DigitalCard, Style::AnalogMinimal, Style::AnalogSquare, Style::CityCard}) {
-        Expect(controller.Handle({ActionType::SelectStyle,static_cast<int>(style)}) && runtime.appearance.material == kMaterialLiquid,
-               "each card clock keeps its liquid glass default");
+        Expect(controller.Handle({ActionType::SelectStyle,static_cast<int>(style)}) && runtime.appearance.material == kMaterialFrosted,
+               "each card clock keeps its frosted glass default");
         Expect(controller.Handle({ActionType::Material,kMaterialNone}) && runtime.appearance.material == kMaterialNone &&
                persisted.clock.profiles[Index(style)].material == kMaterialNone, "each card clock can remove and save its material");
     }
@@ -105,8 +108,9 @@ int main() {
            runtime.appearance.material == kMaterialNone, "switching back restores the bare clock");
     Expect(controller.Handle({ActionType::Material,kMaterialFrosted}) && runtime.appearance.material == kMaterialFrosted &&
            persisted.clock.profiles[Index(Style::AnalogClassic)].material == kMaterialFrosted, "card material is saved");
-    Expect(controller.Handle({ActionType::Scale,100}) &&
+    Expect(controller.Handle(horizontal) && controller.Handle({ActionType::Scale,100}) &&
            controller.Handle({ActionType::Bounds,-175,210,300,185}) &&
+           persisted.clock.Active().positionMode == PositionMode::Custom &&
            persisted.clock.Active().x == -175 && persisted.clock.Active().y == 210 &&
            runtime.appearance.width == 300 && runtime.appearance.height == 185 &&
            runtime.appearance.material == kMaterialFrosted,
@@ -136,13 +140,13 @@ int main() {
            runtime.appearance.height == 0 && CardWidth(runtime.appearance) == 190 && CardHeight(runtime.appearance) == 190,
            "reset restores the selected card's default square");
     Expect(controller.Handle({ActionType::Position,420,260}), "set current position after card-resize checks");
-    Expect(controller.Handle({ActionType::SelectStyle,0}) && runtime.appearance.material == kMaterialLiquid,
-           "text styles default to liquid glass too");
+    Expect(controller.Handle({ActionType::SelectStyle,0}) && runtime.appearance.material == kMaterialFrosted,
+           "text styles default to frosted glass too");
     Expect(!controller.Handle({ActionType::Bounds,10,20,400,190}), "strip styles use their existing sizing model");
     Expect(controller.Handle({ActionType::Material,kMaterialLiquid}) && runtime.appearance.material == kMaterialLiquid &&
-           controller.Handle({ActionType::Material,kMaterialAcrylic}) && runtime.appearance.material == kMaterialAcrylic &&
-           !controller.Handle({ActionType::Material,kMaterialAcrylic+1}) && controller.Handle({ActionType::Material,kMaterialNone}) &&
-           runtime.appearance.material == kMaterialNone, "text styles take every material and reject unknown ones");
+           controller.Handle({ActionType::Material,kMaterialFrosted}) && runtime.appearance.material == kMaterialFrosted &&
+           !controller.Handle({ActionType::Material,3}) && controller.Handle({ActionType::Material,kMaterialNone}) &&
+           runtime.appearance.material == kMaterialNone, "text styles accept the remaining materials and reject acrylic");
     Expect(controller.Handle({ActionType::SelectStyle,1}), "reset from a nondefault style");
     const auto customized = controller.Snapshot();
     failSave = true;
@@ -182,10 +186,18 @@ int main() {
     Expect(runtime.appearance.x == 420 && runtime.appearance.y == 260 && runtime.appearance.locked,
            "reset keeps the current position and lock");
     Expect(controller.Handle({ActionType::Center}) && runtime.centers == 1, "center delegated to display-aware runtime");
-    runtime.centered = [&] { controller.Handle({ActionType::Position,100,100}); };
+    runtime.centered = [&] { controller.Handle({ActionType::Position,100,100,0,0,0,PositionMode::Center}); };
     failSave = true;
-    Expect(!controller.Handle({ActionType::Center}), "center reports nested position transaction failure");
+    Expect(!controller.Handle({ActionType::Center}) && runtime.appearance.positionMode == PositionMode::Custom,
+           "failed centering restores the previous position mode");
     failSave = false;
+    Expect(controller.Handle({ActionType::Center}) && controller.Handle({ActionType::ResetAppearance}) &&
+           persisted.clock.Active().positionMode == PositionMode::Center && persisted.clock.Active().x == 100 &&
+           persisted.clock.Active().y == 100, "appearance reset preserves alignment and the resolved coordinates");
+    Expect(controller.Handle({ActionType::ResetPosition}) && runtime.appearance.positionMode == PositionMode::Custom,
+           "position reset clears alignment");
+    Expect(controller.Handle(horizontal) && controller.Handle({ActionType::ScaleAndPosition,50,40,0,0,130}) &&
+           runtime.appearance.positionMode == PositionMode::Custom, "strip resize clears alignment");
     Expect(controller.Handle({ActionType::Enable,0}) && !runtime.running && !persisted.clock.enabled, "menu close persisted and runtime stopped");
     Expect(controller.Handle({ActionType::Enable,1}), "reopen after close");
     controller.Shutdown();

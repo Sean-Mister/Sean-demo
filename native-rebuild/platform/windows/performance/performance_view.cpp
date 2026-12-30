@@ -48,14 +48,14 @@ void DrawGauges(WidgetCanvas& c,float width,float height,const performance::Snap
             c.AnnularSector(cx,cy,inner,radius,start,sweep*part,rgb,ink);
             cap(start,ink);cap(start+sweep*part,ink);
         }
-        c.Text(PerformancePercent(value),{cx-radius,cy-13*k,2*radius,22*k},17*k,0xffffff,alpha,true,WidgetTextAlign::Center);
-        c.Text(label,{cx-radius,cy+9*k,2*radius,13*k},9.5f*k,0xffffff,.86f*alpha,true,WidgetTextAlign::Center);
-        if(!caption.empty())c.Text(caption,{cx-50*k,cy+radius+3*k,100*k,13*k},9*k,0xffffff,.62f*alpha,false,WidgetTextAlign::Center);
+        c.Text(PerformancePercent(value),{cx-radius,cy-13*k,2*radius,22*k},17*k,rgb,ink,true,WidgetTextAlign::Center);
+        c.Text(label,{cx-radius,cy+9*k,2*radius,13*k},9.5f*k,rgb,.86f*ink,true,WidgetTextAlign::Center);
+        if(!caption.empty())c.Text(caption,{cx-50*k,cy+radius+3*k,100*k,13*k},9*k,rgb,.62f*ink,false,WidgetTextAlign::Center);
     };
     gauge(0,L"CPU",s.cpu,L"");
     gauge(1,L"内存",s.memory,PerformanceMemory(s));
     gauge(2,L"GPU",s.gpu,L"");
-    c.Text(L"↓ "+PerformanceSpeed(s.download)+L"    ↑ "+PerformanceSpeed(s.upload),{left+16*k,top+125*k,288*k,15*k},10.5f*k,0xffffff,.82f*alpha,
+    c.Text(L"↓ "+PerformanceSpeed(s.download)+L"    ↑ "+PerformanceSpeed(s.upload),{left+16*k,top+125*k,288*k,15*k},10.5f*k,rgb,.82f*ink,
         false,WidgetTextAlign::Center);
 }
 // 样式三: three concentric rings that fill clockwise from the top, and the

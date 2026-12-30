@@ -26,9 +26,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     InterlockedExchange(&state->hostPid,static_cast<LONG>(GetCurrentProcessId()));
     using lume::platform::windows::dock_genie::Renderer;
     std::unique_ptr<Renderer> renderer;
-    if (Read(state->dockOnly)) {
+    const auto startRenderer=[&] {
         renderer=std::make_unique<Renderer>();
-        if (!renderer->Start(*state)) error=ERROR_NOT_SUPPORTED;
+        return renderer->Start(*state,NativeBits==64 && !state->targetThread ?
+            ObjectName(32,L"Control") : std::wstring{});
+    };
+    HANDLE primary=nullptr;
+    if (Read(state->dockOnly)) {
+        if (NativeBits==32 && RendererWindow(*state))
+            primary=OpenProcess(SYNCHRONIZE,FALSE,static_cast<DWORD>(Read(state->rendererPid)));
+        if (!primary && !startRenderer()) error=ERROR_NOT_SUPPORTED;
     }
     if (stop && ready && ownerValid && error!=ERROR_NOT_SUPPORTED) {
         std::wstring path(32768,L'\0');
@@ -51,16 +58,35 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     InterlockedExchange(&state->startupError,static_cast<LONG>(error));
     if (ready) SetEvent(ready);
     if (!error) {
-        HANDLE waits[]={stop,owner}; bool quit=false;
+        bool quit=false;
         while (!quit) {
+            HANDLE waits[4]{stop,owner};
+            DWORD count=2, primaryIndex=MAXDWORD, deviceIndex=MAXDWORD;
+            if (primary) {primaryIndex=count;waits[count++]=primary;}
+            if (renderer && renderer->DeviceRemovedEvent()) {
+                deviceIndex=count;waits[count++]=renderer->DeviceRemovedEvent();
+            }
             const bool animating=renderer && renderer->Playing();
-            const DWORD result=MsgWaitForMultipleObjectsEx(2,waits,animating?0:INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            const DWORD result=MsgWaitForMultipleObjectsEx(count,waits,animating?0:INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if (deviceIndex!=MAXDWORD && result==WAIT_OBJECT_0+deviceIndex) {
+                renderer->DeviceRemoved();
+                continue;
+            }
+            if (primaryIndex!=MAXDWORD && result==WAIT_OBJECT_0+primaryIndex) {
+                // A companion can outlive a failed primary. Keep its hooks
+                // usable until the shell restarts the pair or disables them.
+                CloseHandle(primary);
+                primary=nullptr;
+                InterlockedExchange(&state->rendererWindow,0);
+                if (!Read(state->enabled) || !startRenderer()) break;
+                continue;
+            }
             if (result==WAIT_TIMEOUT && animating) {
                 renderer->Frame();
                 if (renderer->Playing() && FAILED(DwmFlush())) Sleep(8);
                 continue;
             }
-            if (result!=WAIT_OBJECT_0+2) break;
+            if (result!=WAIT_OBJECT_0+count) break;
             MSG msg{};
             while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
                 if (msg.message==WM_QUIT) { quit=true; break; }
@@ -88,9 +114,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         Sleep(10);
     }
     const bool outstanding=ActiveWorkers(*state) || ActiveEntries(*state);
+    InterlockedExchange(&state->rendererWindow,0);
     renderer.reset();
     if (hookModule) FreeLibrary(hookModule);
-    for (HANDLE h:{stop,ready,owner}) if (h) CloseHandle(h);
+    for (HANDLE h:{stop,ready,owner,primary}) if (h) CloseHandle(h);
     UnmapViewOfFile(state); CloseHandle(mapping);
     return error ? 3 : outstanding ? 4 : 0;
 }

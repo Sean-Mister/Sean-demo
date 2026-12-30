@@ -6,6 +6,7 @@ NativeClockRuntime::NativeClockRuntime(HINSTANCE instance, std::function<void(cl
     registry_.Register("time", [this,instance,handler=std::move(handler)]() -> std::unique_ptr<widget::IWidget> {
         auto window = std::make_unique<NativeClockWindow>(instance, handler);
         window->SetGlassScope(glassScope_);
+        window->SetWeather(weather_);
         if (!window->Configure(style_, appearance_)) return {};
         surface_ = window.get();
         return window;

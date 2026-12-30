@@ -1,6 +1,7 @@
 #pragma once
 #include "core/settings/clock_settings.h"
 #include <functional>
+#include <optional>
 
 namespace lume::clock {
 class IClockRuntime {
@@ -18,6 +19,10 @@ public:
     using Save = std::function<bool(const settings::ClockSettings&)>;
     ClockController(settings::ClockSettings initial, IClockRuntime& runtime, Save save);
     bool Restore();
+    // Change the visible style without overwriting the saved choice. An
+    // explicit style selection or appearance reset replaces that choice.
+    bool RestoreStyle(std::optional<Style> fallback);
+    bool UsingFallback() const { return suspended_.has_value(); }
     bool Handle(Action action);
     void Shutdown();
     const settings::ClockSettings& Snapshot() const { return state_; }
@@ -27,6 +32,7 @@ private:
     settings::ClockSettings state_;
     IClockRuntime& runtime_;
     Save save_;
+    std::optional<Style> suspended_;
     const char* error_ = "";
 };
 }

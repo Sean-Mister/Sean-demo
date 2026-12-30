@@ -44,7 +44,58 @@ Json Snapshot(shell::DynamicIslandSession& session) { return Send(session,{{"act
 Json Set(shell::DynamicIslandSession& session,const char* key,Json value) {
     return Send(session,{{"action","set"},{"key",key},{"value",std::move(value)}});
 }
-HWND Dispatcher() { return FindWindowExW(HWND_MESSAGE,nullptr,L"LumeIslandToolsDispatch",nullptr); }
+HWND Dispatcher() {
+    // A running Lume instance can own an identically named message-only window.
+    HWND window=nullptr;
+    while((window=FindWindowExW(HWND_MESSAGE,window,L"LumeIslandToolsDispatch",nullptr))!=nullptr){
+        DWORD pid=0;
+        GetWindowThreadProcessId(window,&pid);
+        if(pid==GetCurrentProcessId())return window;
+    }
+    return nullptr;
+}
+void NativeDisplayPreferences() {
+    using namespace platform::windows;
+    Files files;
+    shell::DynamicIslandSessionOptions options;
+    options.preferencesPath="remake-island.json";
+    auto& defaults=options.displayDefaults;
+    defaults.topmost=defaults.hoverExpand=defaults.compactCanvas=true;
+    defaults.autoHide=false;
+    std::vector<IslandMonitor> screens(2);
+    screens[0].primary=true;screens[0].identity=L"primary";screens[1].identity=L"second";
+    options.monitors=[&] { return screens; };
+    {
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options,&files);
+        Check(session.Display()==defaults&&!session.Running()&&files.writes==0,
+              "host defaults require neither a visible island nor a startup write");
+        auto next=session.Display();
+        next.scalePercent=125;next.topOffsetDip=94;next.lightOutline=true;next.expandedSize=IslandSize::Small;
+        next.screen=2;next.screenIdentity=session.Monitors()[1].identity;
+        Check(session.SetDisplay(next)&&session.Display()==next,"commit the complete native display choice");
+        screens.pop_back();
+        session.HandlePage(ui::PageCommand::Ready);
+        next.topOffsetDip=120;
+        Check(session.SetDisplay(next)&&session.Display().screenIdentity==L"second",
+              "changing distance while offline preserves the selected monitor");
+        files.failRename=true;
+        next.lightOutline=false;
+        Check(!session.SetDisplay(next)&&session.Display().lightOutline,
+              "failed atomic replacement preserves confirmed settings");
+    }
+    files.failRename=false;
+    shell::DynamicIslandSession restored(GetModuleHandleW(nullptr),options,&files);
+    auto next=restored.Display();
+    Check(next.scalePercent==125&&next.topOffsetDip==120&&next.lightOutline&&
+          next.expandedSize==IslandSize::Small&&next.screenIdentity==L"second"&&next.compactCanvas,
+          "display settings and host canvas policy survive restart");
+    next.screen=1;next.screenIdentity=L"stale";
+    Check(!restored.SetDisplay(next)&&restored.Display().screen==2,"reject a stale monitor menu");
+    next=restored.Display();next.scalePercent=151;
+    Check(!restored.SetDisplay(next)&&restored.Display().scalePercent==125,"reject out-of-range size");
+    next=restored.Display();next.topOffsetDip=121;
+    Check(!restored.SetDisplay(next)&&restored.Display().topOffsetDip==120,"reject out-of-range offset");
+}
 void AutoPopupPreference() {
     Files files;
     shell::DynamicIslandSessionOptions options;
@@ -212,6 +263,52 @@ void Commands() {
     shell::DynamicIslandSession reopened(GetModuleHandleW(nullptr),options,&files);
     Check(Snapshot(reopened)["preferences"]==confirmed,"new session reloads independently persisted tools preferences");
 }
+void ClipboardPolicy() {
+    using namespace platform::windows;
+    using Policy=IslandToolsData::Policy;
+    Files files;
+    files.values["legacy.json.tools-settings"]=R"({"version":1,"preferences":{"clipboardEnabled":true,"stashEnabled":false,"clipboardLimit":200}})";
+    shell::IslandToolsSettings defaults;defaults.clipboardLimit=100;
+    shell::IslandToolsPreferences prefs(files,"legacy.json",defaults);
+    Check(shell::IslandToolsPreferences(files,"new.json",defaults).Snapshot().clipboardLimit==100,"native default capacity");
+    files.values["previous.json.tools-settings"]=R"({"version":1,"preferences":{"clipboardEnabled":true,"stashEnabled":true,"clipboardLimit":48,"history":{"days":7,"order":2,"paused":true,"clearOnExit":false,"flash":false,"links":false,"text":true,"files":true,"images":true}}})";
+    shell::IslandToolsPreferences previous(files,"previous.json",defaults);
+    const auto migrated=previous.Snapshot();
+    Check(!migrated.clipboardEnabled && migrated.clipboardLimit==48 && migrated.history.days==7 &&
+          !migrated.history.links && previous.Error().empty(),"migrate old switches without losing saved settings");
+    auto next=prefs.Snapshot();
+    Check(next.clipboardLimit==200 && !next.stashEnabled && next.history.days==0,"preserve legacy capacity and opt-outs");
+    auto& policy=next.history;
+    policy.days=7;policy.links=false;policy.images=false;policy.files=false;policy.clearOnExit=true;
+    policy.order=Policy::Order::MostUsed;
+    Check(prefs.Commit(next),"save native clipboard options");
+    const auto loaded=shell::IslandToolsPreferences(files,"legacy.json").Snapshot();
+    Check(loaded.history.days==7 && loaded.history.order==policy.order && loaded.history.clearOnExit &&
+        !loaded.history.links && !loaded.history.files && !loaded.history.images,"restore saved policy");
+    IslandToolsData tools;
+    IslandClip clip;clip.text=L"first";
+    Check(tools.Remember(clip),"first record");
+    const auto first=tools.history.front()->id;
+    clip.text=L"second";tools.Remember(clip);
+    tools.ApplyPreferences(true,true,200,policy);
+    clip.text=L" HTTPS://example.org/path ";
+    Check(!tools.Remember(clip),"filter links separately from ordinary text");
+    clip.kind=IslandClip::Kind::Image;Check(!tools.Remember(clip),"skip disabled images");
+    clip.kind=IslandClip::Kind::Files;Check(!tools.Remember(clip),"skip disabled files");
+    Check(tools.MarkUsed(first)&&tools.history.front()->id==first && tools.history.front()->uses==2,"most used wins");
+    Check(!tools.Remember(*tools.history.front()) && tools.Remember(*tools.history.front(),true) &&
+        tools.history.size()==2 && tools.history.front()->uses==3,"only a fresh clipboard event counts another use of the same item");
+    auto older=std::make_shared<IslandClip>(*tools.history.front());
+    older->lastUse=older->firstCopy=1;
+    tools.history.front()=older;
+    policy.order=Policy::Order::FirstCopy;policy.days=0;
+    tools.ApplyPreferences(true,true,200,policy);
+    Check(tools.history.back()->id==first && tools.history.size()==2,"sort by first copy");
+    tools.files.push_back(L"staged");policy.days=1;
+    tools.ApplyPreferences(true,true,200,policy);
+    Check(!tools.FindClip(first)&&tools.history.size()==1,"expire only old records");
+    tools.ClearHistory();Check(tools.history.empty()&&tools.files.size()==1,"clearing history preserves file stash");
+}
 void History() {
     namespace fs=std::filesystem;using namespace platform::windows;
     const auto directory=fs::temp_directory_path()/(L"LumeToolsSession-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
@@ -250,7 +347,7 @@ void History() {
 int main() {
     try {
         Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize native apartment");
-        ResetCurrentStyle();AutoPopupPreference();Preferences();Commands();History();CoUninitialize();
+        NativeDisplayPreferences();ResetCurrentStyle();AutoPopupPreference();Preferences();Commands();ClipboardPolicy();History();CoUninitialize();
         std::cout<<"PASS style reset, popup preference, tools settings, protocol, local history and watcher lifecycle\n";return 0;
     }catch(const std::exception& error){std::cerr<<"FAIL: "<<error.what()<<'\n';return 1;}
 }

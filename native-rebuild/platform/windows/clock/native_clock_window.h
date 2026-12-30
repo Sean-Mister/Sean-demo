@@ -34,8 +34,13 @@ public:
         if (window_ && !suspended_) Paint();
     }
     bool IsRunning() const { return window_ != nullptr && !suspended_; }
+    POINT CurrentPosition() const;
     void Center();
     void CenterHorizontally();
+    void SetWeather(clock::Weather value) {
+        weather_=std::move(value);
+        if(window_&&!suspended_&&clock::UsesWeather(style_))Paint();
+    }
 
 private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
@@ -43,6 +48,7 @@ private:
     void ArmRefreshTimer();
     void ShowMenu(POINT position);
     void Dispatch(clock::Action action);
+    void Align(clock::PositionMode mode);
     void ClearSnapGuides();
     unsigned ResizeEdges(POINT client) const;
     void PreviewResize(POINT client);
@@ -50,13 +56,12 @@ private:
     POINT Constrain(POINT position, SIZE size) const;
     void UpdateMaterial(float cornerRadius);
     HINSTANCE instance_;
+    clock::Weather weather_;
     std::function<void(clock::Action)> handler_;
     HWND window_ = nullptr;
     clock::Style style_ = clock::Style::Welfare;
     clock::Appearance appearance_;
     std::unique_ptr<ClockRenderer> renderer_;
-    std::unique_ptr<WidgetCanvas> acrylicCanvas_;
-    WidgetBitmap acrylicBackground_;
     std::uint32_t glassScope_ = 12;  // glass_scope::Clock
     WidgetMaterialRuntime material_;
     int attachedMaterial_ = clock::kMaterialNone;

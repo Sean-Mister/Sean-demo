@@ -49,7 +49,7 @@ class WidgetShell final {
 public:
     using Notify = std::function<void(const std::wstring&, bool)>;
     static constexpr int Square = 190;
-    static constexpr widget::Limits Limits{400, 190, 152, 152, 720, 720};
+    static constexpr auto Limits = widget::DesktopWidgetLimits({400, 190, 152, 152, 720, 720});
 
     WidgetShell(HINSTANCE instance, std::string path, Notify notify, std::function<void()> settings,
                 settings::IFileStore* files, WidgetShellPorts ports)
@@ -63,6 +63,10 @@ public:
     settings::IFileStore& Files() { return files_; }
     const std::string& Path() const { return path_; }
     const widget::Preferences& Preferences() const { return prefs_; }
+    // The owning session loads its style file after constructing this shell.
+    void StyleLoaded() {
+        if (loaded_.NeedsStyleSize()) prefs_ = Fitted(prefs_);
+    }
     HWND Handle() const { return window_.Handle(); }
     bool Running() const { return window_.Handle() != nullptr; }
     bool Busy() const { return stopped_ || applying_; }
@@ -85,6 +89,17 @@ public:
     void Shutdown() { if (stopped_) return; stopped_ = true; Stop(); }
     // The style now has another shape: the window takes that shape's size.
     bool Refit() { return Apply(Fitted(prefs_)); }
+    // The selected style lives beside the window file. Use it to fit the
+    // default size, and restore it if the window change cannot be committed.
+    template<class Stored, class Save>
+    bool ResetAppearance(Stored previous, const Stored& next, Save save) {
+        if (Busy() || !save(next)) return false;
+        if (Apply(Fitted(widget::DefaultAppearance(prefs_, Limits)))) return true;
+        const auto failure = error_;
+        error_ = save(previous) ? failure : L"rollback";
+        Paint();
+        return false;
+    }
     std::wstring State(bool applied = false, bool saved = false) const {
         auto json = widget_session::StateJson({ports_.type, prefs_.enabled, Running(), prefs_.locked,
             prefs_.transparent ? "none" : prefs_.acrylic ? "acrylic" : prefs_.frosted ? "frosted-glass" : "liquid-glass", window_.MaterialState(), loaded_.state, error_,
@@ -101,7 +116,9 @@ public:
         if (ports_.scaleFirst != ui::PageCommand::Invalid && command >= ports_.scaleFirst && command <= ports_.scaleLast) {
             const int defaultWidth = ports_.defaultWidth ? ports_.defaultWidth() :
                 ports_.square && ports_.square() ? Square : Limits.defaultWidth;
-            next = widget::Scaled(prefs_, widget::MinScalePercent + static_cast<int>(command) - static_cast<int>(ports_.scaleFirst), defaultWidth, Limits);
+            const int defaultHeight = ports_.square && ports_.square() ? Square : Limits.defaultHeight;
+            next = widget::Scaled(prefs_, widget::MinScalePercent + static_cast<int>(command) - static_cast<int>(ports_.scaleFirst),
+                                  defaultWidth, defaultHeight, Limits);
         }
         else if (command == ports_.enable) next.enabled = true;
         else if (command == ports_.disable) next.enabled = false;

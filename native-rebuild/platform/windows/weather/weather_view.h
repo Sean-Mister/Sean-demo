@@ -15,6 +15,7 @@ std::wstring WeatherText(std::string_view);
 std::wstring FitWeatherLabel(WidgetCanvas&,const std::wstring&,float width);
 // style: 1 to 4 (样式一 to 样式四); anything else draws 样式一.
 void DrawWeather(WidgetCanvas&,float width,float height,const WeatherReading&,std::string_view city,int style=1);
+void DrawWeatherLocationHint(WidgetCanvas&,float width,float height,const std::wstring&);
 bool WeatherStyleValid(int style);
 // The four styles (weather_styles.cpp).
 void DrawWeatherStyle(WidgetCanvas&,float width,float height,const WeatherReading&,std::string_view city,int style);

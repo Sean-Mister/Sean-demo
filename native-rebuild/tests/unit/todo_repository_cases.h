@@ -87,6 +87,49 @@ inline std::string Seed(const Utc &utc, const std::string &extra = {}) {
            "\"completed\":true,\"unknown\":3}],\"unknownTask\":{\"a\":[1,2]}" +
            extra + "}],\"outbox\":[]}" + (utc.ToLocal(0) ? "" : "");
 }
+inline void QuadrantCases() {
+    using namespace lume::todo;
+    Utc utc;
+    Files files;
+    const std::string path = "data/local/todo-data.json";
+    files.data[path] = Seed(utc);
+    int id = 0;
+    const auto makeId = [&] { return "quadrant-" + std::to_string(++id); };
+    TodoRepository repo(files, utc, "data", makeId);
+    const auto loaded = repo.SwitchAccount("local").snapshot;
+    Expect(loaded.tasks.size() == 1 && loaded.tasks[0].quadrant == 4 && loaded.tasks[0].color == Color::Red,
+           "legacy colour labels do not decide task priority");
+    Command move{loaded.scope, CommandType::Update, "one", {}};
+    for (int invalid : {0, 5}) {
+        move.patch.quadrant = invalid;
+        Expect(repo.Dispatch(move, 0).error == Error::InvalidTask && files.data.at(path) == Seed(utc) &&
+                   repo.Read().tasks[0].quadrant == 4, "out-of-range quadrant must not overwrite the task");
+    }
+    move.patch.quadrant = 2;
+    Expect(repo.Dispatch(move, 0).committed, "moving a task does not require a title or schedule edit");
+    Command label{loaded.scope, CommandType::Update, "one", {}};
+    label.patch.color = Color::Green;
+    Expect(repo.Dispatch(label, 0).committed, "changing only the label keeps the assigned quadrant");
+    auto add = Add(loaded.scope);
+    add.patch.quadrant = 1;
+    Expect(repo.Dispatch(add, 0).committed, "create an important and urgent task");
+    Expect(repo.Dispatch({loaded.scope, CommandType::Complete, "one", {}}, At(2024, 1, 31, 11)).committed,
+           "complete a recurring task assigned to the second quadrant");
+    TodoRepository restart(files, utc, "data", makeId);
+    const auto reloaded = restart.SwitchAccount("local").snapshot;
+    Expect(reloaded.tasks.size() == 3 && reloaded.tasks[0].quadrant == 2 && reloaded.tasks[1].quadrant == 1 &&
+               reloaded.tasks[2].quadrant == 2 && reloaded.tasks[2].color == Color::Green,
+           "restart restores assignments and the next occurrence carries both fields");
+    move.scope = reloaded.scope;
+    move.patch.quadrant = 4;
+    Expect(restart.Dispatch(move, 0).committed && restart.SwitchAccount("local").snapshot.tasks[0].quadrant == 4,
+           "clearing priority removes the previous stored assignment");
+    TodoState state;
+    TodoJsonCodec codec;
+    for (const auto* invalid : {"-1", "1.5", "5", "4294967297", "\"2\""})
+        Expect(codec.Decode(Seed(utc, std::string(",\"quadrant\":") + invalid), state, utc) == Error::InvalidTask,
+               "reject non-integer and out-of-range stored quadrants before narrowing");
+}
 inline void CalendarRepeatCases() {
     using namespace lume::todo;
     Utc utc;

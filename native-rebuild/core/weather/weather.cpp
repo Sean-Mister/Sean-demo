@@ -178,7 +178,8 @@ bool ValidSnapshot(const Snapshot& value) {
         (value.source == Source::Qweather && (value.remainingDay || value.timezone != "Asia/Shanghai"))) return false;
     for (const auto& hour : value.hourly)
         if (!ParseLocalMinute(hour.time, 0) || !Number(hour.temperature, -100, 70) ||
-            !code(hour.weatherCode) || !Text(hour.condition, 160)) return false;
+            !code(hour.weatherCode) || !Text(hour.condition, 160) ||
+            (hour.precipitationAmount&&!Number(*hour.precipitationAmount,0,1000))) return false;
     for (std::size_t i = 0; i < value.forecast.size(); ++i) {
         const auto& day = value.forecast[i];
         if (day.date.size() != 10 || !ParseLocalMinute(day.date + "T00:00", 0) ||

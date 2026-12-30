@@ -34,8 +34,8 @@ struct SpectrumSession::Impl{
             [this]{Updated();},
             [this]{if(!stopped&&!applying&&this->notify)this->notify(State(),false);}
         };
-        // The spectrum sits below the Dock and other widgets and stays visually bare.
-        ports.glass=false;ports.hoverPane=false;ports.bottom=true;ports.showCloseButton=false;
+        // Both layers remain below the Dock and other widgets.
+        ports.hoverPane=false;ports.bottom=true;ports.showCloseButton=false;
         ports.hitShape=[this](float w,float h){
             // The whole body stays grabbable at any audio level. Locked
             // spectra only need the baseline strip for the right-click menu.
@@ -52,8 +52,7 @@ struct SpectrumSession::Impl{
             if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 0u;
             // The size submenu lists 50..300% in steps of ten.
             const int percent=(spectrum::ScalePercent(bounds)+5)/10*10;
-            const auto result=LumeWidgetMenu::ShowSpectrum(owner,point,static_cast<int>(prefs.style),percent,prefs.window.locked,
-                                                           bounds.x,bounds.y,create?L"新建频谱":nullptr);
+            const auto result=LumeWidgetMenu::ShowSpectrum(owner,point,prefs,percent,bounds.x,bounds.y,create?L"新建频谱":nullptr);
             Gdiplus::GdiplusShutdown(token);return result;
         };
         ports.command=[this](UINT command,const widget::Preferences& bounds){MenuCommand(command,bounds);};
@@ -66,7 +65,8 @@ struct SpectrumSession::Impl{
     }
     std::wstring State(bool applied=false,bool saved=false)const{
         const auto& w=prefs.window;
-        auto json=widget_session::StateJson({"spectrum",w.enabled,Running(),w.locked,"none",window.MaterialState(),
+        auto json=widget_session::StateJson({"spectrum",w.enabled,Running(),w.locked,
+            w.transparent?"none":w.frosted?"frosted-glass":"liquid-glass",window.MaterialState(),
             loaded.state,error,w.width,w.height,applied,saved});
         json.pop_back();
         const auto bar=[](const spectrum::BarStyle& b){
@@ -79,15 +79,19 @@ struct SpectrumSession::Impl{
             L",\"color\":\""+widget_session::ColorText(prefs.blocks.color)+L"\"}";
     }
     // The settings page's 组件颜色: the one colour 样式二 is drawn in.
-    std::wstring EditColor(HWND owner){
-        if(stopped||applying||!owner||!IsWindow(owner))return State();
+    std::optional<bool> ChooseColor(HWND owner){
+        if(stopped||applying||!IsWindow(owner))return {};
         PickerGraphics graphics;
         const auto& b=prefs.blocks;
         LumeWidgetColor color{static_cast<BYTE>((b.color>>16)&255),static_cast<BYTE>((b.color>>8)&255),
                               static_cast<BYTE>(b.color&255),static_cast<BYTE>(b.alpha)};
-        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||stopped)return State();
+        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||stopped||!IsWindow(owner))return {};
         auto next=prefs;next.blocks.color=(color.red<<16)|(color.green<<8)|color.blue;next.blocks.alpha=color.alpha;
-        const bool saved=Apply(next);return State(true,saved);
+        return Apply(next);
+    }
+    std::wstring EditColor(HWND owner){
+        const auto saved=ChooseColor(owner);
+        return saved?State(true,*saved):State();
     }
     bool Running()const{return window.Handle()!=nullptr&&capture.Running();}
     void Draw(WidgetCanvas& canvas,float w,float h){
@@ -173,6 +177,12 @@ struct SpectrumSession::Impl{
             case PageCommand::SpectrumStylePulse:next.style=spectrum::Style::Pulse;break;
             case PageCommand::SpectrumStyleBlocks:next.style=spectrum::Style::Blocks;break;
             case PageCommand::SpectrumStyleWaves:next.style=spectrum::Style::Waves;break;
+            case PageCommand::SpectrumMaterialNone:next.window.transparent=true;next.window.frosted=false;break;
+            case PageCommand::SpectrumLiquidGlass:next.window.transparent=false;next.window.frosted=false;break;
+            case PageCommand::SpectrumFrostedGlass:next.window.transparent=false;next.window.frosted=true;break;
+            case PageCommand::WidgetResetAppearance:
+                next.style=spectrum::Preferences{}.style;
+                next.window=widget::DefaultAppearance(prefs.window,WindowLimits);[[fallthrough]];
             case PageCommand::SpectrumReset:ResetCurrentStyle(next);break;
             default:return {};
         }
@@ -182,7 +192,7 @@ struct SpectrumSession::Impl{
         if(stopped||applying)return;
         if(action==WidgetAction::Create){if(const auto another=create)another();return;}
         if(action==WidgetAction::Settings){if(openSettings)openSettings();return;}
-        if(action==WidgetAction::Liquid||action==WidgetAction::Frosted||action==WidgetAction::Solid)return;
+        if(action==WidgetAction::Solid||action==WidgetAction::Acrylic)return;
         auto next=prefs;
         if(action==WidgetAction::Reset){ResetCurrentStyle(next);}
         else{
@@ -194,8 +204,19 @@ struct SpectrumSession::Impl{
     }
     void MenuCommand(UINT command,const widget::Preferences& bounds){
         if(stopped||applying)return;
+        if(command==IDM_LUME_WIDGET_COLOR&&prefs.style==spectrum::Style::Blocks){
+            const auto saved=ChooseColor(window.Handle());
+            if(saved&&notify)notify(State(),!*saved);
+            return;
+        }
         auto next=prefs;
         if(command>=30&&command<=32)next.style=static_cast<spectrum::Style>(command-30);
+        else if(command>=LumeWidgetMenu::SpectrumWidthBase+spectrum::MinBarWidth&&
+                command<=LumeWidgetMenu::SpectrumWidthBase+spectrum::MaxBarWidth)
+            next.Current().barWidth=static_cast<int>(command-LumeWidgetMenu::SpectrumWidthBase);
+        else if(command>=LumeWidgetMenu::SpectrumGapBase+spectrum::MinBarGap&&
+                command<=LumeWidgetMenu::SpectrumGapBase+spectrum::MaxBarGap)
+            next.Current().barGap=static_cast<int>(command-LumeWidgetMenu::SpectrumGapBase);
         else if(command>=IDM_LUME_WIDGET_SIZE_FIRST&&command<=IDM_LUME_WIDGET_SIZE_LAST){
             // Keep a position the user just dragged to.
             next.window.x=bounds.x;next.window.y=bounds.y;next.window.placed=bounds.placed;

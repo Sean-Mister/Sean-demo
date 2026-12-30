@@ -42,14 +42,28 @@ int main() {
     std::string encoded;
     Check(Encode(prefs, encoded), "encode independent desktop icon settings");
     Preferences decoded;
+    decoded.fullyHidden = true;
     Check(Decode(encoded, decoded) && decoded.enabled && decoded.manuallyHidden &&
-          decoded.autoHideDelay == 60 && decoded.showIconsOnAnyInput && decoded.enableAutoHide,
-          "saved automatic hiding stays enabled independently of the new default");
+          decoded.autoHideDelay == 60 && decoded.showIconsOnAnyInput && decoded.enableAutoHide &&
+          !decoded.fullyHidden && encoded.find("fullyHidden") == std::string::npos,
+          "legacy records retain manual and idle settings without opting into full hiding");
+    auto full = prefs;
+    full.fullyHidden = true;
+    std::string encodedFull;
+    Check(Encode(full, encodedFull) && Decode(encodedFull, decoded) && decoded.fullyHidden &&
+          decoded.enableAutoHide && decoded.autoHideDelay == 60 && decoded.manuallyHidden && decoded.showIconsOnAnyInput,
+          "full hiding round trips independently of manual and idle settings");
+    auto explicitOff = encoded;
+    explicitOff.insert(1, "\"fullyHidden\":false,");
+    Check(Decode(explicitOff, decoded) && !decoded.fullyHidden, "accept explicit false for the optional flag");
     const auto reject = [&](std::string text) {
         Preferences output; output.autoHideDelay = 33;
         Check(!Decode(text, output) && output.autoHideDelay == 33, "reject without partial mutation");
     };
     reject(encoded + "x");
+    reject("{\"fullyHidden\":false," + encodedFull.substr(1));
+    reject("{\"fullyHidden\":1," + encoded.substr(1));
+    reject("{\"fullyHidden\":true," + encoded.substr(encoded.find("\"enabled\"")));
     reject("{}");
     reject(std::string(MaxPreferencesBytes + 1, ' '));
     reject("{\"version\":1,\"version\":1" + encoded.substr(encoded.find(",\"enabled\"")));

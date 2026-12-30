@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <set>
 #include <stdexcept>
+#include <utility>
 namespace lume::spectrum {
 namespace {
 bool ValidBar(const BarStyle& b){
@@ -35,17 +36,11 @@ std::string WriteBar(const BarStyle& b,bool colored){
 }
 const char* StyleName(Style style){return style==Style::Pulse?"pulse":style==Style::Blocks?"blocks":"waves";}
 int ScalePercent(const widget::Preferences& window){
-    const int percent=(window.width*100+WindowLimits.defaultWidth/2)/WindowLimits.defaultWidth;
-    return std::clamp(percent,MinScale,MaxScale);
+    return std::clamp(widget::ScalePercent(window,WindowLimits.defaultWidth,WindowLimits.defaultHeight),MinScale,MaxScale);
 }
 widget::Preferences Scaled(widget::Preferences window,int percent){
     percent=std::clamp(percent,MinScale,MaxScale);
-    const double aspect=window.width>0?static_cast<double>(window.height)/window.width:
-        static_cast<double>(WindowLimits.defaultHeight)/WindowLimits.defaultWidth;
-    const int width=(WindowLimits.defaultWidth*percent+50)/100;
-    window.width=std::clamp(width,WindowLimits.minWidth,WindowLimits.maxWidth);
-    window.height=std::clamp(static_cast<int>(std::lround(window.width*aspect)),WindowLimits.minHeight,WindowLimits.maxHeight);
-    return window;
+    return widget::Scaled(std::move(window),percent,WindowLimits.defaultWidth,WindowLimits.defaultHeight,WindowLimits);
 }
 bool DecodePreferences(const std::string& text,Preferences& out){
     if(text.empty()||text.size()>8192)return false;
@@ -64,9 +59,12 @@ bool DecodePreferences(const std::string& text,Preferences& out){
         // choice, so it opens on the new default 样式一 and keeps its blocks settings.
         // "waves" (样式三) came later still and is optional; a file without it
         // reads the default.
-        if(!value.is_object()||value.size()<3||value.size()>5||!value.contains("window")||
+        const bool hasMaterial=value.is_object()&&value.contains("version");
+        if(!value.is_object()||value.size()<3||value.size()>6||
+            (hasMaterial&&(!value["version"].is_number_integer()||value["version"]!=2))||!value.contains("window")||
             !value.contains("style")||!value["style"].is_string()||!value.contains("blocks")||
-            value.size()!=3u+value.contains("pulse")+value.contains("waves")||(value.contains("waves")&&!value.contains("pulse")))return false;
+            value.size()!=3u+hasMaterial+value.contains("pulse")+value.contains("waves")||
+            (value.contains("waves")&&!value.contains("pulse")))return false;
         const auto style=value["style"].get<std::string>();
         if(style=="pulse")p.style=Style::Pulse;else if(style=="blocks")p.style=Style::Blocks;
         else if(style=="waves"&&value.contains("waves"))p.style=Style::Waves;else return false;
@@ -74,21 +72,19 @@ bool DecodePreferences(const std::string& text,Preferences& out){
         if(!ReadBar(value["blocks"],p.blocks,true)||(value.contains("pulse")&&!ReadBar(value["pulse"],p.pulse,false))||
            (value.contains("waves")&&!ReadBar(value["waves"],p.waves,false)))return false;
         if(!widget::Decode(value["window"].dump(),p.window,WindowLimits))return false;
-        // The first release's default window was 880x120, too short for the
-        // bars to rise; one still at that aspect (at any size) opens at the
-        // current default aspect instead.
-        auto& w=p.window;
-        if(std::abs(w.height*880-w.width*120)<=880){
-            w.height=std::clamp((w.width*WindowLimits.defaultHeight+WindowLimits.defaultWidth/2)/WindowLimits.defaultWidth,
-                                WindowLimits.minHeight,WindowLimits.maxHeight);
-        }
+        // Older spectrum windows were always bare, regardless of the shared
+        // geometry record's material string. Preserve that appearance.
+        if(!hasMaterial){
+            p.window.transparent=true;p.window.frosted=p.window.acrylic=p.window.solid=false;
+        }else if(p.window.solid||p.window.acrylic)return false;
         out=std::move(p);return true;
     }catch(...){return false;}
 }
 bool EncodePreferences(const Preferences& p,std::string& out){
     std::string window;
-    if(!ValidBar(p.pulse)||!ValidBar(p.blocks)||!ValidBar(p.waves)||!widget::Encode(p.window,window,WindowLimits))return false;
-    out=std::string("{\"style\":\"")+StyleName(p.style)+"\",\"pulse\":"+WriteBar(p.pulse,false)+
+    if(p.window.solid||p.window.acrylic||!ValidBar(p.pulse)||!ValidBar(p.blocks)||!ValidBar(p.waves)||
+        !widget::Encode(p.window,window,WindowLimits))return false;
+    out=std::string("{\"version\":2,\"style\":\"")+StyleName(p.style)+"\",\"pulse\":"+WriteBar(p.pulse,false)+
         ",\"blocks\":"+WriteBar(p.blocks,true)+",\"waves\":"+WriteBar(p.waves,false)+",\"window\":"+window+"}";
     return true;
 }

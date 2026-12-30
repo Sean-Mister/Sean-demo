@@ -1,4 +1,5 @@
 #include "platform/windows/wallpaper/download.h"
+#include "core/wallpaper/member_delivery.h"
 #include "core/wallpaper/wallpaper_id_policy.h"
 
 #ifndef NOMINMAX
@@ -314,7 +315,7 @@ std::string Narrow(const std::wstring& value) {
         result.data(), length, nullptr, nullptr); return result;
 }
 struct Url { std::wstring host, path; INTERNET_PORT port = 443; bool secure = true, local = false; };
-std::optional<Url> ParseUrl(const std::string& value, bool loopback) {
+std::optional<Url> ParseUrl(const std::string& value, bool loopback, std::string_view memberSource = {}) {
     auto normalized = lume::wallpaper::NormalizeOfficialUrl(value);
     const auto input = Wide(normalized.empty() ? value : normalized);
     if (input.empty() || value.find_first_of("\\\r\n\t#") != std::string::npos) return {};
@@ -328,9 +329,15 @@ std::optional<Url> ParseUrl(const std::string& value, bool loopback) {
     if (parts.dwExtraInfoLength) url.path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
     url.port = parts.nPort; url.secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
     url.local = loopback && parts.nScheme == INTERNET_SCHEME_HTTP && url.host == L"127.0.0.1";
-    if (!url.local && normalized.empty()) return {};
+    if (!url.local && (memberSource.empty() ? normalized.empty() :
+        !lume::wallpaper::IsMemberDeliveryUrl(value, memberSource))) return {};
     return url;
 }
+struct MediaRoute {
+    const std::string& source;
+    std::optional<Url> member;
+    std::atomic<bool> fallback{false};
+};
 class Operation {
 public:
     explicit Operation(HINTERNET value) : handle_(value) {}
@@ -346,9 +353,10 @@ public:
             WINHTTP_INVALID_STATUS_CALLBACK; return attached_;
     }
     void Begin() { std::lock_guard<std::mutex> lock(mutex_); event_ = 0; count_ = 0; failed_ = false; }
-    bool Await(BOOL began, DWORD event, const std::atomic<bool>& cancel) {
+    bool Await(BOOL began, DWORD event, const std::atomic<bool>& cancel,
+               std::chrono::seconds timeout = std::chrono::seconds(20)) {
         if (!began && GetLastError() != ERROR_IO_PENDING) return false;
-        const auto deadline = Clock::now() + std::chrono::seconds(20);
+        const auto deadline = Clock::now() + timeout;
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             if (cancel.load() || failed_ || closed_ || Clock::now() >= deadline) return false;
@@ -394,24 +402,38 @@ bool Number(const std::string& value, std::uint64_t& out) {
 }
 struct TransferResult { bool ok = false, retry = false; unsigned status = 0; std::uint64_t received = 0; std::string error; };
 using Sink = std::function<bool(const unsigned char*, std::size_t, std::string&)>;
-// A byte range [first, last] of a file whose full size is `total`.
-struct ByteRange { std::uint64_t first = 0, last = 0, total = 0; };
-TransferResult Transfer(std::string urlText, const std::atomic<bool>& cancel, bool loopback,
+// Media downloads know the exact size. Catalog requests learn it from
+// Content-Range, and the last slice may be shorter than requested.
+struct ByteRange {
+    std::uint64_t first = 0, last = 0, total = 0;
+    CatalogSlice* catalog = nullptr;
+};
+HINTERNET OpenSession(bool local) {
+    const auto session = WinHttpOpen(L"Lume/1.2.0 (Windows wallpaper)",
+        local ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    if (session) WinHttpSetTimeouts(session, 15000, 15000, 15000, 15000);
+    return session;
+}
+TransferResult Transfer(const std::string& urlText, const std::atomic<bool>& cancel, bool loopback,
     bool manifest, std::uint64_t limit, std::uint64_t expected, const Sink& sink,
-    std::optional<ByteRange> range = std::nullopt) {
-    auto url = ParseUrl(urlText, loopback);
+    std::optional<ByteRange> range = std::nullopt, HINTERNET sharedSession = nullptr,
+    bool recovering = false, const Url* member = nullptr) {
+    auto url = member ? std::optional<Url>(*member) : ParseUrl(urlText, loopback);
     if (!url) return {false, false, 0, 0, "WALLPAPER_DOWNLOAD_URL_INVALID"};
-    Internet session(WinHttpOpen(L"Lume/1.1.7 (Windows wallpaper)",
-        url->local ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
-    if (!session.value) return {false, true, 0, 0, "WALLPAPER_HTTP_SESSION"};
-    WinHttpSetTimeouts(session.value, 15000, 15000, 15000, 15000);
+    auto* slice = range ? range->catalog : nullptr;
+    Internet owned(sharedSession ? nullptr : OpenSession(url->local));
+    const auto session = sharedSession ? sharedSession : owned.value;
+    if (!session) return {false, true, 0, 0, "WALLPAPER_HTTP_SESSION"};
     for (int redirects = 0; redirects <= 3; ++redirects) {
-        Internet connection(WinHttpConnect(session.value, url->host.c_str(), url->port, 0));
+        Internet connection(WinHttpConnect(session, url->host.c_str(), url->port, 0));
         if (!connection.value) return {false, true, 0, 0, "WALLPAPER_HTTP_CONNECT"};
         Operation operation(WinHttpOpenRequest(connection.value, L"GET", url->path.c_str(), nullptr,
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, url->secure ? WINHTTP_FLAG_SECURE : 0));
         if (!operation.Get() || !operation.Attach()) return {false, true, 0, 0, "WALLPAPER_HTTP_REQUEST"};
+        // A cold video range can take longer to reach the edge than a normal
+        // read. Relax just the retry's response timeout, never the UI thread.
+        if (recovering) WinHttpSetTimeouts(operation.Get(), 15000, 15000, 15000, 30000);
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         DWORD disabled = WINHTTP_DISABLE_COOKIES; DWORD auth = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
         if (!WinHttpSetOption(operation.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy)) ||
@@ -430,6 +452,7 @@ TransferResult Transfer(std::string urlText, const std::atomic<bool>& cancel, bo
         std::wstring requestHeaders = decoded ? L"" : L"Accept-Encoding: identity\r\n";
         if (range)
             requestHeaders += L"Range: bytes=" + std::to_wstring(range->first) + L"-" + std::to_wstring(range->last) + L"\r\n";
+        if (slice && !slice->etag.empty()) requestHeaders += L"If-Match: " + Wide(slice->etag) + L"\r\n";
         const wchar_t* headers = requestHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : requestHeaders.c_str();
         operation.Begin();
         if (!operation.Await(WinHttpSendRequest(operation.Get(), headers, requestHeaders.empty() ? 0 : static_cast<DWORD>(-1L),
@@ -438,13 +461,14 @@ TransferResult Transfer(std::string urlText, const std::atomic<bool>& cancel, bo
             return {false, true, 0, 0, "WALLPAPER_HTTP_SEND"};
         operation.Begin();
         if (!operation.Await(WinHttpReceiveResponse(operation.Get(), nullptr),
-            WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, cancel))
+            WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, cancel, std::chrono::seconds(recovering ? 32 : 20)))
             return {false, true, 0, 0, "WALLPAPER_HTTP_RESPONSE"};
         DWORD status = 0, bytes = sizeof(status);
         if (!WinHttpQueryHeaders(operation.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX))
             return {false, false, 0, 0, "WALLPAPER_HTTP_STATUS"};
         if (status == 301 || status == 302 || status == 307 || status == 308) {
+            if (member) return {false, false, status, 0, "WALLPAPER_HTTP_REDIRECT"};
             auto location = Header(operation.Get(), WINHTTP_QUERY_LOCATION);
             if (!location.empty() && location.front() == '/' && location.rfind("//", 0) != 0)
                 location = (url->secure ? "https://" : "http://") + Narrow(url->host) +
@@ -457,10 +481,28 @@ TransferResult Transfer(std::string urlText, const std::atomic<bool>& cancel, bo
         // A range request must be answered with exactly that range; a server
         // that ignores Range (200) makes the caller fall back to one stream.
         if (range && status == 200) return {false, false, status, 0, "WALLPAPER_RANGE_UNSUPPORTED"};
+        if (slice && (status == 412 || (status == 416 && range->first)))
+            return {false, false, status, 0, "WALLPAPER_CATALOG_CHANGED"};
+        if (slice && status == 416) return {false, false, status, 0, "WALLPAPER_RANGE_UNSUPPORTED"};
         if (status != (range ? 206u : 200u)) return {false, status == 408 || status == 425 || status == 429 || status >= 500,
             status, 0, "WALLPAPER_HTTP_" + std::to_string(status)};
         if (range) {
             const auto content = Header(operation.Get(), WINHTTP_QUERY_CONTENT_RANGE);
+            if (slice) {
+                const auto tag = Header(operation.Get(), WINHTTP_QUERY_ETAG);
+                if (!lume::wallpaper::IsSafeCatalogTag(tag)) return {false, false, status, 0, "WALLPAPER_RANGE_UNSUPPORTED"};
+                if (!slice->etag.empty() && tag != slice->etag)
+                    return {false, false, status, 0, "WALLPAPER_CATALOG_CHANGED"};
+                const auto slash = content.find('/');
+                if (slash == std::string::npos || !Number(content.substr(slash + 1), range->total) ||
+                    range->total <= range->first || range->total > lume::wallpaper::kMaxCatalogBytes)
+                    return {false, false, status, 0, "WALLPAPER_RANGE_MISMATCH"};
+                range->last = std::min(range->last, range->total - 1);
+                expected = range->last - range->first + 1;
+                limit = expected;
+                slice->etag = tag;
+                slice->total = range->total;
+            }
             const auto expectedRange = "bytes " + std::to_string(range->first) + "-" + std::to_string(range->last) +
                 "/" + std::to_string(range->total);
             if (content != expectedRange) return {false, false, status, 0, "WALLPAPER_RANGE_MISMATCH"};
@@ -479,19 +521,33 @@ TransferResult Transfer(std::string urlText, const std::atomic<bool>& cancel, bo
         std::uint64_t declared = 0;
         // A compressed Content-Length counts encoded bytes, not the decoded body.
         const auto lengthHeader = compressed ? std::string{} : Header(operation.Get(), WINHTTP_QUERY_CONTENT_LENGTH);
-        if ((!lengthHeader.empty() && !Number(lengthHeader, declared)) || declared > limit ||
+        if ((!lengthHeader.empty() && !Number(lengthHeader, declared)) || declared > limit || (slice && declared != expected) ||
             (expected && declared && declared != expected))
             return {false, false, status, 0, "WALLPAPER_SIZE_MISMATCH"};
         TransferResult result; result.status = status;
+        // WinHTTP can wait for the entire requested buffer. On a slow media
+        // connection, report the first bytes and keep the resume offset moving
+        // before a 64 KiB read would time out. Fast transfers ramp up in place.
+        constexpr DWORD firstRead = 8 * 1024;
+        const auto capacity = static_cast<DWORD>(operation.buffer.size());
+        const bool media = !manifest && expected != 0;
+        DWORD requestBytes = media ? firstRead : capacity;
         for (;;) {
             operation.Begin();
-            if (!operation.Await(WinHttpReadData(operation.Get(), operation.buffer.data(),
-                static_cast<DWORD>(operation.buffer.size()), nullptr), WINHTTP_CALLBACK_STATUS_READ_COMPLETE, cancel))
+            const auto started = Clock::now();
+            if (!operation.Await(WinHttpReadData(operation.Get(), operation.buffer.data(), requestBytes, nullptr),
+                WINHTTP_CALLBACK_STATUS_READ_COMPLETE, cancel))
                 return {false, true, status, result.received, "WALLPAPER_HTTP_READ"};
             const auto count = operation.Bytes();
             if (!count) break;
-            if (count > operation.buffer.size() || count > limit - result.received)
+            if (count > requestBytes || count > limit - result.received)
                 return {false, false, status, result.received, "WALLPAPER_DOWNLOAD_TOO_LARGE"};
+            if (media) {
+                const auto elapsed = Clock::now() - started;
+                if (elapsed > std::chrono::seconds(1)) requestBytes = firstRead;
+                else if (count == requestBytes && elapsed < std::chrono::milliseconds(125))
+                    requestBytes = std::min(capacity, requestBytes * 2);
+            }
             result.received += count;
             if (!sink(operation.buffer.data(), count, result.error)) return result;
         }
@@ -508,43 +564,61 @@ TransferResult Transfer(std::string urlText, const std::atomic<bool>& cancel, bo
 // Range. Gives up after `stallBudget` failures in a row without progress.
 // `plainFirst` makes a request for the whole file use no Range (servers
 // without range support still work when nothing goes wrong).
-TransferResult Resume(const std::string& url, const std::atomic<bool>& cancel, bool loopback, std::uint64_t total,
+TransferResult Resume(MediaRoute& route, const std::atomic<bool>& cancel, bool loopback, std::uint64_t total,
     std::uint64_t first, std::uint64_t last, bool plainFirst, unsigned stallBudget, const Sink& sink,
-    std::uint64_t& position) {
+    std::uint64_t& position, HINTERNET session = nullptr) {
     unsigned stalls = 0;
-    for (;;) {
+    for (unsigned requests = 0; ; ++requests) {
+        if (cancel.load()) return {false, false, 0, position - first, "WALLPAPER_CANCELLED"};
         const auto before = position;
+        bool sinkFailed = false;
         const Sink counted = [&](const unsigned char* bytes, std::size_t size, std::string& error) {
-            if (!sink(bytes, size, error)) return false;
+            if (!sink(bytes, size, error)) { sinkFailed = true; return false; }
             position += size;
             return true;
         };
         const bool plain = plainFirst && position == 0 && first == 0 && last + 1 == total;
         const auto remaining = last - position + 1;
-        auto result = plain ? Transfer(url, cancel, loopback, false, total, total, counted)
-                            : Transfer(url, cancel, loopback, false, remaining, remaining, counted,
-                                  ByteRange{position, last, total});
+        const auto range = plain ? std::optional<ByteRange>{} : ByteRange{position, last, total};
+        // Retry a persistently stalled request on a fresh connection pool.
+        const auto* member = route.member && !route.fallback.load() ? &*route.member : nullptr;
+        auto result = Transfer(route.source, cancel, loopback, false, remaining, remaining, counted,
+                               range, stalls >= 2 ? nullptr : session, requests != 0, member);
         result.received = position - first;
-        if (result.ok || cancel.load() || !result.retry) return result;
+        if (result.ok || cancel.load() || sinkFailed) return result;
+        // One ticket and one writer. Keep already received bytes, including
+        // parallel siblings, but all new requests now use the plain catalog URL.
+        if (member && position <= last) {
+            route.fallback = true;
+            continue;
+        }
+        if (!result.retry) return result;
+        // A failure while reading the final EOF must not send an inverted Range.
+        // Publication still requires the full length and the catalog SHA-256.
+        if (position == last + 1) return {true, false, result.status, result.received, {}};
         stalls = position == before ? stalls + 1 : 0;
-        if (stalls >= stallBudget) return result;
+        if (stalls >= stallBudget || requests >= 11) return result;
         for (unsigned wait = 0; wait < (stalls + 1) * 250 && !cancel.load(); wait += 20)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
-// The wallpaper CDN caps each connection (measured ~200 KB/s per connection
-// while the line does 20 MB/s elsewhere), so large media is fetched as
-// fixed-size ranges over several connections. Ranges are handed to `sink` in
+// Fetch large media in parallel. Ranges are handed to `sink` in
 // file order on the calling thread, so hashing and the encrypted writer stay
 // sequential; at most kWindow segments are buffered (~32 MB). Starts at byte
 // `start` (what an earlier attempt already handed to `sink`).
 constexpr std::uint64_t kSegment = 2u * 1024u * 1024u;
 constexpr unsigned kConnections = 8, kWindow = 16;
-TransferResult ParallelTransfer(const std::string& url, const std::atomic<bool>& cancel, bool loopback,
+TransferResult ParallelTransfer(MediaRoute& route, const std::atomic<bool>& cancel, bool loopback,
     std::uint64_t total, std::uint64_t start, const Sink& sink, const std::function<void(std::uint64_t)>& downloaded) {
     const auto count = static_cast<std::size_t>((total - start + kSegment - 1) / kSegment);
     std::mutex mutex;
     std::condition_variable changed;
+    // Keep the pool alive until every request has closed. Do not share it
+    // with account traffic, a later download, or the thumbnail workers.
+    Internet pool(OpenSession(loopback));
+    if (!pool.value) return {false, true, 0, 0, "WALLPAPER_HTTP_SESSION"};
+    DWORD connections = kConnections;
+    WinHttpSetOption(pool.value, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &connections, sizeof(connections));
     std::map<std::size_t, std::vector<unsigned char>> ready;
     std::size_t next = 0, consumed = 0;
     std::atomic<bool> stop{false};
@@ -564,16 +638,18 @@ TransferResult ParallelTransfer(const std::string& url, const std::atomic<bool>&
             std::vector<unsigned char> data;
             data.reserve(static_cast<std::size_t>(last - first + 1));
             std::uint64_t position = first;
-            // A short segment continues from where it stopped (see Resume).
-            auto result = Resume(url, stop, loopback, total, first, last, false, 3,
+            // Spend the retry budget on the missing bytes, not the whole
+            // window. Other workers can finish and retain later segments.
+            auto result = Resume(route, stop, loopback, total, first, last, false, 6,
                 [&](const unsigned char* bytes, std::size_t length, std::string&) {
                     data.insert(data.end(), bytes, bytes + length);
                     fetched += length;
                     return true;
-                }, position);
-            if (!result.ok) fetched -= data.size();  // this call ends; its segment is fetched again
+                }, position, pool.value);
             std::lock_guard<std::mutex> lock(mutex);
+            if (stop.load()) return;
             if (!result.ok) {
+                result.retry = false;
                 if (!failed) { failed = true; failure = result; }
                 stop = true;
             } else ready.emplace(index, std::move(data));
@@ -705,6 +781,87 @@ ProtectedWriterFactory MakeProtectedWriterFactory(const std::string& libraryRoot
     } catch (...) { return {}; }
 }
 
+CatalogSlice FetchCatalogSlice(bool images, std::uint64_t offset, const std::string& etag,
+    const std::atomic<bool>& cancel) noexcept {
+    try {
+        if (cancel.load()) return {{}, {}, "WALLPAPER_CANCELLED"};
+        if (offset >= lume::wallpaper::kMaxCatalogBytes) return {{}, {}, "WALLPAPER_RANGE_MISMATCH"};
+        if ((offset || !etag.empty()) && !lume::wallpaper::IsSafeCatalogTag(etag))
+            return {{}, {}, "WALLPAPER_RANGE_UNSUPPORTED"};
+        const auto url = images ? lume::wallpaper::kStaticCatalogUrl : lume::wallpaper::kOfficialCatalogUrl;
+        const std::uint64_t chunk = (images ? 112u : 48u) * 1024u;
+        CatalogSlice result;
+        result.etag = etag;
+        result.bytes.reserve(static_cast<std::size_t>(chunk));
+        const auto transfer = Transfer(url, cancel, false, true, chunk, 0,
+            [&result](const unsigned char* bytes, std::size_t size, std::string&) {
+                result.bytes.append(reinterpret_cast<const char*>(bytes), size);
+                return true;
+            }, ByteRange{offset, offset + chunk - 1, 0, &result});
+        if (cancel.load()) return {{}, {}, "WALLPAPER_CANCELLED"};
+        if (!transfer.ok) return {{}, {}, transfer.error};
+        return result;
+    } catch (...) { return {{}, {}, "WALLPAPER_CATALOG_REQUEST_FAILED"}; }
+}
+
+std::vector<unsigned char> FetchPreviewClip(const std::string& url, const std::atomic<bool>& cancel) noexcept {
+    try {
+        lume::wallpaper::CatalogItem clip;
+        clip.mediaUrl = lume::wallpaper::NormalizeOfficialUrl(url);
+        if (cancel || lume::wallpaper::MediaExtension(clip) != ".mp4") return {};
+        std::vector<unsigned char> data;
+        const auto result = Transfer(clip.mediaUrl, cancel, false, false, 16u * 1024u * 1024u, 0,
+            [&](const unsigned char* bytes, std::size_t size, std::string&) {
+                data.insert(data.end(), bytes, bytes + size);
+                return true;
+            });
+        if (!result.ok || cancel) return {};
+        return data;
+    } catch (...) { return {}; }
+}
+
+class ThumbnailTransport {
+    std::once_flag started_;
+    Internet session_;
+public:
+    HINTERNET Session() {
+        std::call_once(started_, [this] { session_.value = OpenSession(false); });
+        return session_.value;
+    }
+};
+std::shared_ptr<ThumbnailTransport> MakeThumbnailTransport() {
+    return std::make_shared<ThumbnailTransport>();
+}
+std::vector<unsigned char> FetchThumbnailBytes(const std::string& url, const std::atomic<bool>& cancel,
+    bool preview, ThumbnailTransport* transport) noexcept {
+    try {
+        lume::wallpaper::CatalogItem cover;
+        cover.mediaUrl = lume::wallpaper::NormalizeOfficialUrl(url);
+        const auto ext = lume::wallpaper::MediaExtension(cover);
+        if (cancel.load() || (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" &&
+            ext != ".gif" && ext != ".bmp" && ext != ".avif")) return {};
+        constexpr std::uint64_t limit = 2u * 1024u * 1024u;
+        std::vector<unsigned char> data;
+        const Sink append = [&data](const unsigned char* bytes, std::size_t size, std::string&) {
+            data.insert(data.end(), bytes, bytes + size);
+            return true;
+        };
+        const auto session = transport ? transport->Session() : nullptr;
+        auto result = Transfer(cover.mediaUrl, cancel, false, false, limit, 0, append, std::nullopt, session);
+        // Retry only a selected cover, never a grid of images. Discard any
+        // truncated body and allow a selection change to cancel the backoff.
+        if (preview && !result.ok && result.retry) {
+            for (int i = 0; i < 10 && !cancel.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (cancel.load()) return {};
+            data.clear();
+            result = Transfer(cover.mediaUrl, cancel, false, false, limit, 0, append, std::nullopt, session);
+        }
+        if (!result.ok) return {};
+        return data;
+    } catch (...) { return {}; }
+}
+
 lume::wallpaper::CatalogResult FetchCatalog(const std::atomic<bool>& cancel, const CatalogFetchOptions& options,
     const VideoCatalogReady& videosReady) noexcept {
     try {
@@ -712,6 +869,7 @@ lume::wallpaper::CatalogResult FetchCatalog(const std::atomic<bool>& cancel, con
         std::set<std::string> seen;
         const std::array<std::string, 2> urls{options.videoUrl, options.imageUrl};
         for (std::size_t index = 0; index < urls.size(); ++index) {
+            if (options.imageOnly && index == 0) continue;
             if (options.videoOnly && index != 0) break;
             if (cancel.load()) { combined.error = "WALLPAPER_CANCELLED"; return combined; }
             std::string text;
@@ -750,7 +908,7 @@ lume::wallpaper::CatalogResult FetchCatalog(const std::atomic<bool>& cancel, con
                     auto id = item.id;
                     std::transform(id.begin(), id.end(), id.begin(),
                         [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                    if (item.kind != expectedKind) { parsed.error = "WALLPAPER_CATALOG_COLLECTION"; break; }
+                    if (!options.mixedCollection && item.kind != expectedKind) { parsed.error = "WALLPAPER_CATALOG_COLLECTION"; break; }
                     if (!nextIds.insert(id).second) { parsed.error = "WALLPAPER_CATALOG_ID"; break; }
                 }
                 if (combined.items.size() + parsed.items.size() > lume::wallpaper::kMaxLibraryItems)
@@ -767,6 +925,7 @@ lume::wallpaper::CatalogResult FetchCatalog(const std::atomic<bool>& cancel, con
             for (auto& item : parsed.items) combined.items.push_back(std::move(item));
             if (index == 0) combined.videoCatalogLoaded = true;
             else combined.imageCatalogLoaded = true;
+            if (options.mixedCollection) combined.videoCatalogLoaded = combined.imageCatalogLoaded = true;
             if (index == 0 && !options.videoOnly && videosReady) videosReady(combined);
         }
         return combined;
@@ -785,8 +944,13 @@ DownloadResult Download(const lume::wallpaper::CatalogItem& item, const std::str
     auto cleanup = [&] { if (!staging.empty()) { std::error_code ignored; fs::remove(staging, ignored); } };
     try {
         if (cancel.load()) return {false, true, {}, "WALLPAPER_CANCELLED", 0};
-        if (!ParseUrl(item.mediaUrl, options.allowLoopbackForTests))
+        const auto source = ParseUrl(item.mediaUrl, options.allowLoopbackForTests);
+        if (!source)
             return {false, false, {}, "WALLPAPER_DOWNLOAD_URL_INVALID", 0};
+        MediaRoute route{item.mediaUrl, std::nullopt};
+        // Only a loopback fixture can pair with another loopback endpoint.
+        if (!options.memberDeliveryUrl.empty())
+            route.member = ParseUrl(options.memberDeliveryUrl, source->local, item.mediaUrl);
         if (!lume::wallpaper::IsSafeWallpaperId(item.id) || !item.sizeBytes ||
             item.sizeBytes > lume::wallpaper::kMaxWallpaperBytes || item.sha256.size() != 64 ||
             !std::all_of(item.sha256.begin(), item.sha256.end(), [](unsigned char ch) {
@@ -798,11 +962,7 @@ DownloadResult Download(const lume::wallpaper::CatalogItem& item, const std::str
         if (!options.protectedWriter) return {false, false, {}, "WALLPAPER_PROTECTION_UNAVAILABLE", 0};
         fs::create_directories(target.parent_path());
         TransferResult transfer;
-        // Small files gain nothing from splitting; tests on loopback keep one stream.
-        bool parallel = item.sizeBytes > 2 * kSegment && !options.allowLoopbackForTests;
-        // Retries stay on the CDN: a direct COS read is billed as COS egress.
-        const auto normalized = lume::wallpaper::NormalizeOfficialUrl(item.mediaUrl);
-        const auto& requestUrl = normalized.empty() ? item.mediaUrl : normalized;
+        bool parallel = item.sizeBytes > 2 * kSegment;
         // One staging file, hash and byte count across attempts: a failed attempt
         // keeps what it verified-in-order wrote, and the next continues from there.
         std::unique_ptr<IProtectedDownloadWriter> writer;
@@ -841,7 +1001,7 @@ DownloadResult Download(const lume::wallpaper::CatalogItem& item, const std::str
             if (cancel.load()) { writer.reset(); cleanup(); return {false, true, {}, "WALLPAPER_CANCELLED", received}; }
             const auto before = received;
             if (parallel) {
-                transfer = ParallelTransfer(requestUrl, cancel, options.allowLoopbackForTests, item.sizeBytes, received, feed,
+                transfer = ParallelTransfer(route, cancel, options.allowLoopbackForTests, item.sizeBytes, received, feed,
                     [&](std::uint64_t fetched) {
                         if (progress) { try { progress({fetched, item.sizeBytes, attempt}); } catch (...) {} }
                     });
@@ -854,7 +1014,7 @@ DownloadResult Download(const lume::wallpaper::CatalogItem& item, const std::str
                 }
             } else {
                 std::uint64_t position = received;
-                transfer = Resume(requestUrl, cancel, options.allowLoopbackForTests, item.sizeBytes,
+                transfer = Resume(route, cancel, options.allowLoopbackForTests, item.sizeBytes,
                     received, item.sizeBytes - 1, true, 1, feed, position);
                 if (!transfer.ok && transfer.error == "WALLPAPER_RANGE_UNSUPPORTED") {
                     // Cut short by a server without ranges: only a full restart can recover.

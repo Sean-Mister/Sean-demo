@@ -13,12 +13,14 @@ std::optional<calendar::Action> CalendarActionForPage(PageCommand command) {
     case PageCommand::CalendarGrid: return calendar::Action{A::SelectTheme,static_cast<int>(calendar::Theme::Grid)};
     case PageCommand::CalendarCountdown: return calendar::Action{A::SelectTheme,static_cast<int>(calendar::Theme::Countdown)};
     case PageCommand::CalendarRemaining: return calendar::Action{A::SelectTheme,static_cast<int>(calendar::Theme::Remaining)};
+    case PageCommand::CalendarProgress: return calendar::Action{A::SelectTheme,static_cast<int>(calendar::Theme::Progress)};
     case PageCommand::CalendarLiquidGlass: return calendar::Action{A::Material,static_cast<int>(calendar::Material::LiquidGlass)};
     case PageCommand::CalendarAcrylic: return calendar::Action{A::Material,static_cast<int>(calendar::Material::Acrylic)};
     case PageCommand::CalendarFrostedGlass: return calendar::Action{A::Material,static_cast<int>(calendar::Material::FrostedGlass)};
     case PageCommand::CalendarSolid: return calendar::Action{A::Material,static_cast<int>(calendar::Material::Solid)};
     case PageCommand::CalendarMaterialNone: return calendar::Action{A::Material,static_cast<int>(calendar::Material::None)};
     case PageCommand::CalendarReset: return calendar::Action{A::Reset};
+    case PageCommand::CalendarResetAppearance: return calendar::Action{A::ResetAppearance};
     default: return std::nullopt;
     }
 }

@@ -11,9 +11,10 @@
 #include <vector>
 
 namespace lume::application_settings {
-inline constexpr char CurrentVersion[] = "1.1.7";
+inline constexpr char CurrentVersion[] = "1.2.0";
 inline constexpr char NativeRuntime[] = "native-win32";
 inline constexpr char NativeChannel[] = "native-verification";
+inline constexpr char SettingsShellImplementation[] = "settings-shell";
 inline constexpr char ManifestUrl[] = "https://lumedesktop.com/updates.json";
 
 struct Preferences {
@@ -137,6 +138,7 @@ DecodedPreferences DecodePreferences(std::string_view bytes) noexcept;
 std::string EncodePreferences(const Preferences& preferences);
 std::optional<int> CompareVersions(std::string_view left, std::string_view right) noexcept;
 ManifestResult EvaluateManifest(std::string_view body, std::string_view current = CurrentVersion) noexcept;
+ManifestResult EvaluateRemakeManifest(std::string_view body, std::string_view current = CurrentVersion) noexcept;
 bool IsOfficialUpdateUrl(std::string_view value) noexcept;
 std::optional<std::wstring> StartupCommand(std::wstring_view executable) noexcept;
 StartupEntry EnabledStartupEntry(std::wstring_view command);
@@ -174,6 +176,7 @@ public:
     bool SetPerformanceSettings(const Preferences::PerformanceSettings& settings);
     bool SetBalancedMode(bool enabled);
     bool SetAutostart(bool enabled);
+    bool ResetLanguageAndAutostart();
     bool SetUpdateReminders(bool enabled);
     bool SetWallpaperDirectory(const std::string& directory);
     bool BeginCheck();
@@ -184,7 +187,7 @@ public:
     const Snapshot& State() const noexcept;
 private:
     bool Save(const Preferences& preferences, bool saveAutostart = false, bool restoring = false);
-    bool ApplyAutostart(bool enabled, bool restoring);
+    bool ApplyAutostart(bool enabled, bool restoring, bool resetLanguage = false);
     bool Ready();
     bool ReadStartup(StartupEntry& entry);
     void ObserveStartup(const StartupEntry& entry);

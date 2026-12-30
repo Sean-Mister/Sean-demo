@@ -35,6 +35,9 @@ public:
     // Input order is load priority. Recent mode retains up to the larger of
     // MaxIconPaths and the current request count. Current paths cannot be evicted.
     bool SetPaths(const std::vector<std::wstring>&,Notify,unsigned pixelSize=64);
+    // Explicit file/Shell icon changes refresh only these cached paths. Keep
+    // old visible pixels until replacement succeeds, and discard stale jobs.
+    bool Invalidate(const std::vector<std::wstring>& paths);
     // Explicit owner polling: two delayed recovery batches, then stop until
     // the wanted paths/DPI change. Successful icons are never re-extracted.
     bool RetryMissing();

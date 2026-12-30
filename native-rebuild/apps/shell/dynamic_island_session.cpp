@@ -17,11 +17,13 @@
 #include <utility>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <cwchar>
 #include <deque>
 #include <atomic>
 #include <limits>
+#include <type_traits>
 #include <shellapi.h>
 
 namespace lume::shell {
@@ -141,7 +143,6 @@ struct DynamicIslandSession::Impl {
     HWND notificationWakeWindow=nullptr;
     WPARAM notificationWakeCookie=0;
     std::uint64_t offWorkTimerDue=0;
-    widget::Limits limits{260,48,220,44,560,220};
     widget::PreferencesStore store;
     widget::Preferences prefs;
     widget::LoadState load = widget::LoadState::Fresh;
@@ -149,20 +150,20 @@ struct DynamicIslandSession::Impl {
     std::shared_ptr<IslandToolsData> tools;
     HWND toolsWakeWindow=nullptr;
     bool toolsWatching=false,toolsVisible=false,toolsApplying=false,toolsUpdatePending=false;
-    std::uint64_t toolsRevision=0;
+    std::uint64_t toolsRevision=0,nextExpiryCheck=0;
     std::string toolsError;
     IslandWindow window;
     std::vector<std::unique_ptr<IslandWindow>> mirrors;
     std::vector<IslandMonitor> screens;
     ULONGLONG screensChecked=0;
     std::string error;
-    IslandDisplay display;
+    IslandDisplay display = options.displayDefaults;
     int lastCountdownNoticeDay=0;
     std::unique_ptr<IslandPreviewRenderer> previewRenderer;
     bool stopped = false, english = false;
     bool weatherRequested = false, previewActive = false;
     // True while the island shows another player's Windows media session.
-    bool external = false;
+    bool external = false, refreshingMedia = false;
     std::atomic<bool> analysisVisible{false};
     void RefreshAnalysisVisibility(){
         bool visible=false;
@@ -188,15 +189,16 @@ struct DynamicIslandSession::Impl {
         expectedUntil=GetTickCount64()+2500;
     }
     Impl(HINSTANCE module, DynamicIslandSessionOptions o, settings::IFileStore* f)
-        : options(std::move(o)), instance(module), files(f?*f:local), notificationPreferences(files,options.preferencesPath),
-          toolsPreferences(files,options.preferencesPath),
-          store(files,limits), prefs(widget::Defaults(limits)),
+        : options(std::move(o)), instance(module), files(f?*f:local),
+          notificationPreferences(files,options.preferencesPath,options.notificationDefaults),
+          toolsPreferences(files,options.preferencesPath,options.toolsDefaults),
+          store(files,Limits), prefs(widget::Defaults(Limits)),
           window(module,[this](dynamic_island::Action action){Action(action);},options.notificationAllowed,
-              options.editWidget) {
+              options.editWidget,SeekHandler()) {
         const auto path=std::filesystem::u8path(options.preferencesPath);
         tools=std::make_shared<IslandToolsData>(!f&&path.is_absolute()?std::filesystem::path(path.wstring()+L".tools"):std::filesystem::path{});
         const auto& toolSettings=toolsPreferences.Snapshot();
-        tools->ApplyPreferences(toolSettings.clipboardEnabled,toolSettings.stashEnabled,static_cast<std::size_t>(toolSettings.clipboardLimit));
+        tools->ApplyPreferences(toolSettings.clipboardEnabled,toolSettings.stashEnabled,static_cast<std::size_t>(toolSettings.clipboardLimit),toolSettings.history);
         toolsError=toolsPreferences.Error();
         tools->onChanged=[this]{ToolsChanged();};
         LoadHistory();
@@ -399,24 +401,30 @@ struct DynamicIslandSession::Impl {
     bool Expanded() const {
         return window.Expanded()||std::any_of(mirrors.begin(),mirrors.end(),[](const auto& mirror){return mirror->Expanded();});
     }
-    static IslandDisplay ReleasedDisplay(IslandDisplay value) {
-        // Retired compact selections may remain in existing preferences, but
-        // must not render, widen, receive clicks or request telemetry at runtime.
-        value.leftWidget=dynamic_island::CompactWidget::None;
-        value.rightWidget=dynamic_island::CompactWidget::None;
-        // The focus widget is being redesigned. Keep the saved layout untouched
-        // while the island and settings expose music, calendar, performance,
-        // to-dos and clock; a hidden-only layout falls back to music.
+    IslandDisplay ReleasedDisplay(IslandDisplay value) const {
+        if(options.projectStyles)options.projectStyles(value);
+        // Legacy hosts retain their retired compact selections only in storage.
+        // An opting-in host filters invalid/retired values without rewriting
+        // either historical slot or the order chosen by the user.
+        const auto compact=[this](auto widget){
+            return options.compactWidgetsEnabled&&dynamic_island::SelectableCompactWidget(widget)
+                ?widget:dynamic_island::CompactWidget::None;
+        };
+        value.leftWidget=compact(value.leftWidget);
+        value.rightWidget=compact(value.rightWidget);
+        if(value.leftWidget==value.rightWidget)value.rightWidget=dynamic_island::CompactWidget::None;
+        // Only the original host substitutes music for a retired-only layout.
+        // A restricted host must not add a widget the user never selected.
         if(value.expandedWidgets.empty())return value;
-        std::vector<dynamic_island::ExpandedWidget> shown;
-        for(const auto item:value.expandedWidgets)if(Released(item))shown.push_back(item);
-        value.expandedWidgets=shown.empty()?std::vector{dynamic_island::ExpandedWidget::Music}:std::move(shown);
+        auto& shown=value.expandedWidgets;
+        shown.erase(std::remove_if(shown.begin(),shown.end(),
+            [this](auto item){return !Released(item);}),shown.end());
+        if(shown.empty()&&!options.availableWidgets)shown.push_back(dynamic_island::ExpandedWidget::Music);
         return value;
     }
-    static bool Released(dynamic_island::ExpandedWidget value) {
-        return value==dynamic_island::ExpandedWidget::Music||value==dynamic_island::ExpandedWidget::CalendarWeather||
-            value==dynamic_island::ExpandedWidget::Todos||value==dynamic_island::ExpandedWidget::Clock||
-            value==dynamic_island::ExpandedWidget::System||value==dynamic_island::ExpandedWidget::Countdown;
+    bool Released(dynamic_island::ExpandedWidget value) const {
+        return std::find(ReleasedWidgets.begin(),ReleasedWidgets.end(),value)!=ReleasedWidgets.end()&&
+            (!options.availableWidgets||dynamic_island::HasExpandedWidget(*options.availableWidgets,value));
     }
     void StopWindows() {analysisVisible=false;mirrors.clear();window.Stop();}
     bool ProjectDisplay(const widget::Preferences& next,const IslandDisplay& value) {
@@ -433,7 +441,7 @@ struct DynamicIslandSession::Impl {
             auto mirror=std::make_unique<IslandWindow>(instance,[this,mirrorIndex](dynamic_island::Action action){
                 // Only the first window polls media and the display inventory.
                 if(action!=dynamic_island::Action::Tick)Action(action,mirrorIndex<mirrors.size()?mirrors[mirrorIndex]->Handle():nullptr);
-            },options.notificationAllowed,options.editWidget);
+            },options.notificationAllowed,options.editWidget,SeekHandler());
             mirror->SetToolsData(tools);
             AttachHistory(*mirror);
             mirror->SetTodoSource(options.todos);mirrors.push_back(std::move(mirror));
@@ -456,7 +464,7 @@ struct DynamicIslandSession::Impl {
         if(prefs.enabled&&!ProjectDisplay(prefs,display)){
             screens=previous;error=ProjectDisplay(prefs,display)?"runtime":"rollback";
         }else BindLegacyScreen();
-        RefreshWeather();Paint();Notify();
+        RefreshWeather();Paint();NotifySettings();
     }
     // Display options live beside the shared widget preferences, whose format
     // other widgets use; missing or unreadable files keep the defaults.
@@ -477,21 +485,10 @@ struct DynamicIslandSession::Impl {
     }
     static const char* SizeName(IslandSize size){return size==IslandSize::Small?"small":size==IslandSize::Large?"large":"standard";}
     static const char* ShapeName(IslandShape shape){return shape==IslandShape::Standard?"standard":"capsule";}
-    static const char* CalendarStyleName(IslandCalendarStyle style){return style==IslandCalendarStyle::ChineseAlmanac?"chinese-almanac":"default";}
     static const char* CountdownStyleName(IslandCountdownStyle style){
         switch(style){
         case IslandCountdownStyle::Violet:return "violet";
         default:return "standard";
-        }
-    }
-    static const char* ClockStyleName(IslandClockStyle style){
-        switch(style){
-        case IslandClockStyle::Progress:return "progress";
-        case IslandClockStyle::Digital:return "digital";
-        case IslandClockStyle::Date:return "date";
-        case IslandClockStyle::Flip:return "flip";
-        case IslandClockStyle::Pixel:return "pixel";
-        default:return "simple";
         }
     }
     static const char* SpeedName(IslandAnimationSpeed speed){return speed==IslandAnimationSpeed::Slow?"slow":speed==IslandAnimationSpeed::Fast?"fast":"normal";}
@@ -515,6 +512,20 @@ struct DynamicIslandSession::Impl {
         flag("hideFullscreen",display.hideFullscreen);
         flag("topmost",display.topmost);flag("hoverExpand",display.hoverExpand);flag("autoHide",display.autoHide);
         flag("autoPopupEnabled",display.autoPopupEnabled);
+        flag("compactPlayback",display.compactPlayback);
+        flag("lightOutline",display.lightOutline);
+        const auto offset=json.find("topOffsetDip");
+        if(offset!=json.end()&&offset->is_number_integer()&&*offset>=0&&*offset<=120)
+            display.topOffsetDip=offset->get<unsigned>();
+        const auto scale=json.find("scalePercent");
+        if(scale!=json.end()&&scale->is_number_integer()&&*scale>=70&&*scale<=150)
+            display.scalePercent=scale->get<unsigned>();
+        const auto panelSize=json.find("expandedSize");
+        if(panelSize!=json.end()&&panelSize->is_string()){
+            if(*panelSize=="small")display.expandedSize=IslandSize::Small;
+            else if(*panelSize=="standard")display.expandedSize=IslandSize::Standard;
+            else if(*panelSize=="large")display.expandedSize=IslandSize::Large;
+        }
         // Legacy chat-message preferences are intentionally no longer consumed.
         const auto layout=json.find("expandedLayout");
         if(layout!=json.end()&&layout->is_number_integer()&&*layout>=0&&*layout<=dynamic_island::ExpandedLayoutMaximum)
@@ -544,24 +555,21 @@ struct DynamicIslandSession::Impl {
         const auto material=json.value("material",std::string{});
         if(material=="liquid-glass")display.material=IslandMaterial::Liquid;
         else if(material=="frosted-glass")display.material=IslandMaterial::Frosted;
-        else if(material=="acrylic")display.material=IslandMaterial::Acrylic;
+        else if(material=="acrylic")display.material=display.offersAcrylic?IslandMaterial::Acrylic:IslandMaterial::Frosted;
         else if(material=="none")display.material=IslandMaterial::None;
         const auto shape=json.find("shape");
         if(shape!=json.end()&&shape->is_string()) {
             if(*shape=="standard")display.shape=IslandShape::Standard;
             else if(*shape=="capsule")display.shape=IslandShape::Capsule;
         }
-        const auto clockStyle=json.find("clockStyle");
-        if(clockStyle!=json.end()&&clockStyle->is_string()){
-            if(*clockStyle=="progress")display.clockStyle=IslandClockStyle::Progress;
-            else if(*clockStyle=="digital")display.clockStyle=IslandClockStyle::Digital;
-            else if(*clockStyle=="date")display.clockStyle=IslandClockStyle::Date;
-            else if(*clockStyle=="flip")display.clockStyle=IslandClockStyle::Flip;
-            else if(*clockStyle=="pixel")display.clockStyle=IslandClockStyle::Pixel;
-        }
-        const auto calendarStyle=json.find("calendarStyle");
-        if(calendarStyle!=json.end()&&calendarStyle->is_string()&&*calendarStyle=="chinese-almanac")
-            display.calendarStyle=IslandCalendarStyle::ChineseAlmanac;
+        const auto loadStyle=[&](const char* key,auto& current,const auto& ids){
+            const auto value=json.find(key);
+            if(value!=json.end()&&value->is_string())
+                current=ParseIslandStyle<std::decay_t<decltype(current)>>(value->get_ref<const std::string&>(),ids).value_or(current);
+        };
+        loadStyle("clockStyle",display.clockStyle,IslandClockStyleIds);
+        loadStyle("calendarStyle",display.calendarStyle,IslandCalendarStyleIds);
+        loadStyle("musicStyle",display.musicStyle,IslandMusicStyleIds);
         const auto countdownStyle=json.find("countdownStyle");
         if(countdownStyle!=json.end()&&countdownStyle->is_string()){
             // Removed layouts from older releases fall back to the standard card.
@@ -599,8 +607,10 @@ struct DynamicIslandSession::Impl {
             {"topmost",next.topmost},{"hoverExpand",next.hoverExpand},{"autoHide",next.autoHide},{"size",SizeName(next.size)},
             {"autoPopupEnabled",next.autoPopupEnabled},
             {"expandedLayout",dynamic_island::EncodeExpandedLayout(next.expandedWidgets)},
-            {"material",MaterialName(next.material)},{"shape",ShapeName(next.shape)},{"clockStyle",ClockStyleName(next.clockStyle)},
-            {"calendarStyle",CalendarStyleName(next.calendarStyle)},
+            {"material",MaterialName(next.material)},{"shape",ShapeName(next.shape)},
+            {"clockStyle",IslandStyleId(next.clockStyle,IslandClockStyleIds)},
+            {"calendarStyle",IslandStyleId(next.calendarStyle,IslandCalendarStyleIds)},
+            {"musicStyle",IslandStyleId(next.musicStyle,IslandMusicStyleIds)},
             {"countdownStyle",CountdownStyleName(next.countdownStyle)},
             {"countdownDate",next.countdownDate},{"lastCountdownNoticeDay",lastCountdownNoticeDay},
             {"countdownCountUp",next.countdownCountUp},
@@ -613,6 +623,12 @@ struct DynamicIslandSession::Impl {
             {"leftWidget",dynamic_island::CompactWidgetId(next.leftWidget)},
             {"rightWidget",dynamic_island::CompactWidgetId(next.rightWidget)}};
         if(next.screen>0&&!next.screenIdentity.empty())json["screenIdentity"]=lume::text::Utf8(next.screenIdentity);
+        const auto& defaults=options.displayDefaults;
+        if(next.compactPlayback!=defaults.compactPlayback)json["compactPlayback"]=next.compactPlayback;
+        if(next.topOffsetDip!=defaults.topOffsetDip)json["topOffsetDip"]=next.topOffsetDip;
+        if(next.scalePercent!=defaults.scalePercent)json["scalePercent"]=next.scalePercent;
+        if(next.expandedSize!=defaults.expandedSize)json["expandedSize"]=SizeName(next.expandedSize);
+        if(next.lightOutline!=defaults.lightOutline)json["lightOutline"]=next.lightOutline;
         const auto text=json.dump();
         const auto temporary=path+".tmp";
         if(files.Write(temporary,text)&&files.Rename(temporary,path))return true;
@@ -626,10 +642,38 @@ struct DynamicIslandSession::Impl {
         if(!SaveDisplay(next)){error=!prefs.enabled||ProjectDisplay(prefs,previous)?"save":"rollback";Paint();return false;}
         display=next;SyncWeatherConsumer(prefs.enabled);RefreshWeather();error.clear();return true;
     }
+    bool SetDisplay(IslandDisplay next) {
+        if(stopped)return false;
+        if(next.scalePercent<70||next.scalePercent>150||next.topOffsetDip>120||
+           static_cast<std::size_t>(next.clockStyle)>=IslandClockStyleIds.size()||
+           static_cast<std::size_t>(next.calendarStyle)>=IslandCalendarStyleIds.size()||
+           static_cast<std::size_t>(next.musicStyle)>=IslandMusicStyleIds.size()||
+           dynamic_island::EncodeExpandedLayout(next.expandedWidgets)>dynamic_island::ExpandedLayoutMaximum||
+           next.screen < -1||next.screen>64){error="display";return false;}
+        if(next.screen<=0)next.screenIdentity.clear();
+        else if(next.screen!=display.screen||next.screenIdentity!=display.screenIdentity){
+            // Only validate an explicit selection. Editing another setting must
+            // preserve a disconnected monitor choice for when it reconnects.
+            const auto identity=next.screenIdentity.empty()?ScreenIdentity(next.screen):next.screenIdentity;
+            RefreshScreens();
+            if(next.screen>static_cast<int>(screens.size())||ScreenIdentity(next.screen)!=identity){
+                error="screen";return false;
+            }
+            next.screenIdentity=identity;
+        }
+        if(next==display&&error.empty())return true;
+        if(!CommitDisplay(next))return false;
+        load=widget::LoadState::Loaded;
+        Paint();
+        return true;
+    }
     void SyncWeatherConsumer(bool enabled) {
         const auto& notifications=notificationPreferences.Snapshot();
+        const auto projected=ReleasedDisplay(display);
         const bool wanted=enabled&&(
-            dynamic_island::HasExpandedWidget(ReleasedDisplay(display).expandedWidgets,dynamic_island::ExpandedWidget::CalendarWeather)||
+            ExpandedIslandWeather(projected)||
+            dynamic_island::WeatherCompactWidget(projected.leftWidget)||
+            dynamic_island::WeatherCompactWidget(projected.rightWidget)||
             notifications.weatherSevere||notifications.weatherRain||notifications.weatherTemperatureDrop);
         if(wanted==weatherRequested)return;
         weatherRequested=wanted;
@@ -668,7 +712,8 @@ struct DynamicIslandSession::Impl {
         const auto text=base.empty()?notificationPreferences.State():std::wstring(base);
         auto state=nlohmann::json::parse(text);const auto runtime=NotificationRuntime();
         const auto& p=notificationPreferences.Snapshot();
-        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening"));
+        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||
+            (p.messagesWeChat&&(runtime["wechat"]=="connected"||runtime["wechat"]=="listening")));
         state["runtime"]=runtime;state["receiving"]=receiving;state["availability"]=receiving?"ready":"not-connected";
         const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
     }
@@ -710,8 +755,10 @@ struct DynamicIslandSession::Impl {
             KillTimer(hwnd,1);
             if(self){
                 self->toolsUpdatePending=false;
-                if(!self->stopped&&self->toolsWatching&&self->toolsVisible&&self->options.notify)
-                    self->options.notify(self->ToolsState());
+                if(!self->stopped&&self->toolsWatching&&self->toolsVisible){
+                    if(self->options.onFeaturesChanged)self->options.onFeaturesChanged();
+                    if(self->options.notify)self->options.notify(self->ToolsState());
+                }
             }
             return 0;
         }
@@ -739,6 +786,7 @@ struct DynamicIslandSession::Impl {
     }
     void SetToolsVisible(bool visible){
         toolsVisible=visible&&!stopped;
+        if(options.onFeaturesChanged)toolsWatching=toolsVisible;
         if(!toolsVisible){toolsWatching=false;ClearToolsWake();}
     }
     std::optional<std::wstring> HandleTools(std::wstring_view raw){
@@ -765,12 +813,8 @@ struct DynamicIslandSession::Impl {
             else if(key=="stashEnabled"&&value.is_boolean())next.stashEnabled=value.get<bool>();
             else if(key=="clipboardLimit"&&value.is_number_integer()&&value>=1&&value<=1000)next.clipboardLimit=value.get<int>();
             else return invalid();
-            ++toolsRevision;
-            if(!toolsPreferences.Commit(next)){toolsError=toolsPreferences.Error();return ToolsState(result,false);}
-            toolsError.clear();toolsApplying=true;
-            tools->ApplyPreferences(next.clipboardEnabled,next.stashEnabled,static_cast<std::size_t>(next.clipboardLimit));
-            EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
-            return ToolsState(result,true);
+            const bool saved=SaveTools(next);
+            return ToolsState(result,saved);
         }
         if((action!="copy"&&action!="remove")||message.size()!=4||!message.contains("id")||!message["id"].is_string())return invalid();
         const auto idText=message["id"].get<std::string>();
@@ -780,22 +824,40 @@ struct DynamicIslandSession::Impl {
             if(ch<'0'||ch>'9'||id>(std::numeric_limits<std::uint64_t>::max()-static_cast<unsigned>(ch-'0'))/10)return invalid();
             id=id*10+static_cast<unsigned>(ch-'0');
         }
+        const bool success=ClipAction(id,action=="copy");
+        return ToolsState(result,success&&action=="remove");
+    }
+    bool SaveTools(const IslandToolsSettings& next) {
+        if(stopped)return false;
+        ++toolsRevision;
+        if(!toolsPreferences.Commit(next)){toolsError=toolsPreferences.Error();return false;}
+        toolsError.clear();toolsApplying=true;
+        tools->ApplyPreferences(next.clipboardEnabled,next.stashEnabled,static_cast<std::size_t>(next.clipboardLimit),next.history);
+        EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
+        return true;
+    }
+    bool ClipAction(std::uint64_t id,bool copy) {
+        if(stopped)return false;
         ++toolsRevision;
         const auto clip=tools->FindClip(id);
-        if(!clip){toolsError="missing";return ToolsState(result,false);}
+        if(!clip){toolsError="missing";return false;}
         toolsError.clear();
-        if(action=="copy"){
+        if(copy){
             const bool temporary=!toolsWakeWindow;
             const auto owner=window.Handle()?window.Handle():EnsureToolsWake()?toolsWakeWindow:nullptr;
             const bool copied=owner&&WriteIslandClipboard(owner,*clip);
-            if(copied)tools->selfCopySequence=GetClipboardSequenceNumber();else toolsError="clipboard";
+            if(copied){
+                tools->selfCopySequence=GetClipboardSequenceNumber();
+                tools->MarkUsed(id);
+                EachWindow([](auto& target){target.RefreshTools();});
+            }else toolsError="clipboard";
             if(temporary&&(!toolsWatching||!toolsVisible))ClearToolsWake();
-            return ToolsState(result,false);
+            return copied;
         }
         toolsApplying=true;const bool removed=tools->RemoveClip(id);
         EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
         if(!removed)toolsError="missing";
-        return ToolsState(result,removed);
+        return removed;
     }
     void NotifyNotificationRuntime(){
         const auto runtime=NotificationRuntime();const auto encoded=runtime.dump();
@@ -804,6 +866,7 @@ struct DynamicIslandSession::Impl {
         diag::Log("island-notifications","runtime enabled="+std::string(notificationsEnabled?"true":"false")+
             " qq="+runtime["qq"].get<std::string>()+" wechat="+runtime["wechat"].get<std::string>()+
             " qqMode="+(runtime["qqRealtime"].get<bool>()?std::string("events"):std::string("polling")));
+        if(toolsVisible&&options.onFeaturesChanged)options.onFeaturesChanged();
         if(options.notify)options.notify(NotificationsState());
     }
     void ClearNotifications(){pendingNotifications.clear();EachWindow([](auto& target){target.ClearNotifications();});}
@@ -902,7 +965,8 @@ struct DynamicIslandSession::Impl {
         auto tick=NotificationContext();
         const auto receiverState=notificationReceiver.Snapshot();
         if(((lastReceiverState.qq=="connected"||lastReceiverState.qq=="attention")&&receiverState.qq!="connected"&&receiverState.qq!="attention")||
-            (lastReceiverState.wechat=="listening"&&receiverState.wechat!="listening"))ClearNotifications();
+            ((lastReceiverState.wechat=="connected"||lastReceiverState.wechat=="listening")&&
+                receiverState.wechat!="connected"&&receiverState.wechat!="listening"))ClearNotifications();
         lastReceiverState=receiverState;
         for(auto& reminder:reminderScheduler.Tick(p,tick)){
             constexpr const char* reminderIcons[]={"water","stand","sleep","severe","rain","temperature","off-work"};
@@ -977,7 +1041,8 @@ struct DynamicIslandSession::Impl {
                 diag::Log("island-notifications","deferred type="+pendingNotifications.front().notice.icon);
             }
         }
-        else if(display.countdownReminder&&display.countdownDate>0&&tick.localDay==display.countdownDate&&
+        else if(display.countdownReminder&&Released(dynamic_island::ExpandedWidget::Countdown)&&
+                display.countdownDate>0&&tick.localDay==display.countdownDate&&
                 lastCountdownNoticeDay!=display.countdownDate&&dynamic_island::HasExpandedWidget(display.expandedWidgets,dynamic_island::ExpandedWidget::Countdown)){
             IslandNotification notice{"countdown-"+std::to_string(display.countdownDate),
                 display.countdownTitle.empty()?(english?L"Countdown":L"倒数日"):lume::text::Wide(display.countdownTitle),
@@ -1027,8 +1092,10 @@ struct DynamicIslandSession::Impl {
             {"remaining",model.RemainingSeconds()},{"hideFullscreen",display.hideFullscreen},
             {"topmost",display.topmost},{"hover",display.hoverExpand},{"autoHide",display.autoHide},{"size",SizeName(display.size)},
             {"autoPopupEnabled",display.autoPopupEnabled},
-            {"material",MaterialName(display.material)},{"shape",ShapeName(display.shape)},{"clockStyle",ClockStyleName(display.clockStyle)},
-            {"calendarStyle",CalendarStyleName(display.calendarStyle)},
+            {"material",MaterialName(display.material)},{"shape",ShapeName(display.shape)},
+            {"clockStyle",IslandStyleId(display.clockStyle,IslandClockStyleIds)},
+            {"calendarStyle",IslandStyleId(display.calendarStyle,IslandCalendarStyleIds)},
+            {"musicStyle",IslandStyleId(display.musicStyle,IslandMusicStyleIds)},
             {"countdownStyle",CountdownStyleName(display.countdownStyle)},
             {"countdownDate",display.countdownDate},
             {"countdownTitle",display.countdownTitle},{"countdownReminder",display.countdownReminder},
@@ -1040,6 +1107,10 @@ struct DynamicIslandSession::Impl {
         return lume::text::Wide(json);
     }
     void Notify() {if(!stopped&&options.notify)options.notify(State());}
+    void NotifySettings() {
+        Notify();
+        if(!stopped&&options.onSettingsChanged)options.onSettingsChanged();
+    }
     void Paint() {
         SYSTEMTIME time{};GetLocalTime(&time);
         wchar_t clock[16]{},date[96]{};
@@ -1058,6 +1129,30 @@ struct DynamicIslandSession::Impl {
         const auto weather=options.weather?options.weather():dynamic_island::Weather{};
         EachWindow([&](auto& target){target.SetWeather(weather);});
     }
+    IslandWindow::Seek SeekHandler() {
+        if(!options.externalSeek)return {};
+        return [this](std::uint64_t session,std::string_view id,double seconds){
+            const auto& current=model.Playback();
+            if(stopped||!prefs.enabled||!external||!current.available||current.session!=session||current.id!=id||
+               !current.canSeek||!current.positionKnown||current.duration<=0||!std::isfinite(seconds))return false;
+            // Acceptance only queues a request; the next player snapshot confirms its position.
+            return options.externalSeek(session,id,std::clamp(seconds,0.,current.duration));
+        };
+    }
+    void UpdatePlayback(dynamic_island::Media media) {
+        Expect(media);
+        const auto old=model.Playback();
+        model.Update(std::move(media));
+        const auto& next=model.Playback();
+        if(old.session!=next.session||old.id!=next.id||old.artwork!=next.artwork||old.title!=next.title||old.artist!=next.artist||
+           old.playing!=next.playing||old.available!=next.available||old.duration!=next.duration||old.lyrics!=next.lyrics||
+           old.app!=next.app||old.positionKnown!=next.positionKnown||old.playbackRate!=next.playbackRate||
+           old.percentage!=next.percentage||(next.percentage&&old.position!=next.position)||
+           old.canSeek!=next.canSeek||old.canToggle!=next.canToggle||
+           old.canPrevious!=next.canPrevious||old.canNext!=next.canNext||
+           static_cast<std::uint64_t>(old.position)!=static_cast<std::uint64_t>(next.position)||
+           old.energy!=next.energy||old.spectrum!=next.spectrum)Paint();
+    }
     void UpdateExternalMedia(dynamic_island::Media media) {
         if(stopped)return;
         if(!media.available){
@@ -1065,14 +1160,18 @@ struct DynamicIslandSession::Impl {
             return;
         }
         external=true;
-        Expect(media);
-        const auto old=model.Playback();
-        model.Update(std::move(media));
-        const auto& next=model.Playback();
-        if(old.session!=next.session||old.id!=next.id||old.artwork!=next.artwork||old.title!=next.title||old.artist!=next.artist||
-           old.playing!=next.playing||old.available!=next.available||old.duration!=next.duration||old.lyrics!=next.lyrics||
-           static_cast<std::uint64_t>(old.position)!=static_cast<std::uint64_t>(next.position)||
-           old.energy!=next.energy||old.spectrum!=next.spectrum)Paint();
+        UpdatePlayback(std::move(media));
+    }
+    void RefreshExternalMedia() {
+        // Event messages and the one-second clock share this path. Never
+        // replace Lume's own track or wake an occluded island for media.
+        if(stopped||!prefs.enabled||refreshingMedia||window_layer::balancedIdle||
+           !analysisVisible.load(std::memory_order_relaxed)||
+           (model.Playback().available&&!external)||!options.externalMedia)return;
+        refreshingMedia=true;
+        struct Reset { bool& flag; ~Reset() { flag=false; } } reset{refreshingMedia};
+        if(auto media=options.externalMedia())UpdateExternalMedia(std::move(*media));
+        else if(external)UpdateExternalMedia({});
     }
     bool Commit(widget::Preferences next) {
         if(stopped)return false;
@@ -1095,24 +1194,23 @@ struct DynamicIslandSession::Impl {
         switch(action) {
         case Action::ExpansionChanged:RefreshWeather();Notify();return;
         case Action::Tick:{
+            if(tools->policy.days && Now()>=nextExpiryCheck){
+                nextExpiryCheck=Now()+60000;
+                if(tools->Expire())EachWindow([](auto& target){target.RefreshTools();});
+            }
             RefreshAnalysisVisibility();
             PollNotifications();
             const bool focusChanged=model.Tick(Now());
             if (window_layer::balancedIdle) return;
             RefreshScreens();
             if(focusChanged)Paint();
-            if(!analysisVisible.load(std::memory_order_relaxed))return;
-            // Lume Music has priority; otherwise follow the current Windows media
-            // session every second so position, track and state stay current.
-            if((model.Playback().available&&!external)||!options.externalMedia)return;
-            if(auto media=options.externalMedia()) UpdateExternalMedia(std::move(*media));
-            else if(external) UpdateExternalMedia({});
+            RefreshExternalMedia();
             return;
         }
         case Action::Settings:if(options.openSettings)options.openSettings();return;
         case Action::WeatherSettings:if(options.openWeatherSettings)options.openWeatherSettings();return;
         case Action::PerformanceSettings:if(options.openPerformanceSettings)options.openPerformanceSettings();return;
-        case Action::Close:{auto next=prefs;next.enabled=false;Commit(next);Notify();return;}
+        case Action::Close:{auto next=prefs;next.enabled=false;Commit(next);NotifySettings();return;}
         case Action::MaterialNone:case Action::MaterialLiquid:case Action::MaterialFrosted:case Action::MaterialAcrylic:{
             auto command=ui::PageCommand::IslandMaterialNone;
             auto material=IslandMaterial::None;
@@ -1124,15 +1222,23 @@ struct DynamicIslandSession::Impl {
             auto value=display;
             value.material=material;
             if(CommitDisplay(value))Paint();
-            Notify();return;
+            NotifySettings();return;
         }
-        case Action::Reset:{if(const auto reply=HandlePage(ui::PageCommand::IslandReset);reply&&options.notify)options.notify(*reply);return;}
+        case Action::Reset:{
+            const auto reply=HandlePage(ui::PageCommand::IslandReset);
+            if(reply&&options.notify)options.notify(*reply);
+            if(reply&&options.onSettingsChanged)options.onSettingsChanged();
+            return;
+        }
         case Action::Focus:case Action::CancelFocus:
             if(!prefs.enabled||!dynamic_island::HasExpandedWidget(ReleasedDisplay(display).expandedWidgets,dynamic_island::ExpandedWidget::Focus))return;
             if(action==Action::Focus)model.StartFocus(Now());else model.CancelFocus();Paint();Notify();return;
         default:{
             if(!prefs.enabled)return;
-            const bool toggle=action==Action::Toggle&&model.Playback().available;
+            const auto& track=model.Playback();
+            if((action==Action::Toggle&&!track.canToggle)||(action==Action::Previous&&!track.canPrevious)||
+               (action==Action::Next&&!track.canNext))return;
+            const bool toggle=action==Action::Toggle&&track.available;
             const bool play=toggle&&!model.Playback().playing;
             bool sharedExternalRequest=false;
             if(model.Playback().available&&!external&&options.control)options.control(action,model.Playback());
@@ -1145,7 +1251,7 @@ struct DynamicIslandSession::Impl {
                 }
             }
             else if(toggle&&options.externalSetPlaying)options.externalSetPlaying(play);
-            else if(options.externalControl)options.externalControl(action);
+            else if(options.externalControl)options.externalControl(action,track);
             if(toggle&&!sharedExternalRequest){
                 Expect(model.Playback(),play);
                 auto media=model.Playback();media.playing=play;model.Update(std::move(media));Paint();
@@ -1162,7 +1268,8 @@ struct DynamicIslandSession::Impl {
         if(number>=static_cast<int>(PageCommand::IslandExpandedLayoutFirst)&&number<=static_cast<int>(PageCommand::IslandExpandedLayoutLast)){
             auto value=display;
             if(!dynamic_island::DecodeExpandedLayout(static_cast<unsigned>(number-static_cast<int>(PageCommand::IslandExpandedLayoutFirst)),value.expandedWidgets))return {};
-            if(!std::all_of(value.expandedWidgets.begin(),value.expandedWidgets.end(),Released))return State(true,false);
+            if(!std::all_of(value.expandedWidgets.begin(),value.expandedWidgets.end(),
+                    [this](auto item){return Released(item);}))return State(true,false);
             const bool saved=CommitDisplay(value);
             if(saved){load=widget::LoadState::Loaded;
                 if(!dynamic_island::HasExpandedWidget(display.expandedWidgets,dynamic_island::ExpandedWidget::Focus))model.CancelFocus();
@@ -1215,8 +1322,9 @@ struct DynamicIslandSession::Impl {
             const auto readings=nlohmann::json::parse(window.CompactReadings());
             const auto value=nlohmann::json{{"version",1},{"type","dynamicIsland-preview"},{"mode",expanded?"expanded":"compact"},
                 {"shape",ShapeName(display.shape)},{"material",MaterialName(display.material)},{"size",SizeName(display.size)},
-                {"clockStyle",ClockStyleName(display.clockStyle)},
-                {"calendarStyle",CalendarStyleName(display.calendarStyle)},
+                {"clockStyle",IslandStyleId(display.clockStyle,IslandClockStyleIds)},
+                {"calendarStyle",IslandStyleId(display.calendarStyle,IslandCalendarStyleIds)},
+                {"musicStyle",IslandStyleId(display.musicStyle,IslandMusicStyleIds)},
                 {"animationSpeed",SpeedName(display.animationSpeed)},{"bounce",BounceName(display.bounce)},
                 {"width",image.empty()?0u:frame.width},{"height",image.empty()?0u:frame.height},{"image",image},
                 {"animating",foreground.animating&&!image.empty()},
@@ -1229,9 +1337,13 @@ struct DynamicIslandSession::Impl {
         case PageCommand::IslandDisable:next.enabled=false;break;
         case PageCommand::IslandLock:case PageCommand::IslandUnlock:next.locked=true;break;
         case PageCommand::IslandReset:{
-            const IslandDisplay defaults;
+            const auto& defaults=options.displayDefaults;
             auto value=display;
             value.size=defaults.size;
+            value.expandedSize=defaults.expandedSize;
+            value.scalePercent=defaults.scalePercent;
+            value.topOffsetDip=defaults.topOffsetDip;
+            value.lightOutline=defaults.lightOutline;
             value.material=defaults.material;
             value.hideFullscreen=defaults.hideFullscreen;
             value.topmost=defaults.topmost;
@@ -1321,8 +1433,12 @@ struct DynamicIslandSession::Impl {
             case PageCommand::IslandCountdownStandard:value.countdownStyle=IslandCountdownStyle::Standard;break;
             case PageCommand::IslandCountdownViolet:value.countdownStyle=IslandCountdownStyle::Violet;break;
             case PageCommand::IslandResetAppearance:{
-                const IslandDisplay defaults;
+                const auto& defaults=options.displayDefaults;
                 value.size=defaults.size;
+                value.expandedSize=defaults.expandedSize;
+                value.scalePercent=defaults.scalePercent;
+                value.topOffsetDip=defaults.topOffsetDip;
+                value.lightOutline=defaults.lightOutline;
                 value.material=defaults.material;
                 break;
             }
@@ -1350,6 +1466,33 @@ DynamicIslandSession::DynamicIslandSession(HINSTANCE instance,DynamicIslandSessi
     : impl_(std::make_unique<Impl>(instance,std::move(options),files)) {}
 DynamicIslandSession::~DynamicIslandSession()=default;
 bool DynamicIslandSession::Restore(){const bool ok=impl_->Restore();if(!ok&&!impl_->stopped)impl_->error="runtime";return ok;}
+bool DynamicIslandSession::SetEnabled(bool enabled) {
+    auto next = impl_->prefs;
+    next.enabled = enabled;
+    return impl_->Commit(next);
+}
+const IslandDisplay& DynamicIslandSession::Display()const{return impl_->display;}
+IslandDisplay DynamicIslandSession::PreviewDisplay()const{return impl_->ReleasedDisplay(impl_->display);}
+IslandPreviewFrame DynamicIslandSession::Preview(bool expanded){
+    if(impl_->stopped||!impl_->prefs.enabled)return {};
+    auto display=PreviewDisplay();
+    if(!impl_->options.compactWidgetsEnabled&&!expanded&&
+       display.leftWidget==dynamic_island::CompactWidget::None&&
+       display.rightWidget==dynamic_island::CompactWidget::None)display.material=IslandMaterial::None;
+    return impl_->window.Preview(display,expanded,0,IslandPreviewMode::Snapshot);
+}
+IslandPreviewFrame DynamicIslandSession::PreviewCompactWidget(dynamic_island::CompactWidget widget){
+    if(impl_->stopped||!impl_->prefs.enabled||!impl_->options.compactWidgetsEnabled||
+       !dynamic_island::SelectableCompactWidget(widget))return {};
+    auto display=PreviewDisplay();
+    display.leftWidget=widget;display.rightWidget=dynamic_island::CompactWidget::None;
+    display.material=IslandMaterial::None;display.shape=IslandShape::Capsule;
+    return impl_->window.Preview(display,false,0,IslandPreviewMode::Snapshot);
+}
+const std::vector<IslandMonitor>& DynamicIslandSession::Monitors()const{return impl_->screens;}
+void DynamicIslandSession::RefreshScreens(){if(!impl_->stopped)impl_->RefreshScreens();}
+bool DynamicIslandSession::RefreshStyles(){return !impl_->stopped&&impl_->Runtime(impl_->prefs);}
+bool DynamicIslandSession::SetDisplay(const IslandDisplay& value){return impl_->SetDisplay(value);}
 void DynamicIslandSession::SetMaterialSelectionHandler(MaterialSelectionHandler handler){impl_->materialSelection=std::move(handler);}
 void DynamicIslandSession::Open(){impl_->Open();}
 std::optional<std::wstring> DynamicIslandSession::HandlePage(ui::PageCommand command){return impl_->HandlePage(command);}
@@ -1357,6 +1500,31 @@ std::optional<std::wstring> DynamicIslandSession::HandleNotifications(std::wstri
     return impl_->HandleNotifications(message);
 }
 std::optional<std::wstring> DynamicIslandSession::HandleTools(std::wstring_view message){return impl_->HandleTools(message);}
+IslandFeatureState DynamicIslandSession::Features() const {
+    IslandFeatureState state;
+    const auto& s = *impl_;
+    state.notices = s.notificationPreferences.Snapshot();
+    state.tools = s.toolsPreferences.Snapshot();
+    state.noticeLoadFailed = s.notificationPreferences.LoadFailed();
+    state.toolsLoadFailed = s.toolsPreferences.Error() == "load";
+    state.qq = s.lastReceiverState.qq;
+    state.wechat = s.lastReceiverState.wechat;
+    state.stashCount = s.tools->files.size();
+    state.historyCount = s.tools->history.size();
+    return state;
+}
+bool DynamicIslandSession::SaveNotifications(const IslandNotificationSettings& next) {
+    if (impl_->stopped || !impl_->notificationPreferences.Save(next)) return false;
+    impl_->SyncWeatherConsumer(impl_->prefs.enabled);
+    impl_->SyncNotifications(impl_->prefs.enabled,true);
+    return true;
+}
+bool DynamicIslandSession::SaveTools(const IslandToolsSettings& next) { return impl_->SaveTools(next); }
+void DynamicIslandSession::ClearClipboardHistory() {
+    if (impl_->stopped) return;
+    impl_->tools->ClearHistory();
+    impl_->EachWindow([](auto& target){target.RefreshTools();});
+}
 void DynamicIslandSession::SetToolsVisible(bool visible){impl_->SetToolsVisible(visible);}
 std::wstring DynamicIslandSession::NotificationsState()const{return impl_->NotificationsState();}
 void DynamicIslandSession::PollNotifications(){impl_->PollNotifications();}
@@ -1366,15 +1534,15 @@ void DynamicIslandSession::Update(dynamic_island::Media media){
     // Keep a Windows media session on screen while Lume has nothing to play.
     if(!media.available&&impl_->external)return;
     if(media.available)impl_->external=false;
-    impl_->Expect(media);
-    const auto old=impl_->model.Playback();impl_->model.Update(std::move(media));
-    const auto& next=impl_->model.Playback();
-    if(old.session!=next.session||old.id!=next.id||old.artwork!=next.artwork||old.title!=next.title||old.artist!=next.artist||
-       old.playing!=next.playing||old.available!=next.available||old.duration!=next.duration||old.lyrics!=next.lyrics||
-       static_cast<std::uint64_t>(old.position)!=static_cast<std::uint64_t>(next.position)||
-       old.energy!=next.energy||old.spectrum!=next.spectrum)impl_->Paint();
+    media.canSeek=false;
+    impl_->UpdatePlayback(std::move(media));
 }
 void DynamicIslandSession::UpdateExternal(dynamic_island::Media media){impl_->UpdateExternalMedia(std::move(media));}
+void DynamicIslandSession::RefreshExternalMedia(){
+    if(impl_->stopped||!impl_->prefs.enabled)return;
+    impl_->RefreshAnalysisVisibility();
+    impl_->RefreshExternalMedia();
+}
 void DynamicIslandSession::SetEnglish(bool english){
     const bool changed=impl_->english!=english;
     impl_->english=english;
@@ -1405,12 +1573,19 @@ void DynamicIslandSession::RecordPomodoroReminder(pomodoro::Phase phase) {
 bool DynamicIslandSession::UpdateRemindersEnabled() const {
     return !impl_->stopped && impl_->notificationsEnabled && impl_->notificationPreferences.Snapshot().updateEnabled;
 }
+bool DynamicIslandSession::SetUpdateRemindersEnabled(bool enabled) {
+    if (impl_->stopped || !impl_->notificationsEnabled) return false;
+    if (UpdateRemindersEnabled() == enabled) return true;
+    if (!impl_->notificationPreferences.SetUpdateEnabled(enabled)) return false;
+    impl_->SyncNotifications(impl_->prefs.enabled, true);
+    return true;
+}
 bool DynamicIslandSession::ShowUpdateNotice(const std::string& version) {
     if (!UpdateRemindersEnabled() || version.empty() || version.size() > 80 || impl_->NotificationContext().locked) return false;
     const auto displayVersion = lume::text::Wide(version);
     if (displayVersion.empty()) return false;
     IslandNotification notice{"update-" + version,
-        impl_->english ? L"LumeDesktop update available" : L"LumeDesktop 有新版本",
+        impl_->english ? L"Lume update available" : L"Lume 有新版本",
         impl_->english ? L"Version " + displayVersion + L" · Click for details" : L"版本 " + displayVersion + L" · 点击查看更新",
         impl_->options.openUpdateSettings, "update", "lume-update"};
     // The scheduling ledger counts only a popup actually shown. If the island

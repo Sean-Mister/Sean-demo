@@ -114,8 +114,44 @@ public:
             if (profileHttpStatus != 200) return {profileHttpStatus.load(), "{}", "application/json"};
             Json profile{{"owner", "fixture-org"}, {"name", "fixture-name"},
                 {"id", wrongAccount ? "other-user" : (accountId.empty() ? subject : accountId)}, {"displayName", displayName}, {"email", email}, {"avatar", avatarUrl},
-                {"properties", {{"lume_vip", "true"}, {"lume_vip_expires_at", "2099-01-01T00:00:00.000Z"}}}};
+                {"tag", "vip"}, {"tags", {"vip"}},
+                {"properties", {{"lume_vip", profileVip ? "true" : "false"}, {"lume_vip_expires_at", "2099-01-01T00:00:00.000Z"}}}};
             return Reply({{"status", "ok"}, {"data", profile}});
+        }
+        case Target::MembershipCheckout: {
+            ++checkoutRequests;
+            const auto payload = StrictJson(request.body);
+            const bool replacing = payload.contains("replacePaymentId");
+            if (request.bearer != "fixture-access" || payload.size() != (replacing ? 2u : 1u) || !payload.contains("planId") ||
+                (replacing && payload["replacePaymentId"] != membershipId))
+                return {403, "{}", "application/json"};
+            const auto status = checkoutHttp.load();
+            if (status != 409 && status != 200) return {status, "{}", "application/json"};
+            if (status == 200 && !alreadyPaid) {
+                membershipPlan = payload["planId"].get<std::string>();
+                if (replacing) membershipId = "payment_lume_replaced_" + std::to_string(checkoutRequests.load());
+            }
+            const auto fen = MembershipAmountFen(membershipPlan);
+            Json data{{"planId", membershipPlan}, {"amount", fen / 100}, {"amountFen", badMembershipAmount ? fen + 1 : fen},
+                {"currency", "CNY"}, {"paymentId", membershipId}, {"orderId", "order_lume_fixture"},
+                {"state", alreadyPaid ? "Paid" : "Created"}};
+            if (status == 409) return {409, Json{{"status", "error"}, {"data", data}}.dump(), "application/json"};
+            if (!alreadyPaid) data["codeUrl"] = replacing ? "weixin://wxpay/bizpayurl?pr=next" : "weixin://wxpay/bizpayurl?pr=fixture";
+            return Reply({{"status", "ok"}, {"data", data}});
+        }
+        case Target::MembershipStatus: {
+            ++checkoutStatusRequests;
+            while (holdStatus && !cancel.Cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            cancel.Check();
+            if (membershipStatusHttp != 200) return {membershipStatusHttp.load(), "{}", "application/json"};
+            if (request.bearer != "fixture-access" || request.url.find("?paymentId=" + membershipId) == std::string::npos)
+                return {403, "{}", "application/json"};
+            const auto fen = MembershipAmountFen(membershipPlan);
+            const auto state = membershipState.load();
+            Json data{{"planId", membershipPlan}, {"amount", fen / 100}, {"amountFen", fen}, {"currency", "CNY"},
+                {"paymentId", wrongMembershipPayment ? "payment_lume_different" : membershipId},
+                {"state", state == 1 ? "Paid" : state == 2 ? "Timeout" : "Created"}, {"vip", state == 1}};
+            return Reply({{"status", "ok"}, {"data", data}});
         }
         case Target::ProfileWrite: {
             ++profileWrites;
@@ -130,6 +166,9 @@ public:
                 {"avatarUrl", "https://static.lumedesktop.com/lume-avatars/u/x.png"}});
         case Target::AvatarPut: return {avatarPutStatus.load(), "", ""};
         case Target::AvatarGet: {
+            ++avatarReads;
+            while (holdAvatar && !cancel.Cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            cancel.Check();
             auto bytes = Png(); return {200, std::string(bytes.begin(), bytes.end()), "image/png"};
         }
         default: throw Failure(Error::InvalidTarget);
@@ -143,7 +182,11 @@ public:
     std::atomic<int> tokenRequests{0};
     std::atomic<int> rejectedRefreshReuses{0};
     std::atomic<int> deviceChecks{0}, profileReads{0}, profileWrites{0};
+    std::atomic<int> checkoutRequests{0}, checkoutStatusRequests{0}, membershipState{0};
     std::atomic<unsigned> avatarPutStatus{200}, jwksStatus{200};
+    std::atomic<unsigned> membershipStatusHttp{200}, checkoutHttp{200}, avatarReads{0};
+    std::atomic<bool> alreadyPaid{false}, holdStatus{false}, holdAvatar{false};
+    std::atomic<bool> profileVip{true}, badMembershipAmount{false}, wrongMembershipPayment{false};
     std::atomic<unsigned> tokenHttpStatus{200}, userinfoHttpStatus{200}, deviceHttpStatus{200}, profileHttpStatus{200};
     std::atomic<bool> rejectDeviceOnce{false}, rejectProfileOnce{false};
     std::atomic<bool> hold{false}, ignoreCancellation{false}, invalidGrant{false}, wrongSubject{false},
@@ -154,6 +197,7 @@ public:
     std::int64_t now = 1000;
     std::string nonce = "fixture-nonce", displayName = "Fixture User", avatarUrl, email;
     std::string subject = "fixture-user", accountId;
+    std::string membershipPlan, membershipId = "payment_lume_fixture";
     unsigned refreshRotation = 0;
     std::string currentRefresh;
 };

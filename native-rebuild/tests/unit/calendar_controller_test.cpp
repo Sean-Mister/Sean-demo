@@ -75,7 +75,8 @@ void InvalidHasNoSideEffects() {
     CalendarController controller({},runtime,[&](const Preferences&) { ++saves; return true; });
     const std::vector<Action> invalid = {
         {static_cast<ActionType>(999)}, {ActionType::Enable,2}, {ActionType::Lock,-1},
-        {ActionType::SelectTheme,-1}, {ActionType::SelectTheme,static_cast<int>(kThemeCount)}, {ActionType::Material,-1}, {ActionType::Material,3}, {ActionType::BoardView,4},
+        {ActionType::SelectTheme,-1}, {ActionType::SelectTheme,static_cast<int>(kThemeCount)}, {ActionType::Material,-1}, {ActionType::Material,5}, {ActionType::BoardView,4},
+        {ActionType::PanelColor,-1,255}, {ActionType::PanelColor,0,256},
         {ActionType::TextColor,-1,255}, {ActionType::TextColor,0,256},
         {ActionType::HighlightColor,0x1000000,255}, {ActionType::HighlightColor,0,-1},
         {ActionType::Bounds,32768,0,820,500}, {ActionType::Bounds,0,-32769,820,500},
@@ -84,6 +85,11 @@ void InvalidHasNoSideEffects() {
     for (const auto action : invalid)
         Expect(!controller.Handle(action) && controller.Error() == ControllerError::Invalid &&
             runtime.applied.empty() && saves == 0, "invalid action never reaches runtime or save");
+    for (const auto material : {Material::None,Material::Acrylic,Material::Solid})
+        Expect(controller.Handle({ActionType::Material,static_cast<int>(material)}) &&
+            controller.Snapshot().MaterialChoice() == material, "calendar accepts each non-glass material");
+    saves = 0;
+    runtime.applied.clear();
     Preferences bad; bad.theme = static_cast<Theme>(kThemeCount);
     CalendarController broken(bad,runtime,[&](const Preferences&) { ++saves; return true; });
     Expect(!broken.Restore() && broken.Error() == ControllerError::Invalid && !broken.Snapshot().Active(), "invalid initial state preserved for diagnostics");

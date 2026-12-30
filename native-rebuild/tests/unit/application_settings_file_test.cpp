@@ -1,4 +1,5 @@
 #include "platform/windows/application_settings/application_settings_ports.h"
+#include "platform/windows/application_settings/startup_task.h"
 #include <windows.h>
 #include <cstdlib>
 #include <filesystem>
@@ -72,6 +73,54 @@ public:
         userDisabled = false; removed = 0;
         Require(port->Write({}) && port->Read(actual) && !actual.exists, "生产适配器删除本实例入口");
         Require(removed >= 1, "关闭开机启动时移除登录计划任务");
+        wchar_t username[257]{};
+        DWORD usernameLength = static_cast<DWORD>(std::size(username));
+        Require(GetUserNameW(username, &usernameLength), "获取当前测试用户");
+        Require(StartupTaskName() == L"Lume Startup (" + std::wstring(username) + L")" &&
+                StartupTaskName(L"Lumedesktop") == L"Lumedesktop Startup (" +
+                    std::wstring(username) + L")",
+                "计划任务名称按产品隔离，默认仍使用 Lume");
+        const auto originalEntry = EnabledStartupEntry(L"\"C:\\Original\\LumeShell.exe\" --tray-only");
+        seed(L"Lume", originalEntry);
+        constexpr auto approvedPath =
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+        RegistryKey approved;
+        Require(RegCreateKeyExW(isolated_.value, approvedPath, 0, nullptr, REG_OPTION_VOLATILE,
+                    KEY_ALL_ACCESS | KEY_WOW64_64KEY, nullptr, &approved.value, nullptr) == ERROR_SUCCESS,
+                "夹具只在隔离根下创建 StartupApproved");
+        BYTE approvedLume[16]{2}, disabledLumedesktop[16]{3};
+        Require(RegSetValueExW(approved.value, L"Lume", 0, REG_BINARY, approvedLume,
+                    sizeof(approvedLume)) == ERROR_SUCCESS &&
+                RegSetValueExW(approved.value, L"Lumedesktop", 0, REG_BINARY, disabledLumedesktop,
+                    sizeof(disabledLumedesktop)) == ERROR_SUCCESS &&
+                !RunEntryDisabledByUser() && RunEntryDisabledByUser(L"Lumedesktop"),
+                "Task Manager 自启开关分别按原版和 Lumedesktop 注册值读取");
+        const auto remakePort = CreateApplicationStartupRegistration(
+            false, hooks, L"Lumedesktop", L"Lumedesktop");
+        Require(remakePort->Read(actual) && !actual.exists && remakePort->Write(enabled) &&
+                remakePort->Read(actual) && SameStartupEntry(actual, enabled),
+                "Lumedesktop 适配器只读取和写入独立 Run 值");
+        DWORD originalType = 0, originalSize = static_cast<DWORD>(originalEntry.bytes.size());
+        std::vector<std::uint8_t> originalBytes(originalSize);
+        Require(RegQueryValueExW(run.value, L"Lume", nullptr, &originalType,
+                    originalBytes.data(), &originalSize) == ERROR_SUCCESS &&
+                originalType == originalEntry.type && originalSize == originalEntry.bytes.size() &&
+                originalBytes == originalEntry.bytes,
+                "Lumedesktop 自启动不会覆盖原版 Lume 注册项");
+        userDisabled = true;
+        removed = 0;
+        Require(remakePort->Read(actual) && removed == 1 &&
+                RegQueryValueExW(run.value, L"Lume", nullptr, &originalType,
+                    originalBytes.data(), &originalSize) == ERROR_SUCCESS &&
+                originalType == originalEntry.type && originalBytes == originalEntry.bytes,
+                "Lumedesktop 自启状态读取不影响原版注册值");
+        userDisabled = false;
+        Require(remakePort->Write({}) && remakePort->Read(actual) && !actual.exists &&
+                RegQueryValueExW(run.value, L"Lume", nullptr, &originalType,
+                    originalBytes.data(), &originalSize) == ERROR_SUCCESS &&
+                originalType == originalEntry.type && originalBytes == originalEntry.bytes,
+                "关闭 Lumedesktop 自启动只删除 Lumedesktop 注册项");
+        RegDeleteValueW(run.value, L"Lume");
         const auto legacy = EnabledStartupEntry(L"\"" + executable.substr(0, executable.find_last_of(L"\\/") + 1) +
                                                  L"lume.exe\" -tray-only");
         seed(L"Lume", legacy);

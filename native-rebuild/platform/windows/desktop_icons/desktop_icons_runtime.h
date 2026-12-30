@@ -25,7 +25,8 @@ struct DesktopIconsCallbacks {
 class DesktopIconsRuntime final {
 public:
     using Discover = std::function<std::vector<DesktopIconsTarget>()>;
-    explicit DesktopIconsRuntime(Discover discover = FindDesktopIconsTargets);
+    using Observe = std::function<desktop_icons::Observation(const DesktopIconsTarget&)>;
+    explicit DesktopIconsRuntime(Discover discover = FindDesktopIconsTargets, Observe observe = ObserveDesktopIcons);
     ~DesktopIconsRuntime();
     DesktopIconsRuntime(const DesktopIconsRuntime&) = delete;
     DesktopIconsRuntime& operator=(const DesktopIconsRuntime&) = delete;

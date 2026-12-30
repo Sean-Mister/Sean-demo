@@ -49,15 +49,15 @@ void SearchGlyph(WidgetCanvas& canvas,WidgetRect r,float opacity){
         canvas.Rounded({x+end*scale-stroke/2,y+end*scale-stroke/2,stroke,stroke},stroke/2,0xffffff,.88f*opacity);
 }
 void Name(WidgetCanvas& canvas,const std::wstring& text,WidgetRect r,float size,WidgetTextAlign align,
-          bool centerVertically,WidgetTextWeight weight=WidgetTextWeight::Normal){
+          bool centerVertically,WidgetTextWeight weight=WidgetTextWeight::Normal,unsigned color=0xffffff){
     if(r.width<=0||r.height<=0)return;
     if(centerVertically&&canvas.MeasureText(text,size,weight)<=r.width){
-        canvas.Text(text,r,size,0xffffff,1,weight,align);
+        canvas.Text(text,r,size,color,1,weight,align);
         return;
     }
     const float textHeight=canvas.MeasureWrappedText(text,r.width,size,weight,align);
     if(centerVertically)r.y+=std::max(0.f,(r.height-textHeight)/2);
-    canvas.WrappedText(text,r,size,0xffffff,1,weight,align,textHeight>r.height);
+    canvas.WrappedText(text,r,size,color,1,weight,align,textHeight>r.height);
 }
 constexpr float HeaderNameHeight=38.f;
 constexpr float GridNameHeight=46.f;
@@ -180,7 +180,13 @@ OrganizerLayout LayoutOrganizer(float width,float height,const organizer::Collec
         const float x=gridLeft+static_cast<float>(i%columns)*(cellWidth+gap);
         const float y=top+static_cast<float>(i/columns)*(cellHeight+gap)-scroll;
         const WidgetRect cell{x,y,cellWidth,cellHeight};
-        result.cells.push_back({indices[i],cell});
+        const WidgetRect label=list?
+            WidgetRect{x+21+24*iconScale,y+1,std::max(0.f,cellWidth-38-24*iconScale),cellHeight-2}:
+            collection.showNames?
+                WidgetRect{x+3,y+GridNameTop(iconScale),cellWidth-6,
+                    std::min(GridNameHeight,cellHeight-GridNameTop(iconScale))}:
+                WidgetRect{x,y+std::max(0.f,cellHeight-20),cellWidth,20};
+        result.cells.push_back({indices[i],cell,label});
     }
     return result;
 }
@@ -217,7 +223,7 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
                 else if(active||hot)canvas.Rounded(r,9,0xffffff,active?.16f:.08f);
                 if(lifted||(view.dropTab&&*view.dropTab==i))
                     Outline(canvas,{r.x+.5f,r.y+.5f,r.width-1,r.height-1},8.5f,lifted?.95f:.8f,lifted?1.6f:1.2f);
-                Name(canvas,view.tabs[i],{r.x+10,r.y,r.width-20,r.height},13,WidgetTextAlign::Center,true);
+                Name(canvas,view.tabs[i],{r.x+10,r.y,r.width-20,r.height},13,WidgetTextAlign::Center,true,WidgetTextWeight::Normal,collection.textColor);
             }
             if(view.tabInsert){
                 // Insertion bar between tabs where the lifted tab will land.
@@ -232,7 +238,7 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
         auto title=layout.title;title.x+=4;title.width-=8;
         if(!view.titleEditing){
             const auto weight=layout.collapsed||width<200?WidgetTextWeight::Normal:WidgetTextWeight::Semibold;
-            Name(canvas,OrganizerWide(collection.title),title,14,WidgetTextAlign::Left,true,weight);
+            Name(canvas,OrganizerWide(collection.title),title,14,WidgetTextAlign::Left,true,weight,collection.textColor);
         }
     }
     if(layout.collapsed||width>=200){
@@ -249,24 +255,28 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
     if(layout.collapsed)return;
     SearchGlyph(canvas,layout.search,view.unfold);
     if(view.searchOpen){
+        if(view.searchEditing){
+            const auto r=layout.searchInput;
+            Outline(canvas,{r.x-5.5f,r.y-1.5f,r.width+11,r.height+3},(r.height+3)/2,.75f,1,0xa9d8ff);
+        }
         if(!view.searchEditing){
-            if(view.query.empty())canvas.Text(L"搜索名称或关键词",layout.searchInput,12,0xffffff,.6f,false,WidgetTextAlign::Center);
-            else canvas.Text(OrganizerWide(view.query),layout.searchInput,12,0xffffff,1,false,WidgetTextAlign::Center);
+            if(view.query.empty())canvas.Text(L"搜索名称或关键词",layout.searchInput,12,collection.textColor,.6f,false,WidgetTextAlign::Left);
+            else canvas.Text(OrganizerWide(view.query),layout.searchInput,12,collection.textColor,1,false,WidgetTextAlign::Left);
         }
     }
     if(layout.cells.empty()&&!layout.collapsed){
-        if(view.filtered)canvas.Text(L"没有找到匹配的项目",{29,layout.viewport.y+30,width-58,16},12,0xffffff,.7f,false,WidgetTextAlign::Center);
+        if(view.filtered)canvas.Text(L"没有找到匹配的项目",{29,layout.viewport.y+30,width-58,16},12,collection.textColor,.7f,false,WidgetTextAlign::Center);
         else{
             const float center=(height+20)/2;
             Outline(canvas,{width/2-16,center-43.5f,32,32},10,.5f,1.3f);
             canvas.Line(width/2-7,center-27.5f,width/2+7,center-27.5f,0xffffff,.5f,1.3f);
             canvas.Line(width/2,center-34.5f,width/2,center-20.5f,0xffffff,.5f,1.3f);
             if(IsAutomaticNewEntriesCollection(collection)){
-                canvas.Text(L"自动收纳桌面新项目",{24,center+8.5f,width-48,19},14,0xffffff,.83f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
-                canvas.Text(L"开启“自动收纳新图标”后，新出现的桌面项目会自动收集到这里",{24,center+36.5f,width-48,15},11,0xffffff,.5f,false,WidgetTextAlign::Center);
+                canvas.Text(L"自动收纳桌面新项目",{24,center+8.5f,width-48,19},14,collection.textColor,.83f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                canvas.Text(L"开启“自动收纳新图标”后，新出现的桌面项目会自动收集到这里",{24,center+36.5f,width-48,15},11,collection.textColor,.5f,false,WidgetTextAlign::Center);
             }else{
-                canvas.Text(L"把图标放进来",{24,center+8.5f,width-48,19},14,0xffffff,.83f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
-                canvas.Text(L"拖入快捷方式、文件或文件夹",{24,center+36.5f,width-48,15},11,0xffffff,.5f,false,WidgetTextAlign::Center);
+                canvas.Text(L"把图标放进来",{24,center+8.5f,width-48,19},14,collection.textColor,.83f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                canvas.Text(L"拖入快捷方式、文件或文件夹",{24,center+36.5f,width-48,15},11,collection.textColor,.5f,false,WidgetTextAlign::Center);
             }
         }
     }
@@ -313,11 +323,13 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
         }
         if(!canvas.ImageBitmap(image?image(item):nullptr,icon))Fallback(canvas,icon,item.kind);
         if(layout.collapsed||!showName||!collection.showNames)return;
-        if(list)
-            Name(canvas,OrganizerWide(item.name),{r.x+21+24*iconScale,r.y+1,r.width-38-24*iconScale,r.height-2},
-                14,WidgetTextAlign::Left,true);
-        else Name(canvas,OrganizerWide(item.name),{r.x+3,r.y+GridNameTop(iconScale),r.width-6,
-                std::min(GridNameHeight,r.height-GridNameTop(iconScale))},11,WidgetTextAlign::Center,false);
+        if(!view.itemEditing||!view.selected||*view.selected!=index){
+            if(list)
+                Name(canvas,OrganizerWide(item.name),{r.x+21+24*iconScale,r.y+1,r.width-38-24*iconScale,r.height-2},
+                    14,WidgetTextAlign::Left,true,WidgetTextWeight::Normal,collection.textColor);
+            else Name(canvas,OrganizerWide(item.name),{r.x+3,r.y+GridNameTop(iconScale),r.width-6,
+                    std::min(GridNameHeight,r.height-GridNameTop(iconScale))},11,WidgetTextAlign::Center,false,WidgetTextWeight::Normal,collection.textColor);
+        }
     };
     if(motion){
         const auto primary=std::find_if(motion->cells.rbegin(),motion->cells.rend(),[](const auto& cell){return cell.floating;});

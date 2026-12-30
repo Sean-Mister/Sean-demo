@@ -14,6 +14,8 @@
 #include <string>
 
 namespace lume::shell {
+enum class DockSettingsSection { Appearance, Animation };
+
 struct NowPlaying {
     std::string app;  // AppUserModelID of the playing program (often its exe name)
     std::shared_ptr<const platform::windows::WidgetBitmap> cover;
@@ -29,6 +31,12 @@ struct DockSessionOptions {
     std::function<bool(HWND, POINT, const std::wstring&, platform::windows::DockShellMenuOptions, HWND, UINT_PTR)> shellContextMenu;
     std::function<UINT(UINT, INPUT*, int)> sendStartInput;
     std::function<void(POINT)> openNotificationAreaForTest;
+    // The remake keeps the user's selected summon mode across restarts.
+    bool preserveEdgeSummon = false;
+    std::function<void()> beforeNotificationArea;
+    bool defaultAnimation = false;
+    bool deferAnimationStartup = false;
+    std::function<void(DockSettingsSection, HWND, POINT)> openSectionSettings;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.
@@ -40,16 +48,28 @@ public:
                 settings::IFileStore* files = nullptr);
     ~DockSession();
     bool Restore();
+    bool Apply(const dock::Preferences&);
+    bool ResetAppearance();
+    void SetSummonCapturing(bool capturing);
+    bool SummonHotkeyRegistered() const;
+    const std::string& Error() const;
+    const std::vector<platform::windows::DisplayMonitor>& Monitors() const;
     void SetMaterialSelectionHandler(MaterialSelectionHandler);
+    bool RemapItemPaths(const std::string& from, const std::string& to);
+    bool AddPath(const std::string& path, bool launchpad);
+    void SetItemRenamedHandler(std::function<bool(const std::string&, const std::string&)>);
     std::optional<std::wstring> HandlePage(ui::PageCommand);
     std::wstring State() const;
     bool Running() const;
     HWND Handle() const;
     // Re-reads running programs and the manager state (Lume's dot).
     void Refresh();
+    void RefreshLanguage();
     void SetGameIdle(bool idle);
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();
+    // The start menu belongs to its own display, even with a single-screen Dock.
+    bool OpenLaunchpad(HMONITOR monitor);
     const dock::Preferences& Snapshot() const;
     void Shutdown();
 private:

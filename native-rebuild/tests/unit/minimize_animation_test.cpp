@@ -34,7 +34,7 @@ struct Files final : lume::settings::IFileStore {
 }
 int main() {
     Preferences p;
-    Check(!p.enabled && p.durationMs == 450 && p.restore && p.launch &&
+    Check(p.enabled && p.durationMs == 450 && p.restore && p.launch &&
           !p.multiMonitor && p.unhideTaskbar && p.unhideDurationMs == 450 &&
           p.engine == Engine::Modern, "defaults (the open animation is on)");
     auto bad = p; bad.durationMs = 49; Check(!Valid(bad), "reject short animation");
@@ -83,7 +83,7 @@ int main() {
     Check(store.Save("p",p) && store.Load("p").value == p && files.Exists("p.bak"),
           "save backs up original");
     files.data["p"] = "broken";
-    Check(store.Load("p").state == LoadState::Recovered && !store.Load("p").value.enabled,
+    Check(store.Load("p").state == LoadState::Recovered && store.Load("p").value.enabled,
           "corrupt primary recovers backup");
     Check(store.Save("p",p) && files.data["p.corrupt"] == "broken", "corrupt settings quarantined");
     auto next = p; next.durationMs = 1200; files.fail = "p";

@@ -7,13 +7,16 @@
 #include "core/ui/page_bridge.h"
 #include "core/widget/widget_preferences.h"
 #include "apps/shell/island_reminder_scheduler.h"
+#include "apps/shell/island_tools_preferences.h"
 #include "platform/windows/dynamic_island/island_window.h"
 #include <windows.h>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lume::shell {
 struct IslandCountdownSettings {
@@ -29,6 +32,14 @@ struct IslandCountdownSettings {
     unsigned solidAlpha = 255;
     bool countUp = false;
 };
+// The settings page never receives clipboard contents.
+struct IslandFeatureState {
+    IslandNotificationSettings notices;
+    IslandToolsSettings tools;
+    bool noticeLoadFailed = false, toolsLoadFailed = false;
+    std::string qq, wechat;
+    std::size_t stashCount = 0, historyCount = 0;
+};
 struct DynamicIslandSessionOptions {
     std::string preferencesPath;
     bool remoteMessagesEnabled = false;
@@ -36,7 +47,7 @@ struct DynamicIslandSessionOptions {
     std::function<void(const std::wstring&)> notify;
     std::function<void(dynamic_island::Action, const dynamic_island::Media&)> control;
     std::function<std::optional<dynamic_island::Media>()> externalMedia;
-    std::function<void(dynamic_island::Action)> externalControl;
+    std::function<void(dynamic_island::Action, const dynamic_island::Media&)> externalControl;
     std::function<std::optional<dynamic_island::Media>(const dynamic_island::Media&, bool)> externalRequestPlaying;
     // Legacy injection hook retained for isolated callers that do not provide
     // the shared, track-bound request path.
@@ -71,13 +82,42 @@ struct DynamicIslandSessionOptions {
     std::function<void(bool)> reminderVoice;
     std::function<float()> reminderVoiceLevel;
     std::function<std::optional<unsigned>()> reminderVoicePosition;
+    // A host may supply its own first-run settings without changing other editions.
+    platform::windows::IslandDisplay displayDefaults;
+    IslandNotificationSettings notificationDefaults;
+    IslandToolsSettings toolsDefaults;
+    // Native hosts consume the typed display snapshot, not serialized playback state.
+    std::function<void()> onSettingsChanged;
+    std::function<void()> onFeaturesChanged;
+    // A host may expose a subset of released widgets. Filter only the live
+    // layout, leaving hidden selections intact in the stored preferences.
+    std::optional<std::vector<dynamic_island::ExpandedWidget>> availableWidgets;
+    // Opt in to the native host's compact readouts. Other hosts retain their
+    // existing runtime filter and may keep legacy selections in storage.
+    bool compactWidgetsEnabled = false;
+    platform::windows::IslandWindow::Seek externalSeek;
+    // Apply host-specific style availability to windows, previews and data
+    // consumers, without replacing the user's saved choices.
+    std::function<void(platform::windows::IslandDisplay&)> projectStyles;
 };
 
 class DynamicIslandSession final {
 public:
+    static constexpr std::array ReleasedWidgets{
+        dynamic_island::ExpandedWidget::Music, dynamic_island::ExpandedWidget::CalendarWeather,
+        dynamic_island::ExpandedWidget::Todos, dynamic_island::ExpandedWidget::Clock,
+        dynamic_island::ExpandedWidget::System, dynamic_island::ExpandedWidget::Countdown};
+    static constexpr widget::Limits Limits{260,48,220,44,560,220};
     DynamicIslandSession(HINSTANCE, DynamicIslandSessionOptions, settings::IFileStore* = nullptr);
     ~DynamicIslandSession();
     bool Restore();
+    bool SetEnabled(bool);
+    const platform::windows::IslandDisplay& Display() const;
+    const std::vector<platform::windows::IslandMonitor>& Monitors() const;
+    void RefreshScreens();
+    bool RefreshStyles();
+    // UI thread: apply to the live windows, then persist or roll back.
+    bool SetDisplay(const platform::windows::IslandDisplay&);
     void SetMaterialSelectionHandler(MaterialSelectionHandler);
     void Open();
     std::optional<std::wstring> HandlePage(ui::PageCommand);
@@ -85,19 +125,29 @@ public:
     std::wstring NotificationsState() const;
     void PollNotifications();
     bool UpdateRemindersEnabled() const;
+    bool SetUpdateRemindersEnabled(bool);
     bool ShowUpdateNotice(const std::string& version);
     std::optional<std::wstring> HandleTools(std::wstring_view);
     // The management host gates history updates on its visible, ready lifetime.
     void SetToolsVisible(bool);
+    IslandFeatureState Features() const;
+    bool SaveNotifications(const IslandNotificationSettings&);
+    bool SaveTools(const IslandToolsSettings&);
+    void ClearClipboardHistory();
     std::wstring State() const;
     void Update(dynamic_island::Media);
     void UpdateExternal(dynamic_island::Media);
+    // Refresh just the external playback snapshot on the UI thread.
+    void RefreshExternalMedia();
     void SetEnglish(bool);
     void RefreshTodos();
     // Re-reads the weather component for compact widgets.
     void RefreshWeather();
     IslandCountdownSettings CountdownSettings() const;
     bool SaveCountdownSettings(IslandCountdownSettings);
+    platform::windows::IslandDisplay PreviewDisplay() const;
+    platform::windows::IslandPreviewFrame Preview(bool expanded);
+    platform::windows::IslandPreviewFrame PreviewCompactWidget(dynamic_island::CompactWidget);
     void ReleasePreview();
     bool ShowNotice(const std::string& taskId,const std::wstring& title,const std::wstring& time);
     void RecordTodoReminder(const std::wstring& title, const std::wstring& time, const std::string& taskId = {});

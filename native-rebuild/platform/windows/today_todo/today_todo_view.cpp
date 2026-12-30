@@ -16,11 +16,11 @@ std::size_t TodayTodoView::Completed()const{
 }
 void TodayTodoView::Draw(WidgetCanvas& c,float w,float h){
     width_=w;height_=h;scroll_=std::clamp(scroll_,0.f,MaximumScroll());
-    c.Text(L"今日待办",{18,10,w-128,28},17,0xffffff,1,true);
-    c.Text(std::to_wstring(Completed())+L"/"+std::to_wstring(Count()),{w-96,12,72,24},12,0xffffff,.8f,false,WidgetTextAlign::Right);
+    c.Text(L"今日待办",{18,10,w-128,28},17,textColor_,1,true);
+    c.Text(std::to_wstring(Completed())+L"/"+std::to_wstring(Count()),{w-96,12,72,24},12,textColor_,.8f,false,WidgetTextAlign::Right);
     if(rows_.empty()){
-        c.Text(Writable()?L"今天没有待办":L"待办数据暂不可用",{24,53,w-48,25},14,0xffffff,.85f);
-        c.Text(L"在日历中添加今天的待办",{24,83,w-48,20},11,0xffffff,.65f);
+        c.Text(Writable()?L"今天没有待办":L"待办数据暂不可用",{24,53,w-48,25},14,textColor_,.85f);
+        c.Text(L"在日历中添加今天的待办",{24,83,w-48,20},11,textColor_,.65f);
     }
     const auto first=static_cast<std::size_t>(scroll_/28),last=std::min(rows_.size(),static_cast<std::size_t>(std::ceil((scroll_+VisibleHeight())/28)));
     const bool clipped=c.PushClip({20,44,w-40,VisibleHeight()});
@@ -34,7 +34,7 @@ void TodayTodoView::Draw(WidgetCanvas& c,float w,float h){
         if(task.completed){
             c.Rounded({24,y+5,15,15},7.5f,0x34c759,1);
             c.Line(28,y+12,30,y+15,0xffffff,1,1.6f);c.Line(30,y+15,35,y+9,0xffffff,1,1.6f);
-        }else c.AnnularSector(31.5f,y+12.5f,6.3f,7.5f,0,360,0xffffff,task.projected?.5f:.9f);
+        }else c.AnnularSector(31.5f,y+12.5f,6.3f,7.5f,0,360,textColor_,task.projected?.5f:.9f);
         auto title=TodoWide(task.title)+(task.projected?L" ↻":L"");
         const float available=w-76;
         if(c.MeasureText(title,14)>available){
@@ -45,8 +45,8 @@ void TodayTodoView::Draw(WidgetCanvas& c,float w,float h){
             if(low&&title[low-1]>=0xd800&&title[low-1]<=0xdbff)--low;
             title=title.substr(0,low)+L"…";
         }
-        c.Text(title,{48,y,available,25},14,0xffffff,alpha);
-        if(task.completed)c.Line(48,y+13,48+std::min(available,c.MeasureText(title,14)),y+13,0xffffff,.5f,1);
+        c.Text(title,{48,y,available,25},14,textColor_,alpha);
+        if(task.completed)c.Line(48,y+13,48+std::min(available,c.MeasureText(title,14)),y+13,textColor_,.5f,1);
 
     }
     if(clipped)c.PopClip();
@@ -56,6 +56,12 @@ int TodayTodoView::Hit(float x,float y)const{
     if(x<23||x>=width_-24||y<44||y>=44+VisibleHeight())return -1;
     const auto index=static_cast<std::size_t>((y-44+scroll_)/28);
     return index<rows_.size()?static_cast<int>(index):-1;
+}
+CalendarRect TodayTodoView::VisibleRow(int hit)const{
+    if(hit<0||static_cast<std::size_t>(hit)>=rows_.size())return {};
+    const float y=44+hit*28.f-scroll_,top=std::max(44.f,y);
+    const float bottom=std::min(y+25,44+VisibleHeight());
+    return {18,top,width_-36,std::max(0.f,bottom-top)};
 }
 TodayTodoAction TodayTodoView::ActionAt(float x,float y)const{
     if(Hit(x,y)<0)return TodayTodoAction::None;

@@ -8,6 +8,20 @@
 
 namespace lume::shell {
 namespace {
+calendar::PreferencesLoadResult ForStyles(calendar::PreferencesLoadResult loaded,CalendarSession::Styles styles) {
+    auto& preferences=loaded.value;
+    if(styles==CalendarSession::Styles::WithoutTodoBoard && preferences.theme==calendar::Theme::Todo) {
+        // Keep both profiles intact. Only inherit the board's position if
+        // the replacement calendar has never been placed.
+        const auto board=*preferences.Active();
+        preferences.theme=calendar::Theme::Spacious;
+        auto& target=*preferences.Active();
+        if(!target.hasPosition && board.hasPosition) {
+            target.x=board.x;target.y=board.y;target.hasPosition=true;
+        }
+    }
+    return loaded;
+}
 class EditorGraphics final {
 public:
     EditorGraphics() { Gdiplus::GdiplusStartupInput input;ok_=Gdiplus::GdiplusStartup(&token_,&input,nullptr)==Gdiplus::Ok; }
@@ -19,9 +33,10 @@ private:
 };
 }
 CalendarSession::CalendarSession(HINSTANCE instance,std::string path,Notify notify,std::function<void()> openSettings,
-                                 std::shared_ptr<TodoSession> todos)
+                                 std::shared_ptr<TodoSession> todos,Styles styles)
     : path_(std::move(path)),notify_(std::move(notify)),openSettings_(std::move(openSettings)),
-      loaded_(store_.Load(path_)),todos_(todos?std::move(todos):std::make_shared<TodoSession>(path_)),runtime_(instance,[this](calendar::Action action){HandleNative(action);},
+      styles_(styles),loaded_(ForStyles(store_.Load(path_),styles_)),
+      todos_(todos?std::move(todos):std::make_shared<TodoSession>(path_)),runtime_(instance,[this](calendar::Action action){HandleNative(action);},
           [this]{if(!stopped_ && openSettings_) openSettings_();}),
       controller_(loaded_.value,runtime_,[this](const calendar::Preferences& value){
           if(stopped_ || !store_.Save(path_,value)) return false;
@@ -60,6 +75,7 @@ std::wstring CalendarSession::State(ui::CalendarPageResult result) const {
 }
 std::optional<std::wstring> CalendarSession::HandlePage(ui::PageCommand command,HWND owner) {
     if(stopped_ || editing_) return std::nullopt;
+    if(styles_==Styles::WithoutTodoBoard && command==ui::PageCommand::CalendarTodo) return std::nullopt;
     if(command==ui::PageCommand::Ready) return State();
     if(command==ui::PageCommand::CalendarTextColor || command==ui::PageCommand::CalendarHighlightColor || command==ui::PageCommand::CalendarPanelColor)
         return EditColor(command,owner);
@@ -73,8 +89,11 @@ std::optional<std::wstring> CalendarSession::HandlePage(ui::PageCommand command,
         widget::Preferences geometry;geometry.width=profile->width;geometry.height=profile->height;
         const widget::Limits limits{defaultWidth,defaultHeight,calendar::MinimumWidth(preferences.theme),
             calendar::MinimumHeight(preferences.theme),calendar::kMaximumWidth,calendar::kMaximumHeight,false};
-        const auto scaled=widget::Scaled(geometry,widget::MinScalePercent+static_cast<int>(command)-
-            static_cast<int>(ui::PageCommand::CalendarScaleFirst),defaultWidth,limits);
+        const int percent=widget::MinScalePercent+static_cast<int>(command)-
+            static_cast<int>(ui::PageCommand::CalendarScaleFirst);
+        const auto scaled=preferences.theme==calendar::Theme::Todo
+            ?widget::Scaled(geometry,percent,defaultWidth,limits)
+            :widget::Scaled(geometry,percent,defaultWidth,defaultHeight,limits);
         Apply({calendar::ActionType::Size,0,0,scaled.width,scaled.height});
         return State(ui::CalendarPageResult::Applied);
     }
@@ -89,6 +108,8 @@ void CalendarSession::HandleNative(calendar::Action action) {
     // Do not save, clear an existing error, or acknowledge that pending page command.
     // Recovery likewise stays read-only until an explicit user action saves it.
     if(stopped_ || editing_ || (action.type==calendar::ActionType::Bounds && action.automatic && loaded_.status!=calendar::LoadStatus::Loaded)) return;
+    if(styles_==Styles::WithoutTodoBoard && action.type==calendar::ActionType::SelectTheme &&
+       action.value==static_cast<int>(calendar::Theme::Todo)) return;
     if(action.type==calendar::ActionType::Create) { if(const auto another=create_) another(); return; }
     const auto request=materialSelection_;
     if(request&&action.type==calendar::ActionType::Material) {
@@ -111,12 +132,17 @@ std::wstring CalendarSession::EditColor(ui::PageCommand command,HWND owner) {
         command==ui::PageCommand::CalendarPanelColor?preferences.PanelColor():preferences.HighlightColor();
     LumeWidgetColor color{static_cast<BYTE>((original.rgb>>16)&255),static_cast<BYTE>((original.rgb>>8)&255),
         static_cast<BYTE>(original.rgb&255),static_cast<BYTE>(original.alpha)};
+    auto defaultPreferences=calendar::Preferences{};
+    defaultPreferences.theme=preferences.theme;
+    const auto defaultColor=command==ui::PageCommand::CalendarTextColor?defaultPreferences.TextColor():
+        command==ui::PageCommand::CalendarPanelColor?defaultPreferences.PanelColor():defaultPreferences.HighlightColor();
+    const COLORREF defaults=RGB((defaultColor.rgb>>16)&255,(defaultColor.rgb>>8)&255,defaultColor.rgb&255);
     editing_=true;
     const auto epoch=++editorEpoch_;
     const HWND surface=runtime_.Handle();
     const bool enableSurface=surface && IsWindowEnabled(surface);
     if(enableSurface) EnableWindow(surface,FALSE);
-    const bool accepted=LumeWidgetColorPicker::Show(owner,color);
+    const bool accepted=LumeWidgetColorPicker::Show(owner,color,defaults);
     editing_=false;
     if(enableSurface && IsWindow(surface)) EnableWindow(surface,TRUE);
     if(!accepted || stopped_ || epoch!=editorEpoch_ || !IsWindow(owner)) return State(ui::CalendarPageResult::Cancelled);

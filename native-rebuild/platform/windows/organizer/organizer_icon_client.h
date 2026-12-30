@@ -12,8 +12,8 @@ namespace lume::platform::windows {
 // Opens Shell targets outside LumeShell so broken third-party shell
 // extensions cannot be loaded into the main process.
 bool OpenOrganizerTarget(const std::wstring&);
-// Uses desktop Shell automation for ordinary local applications, with the
-// isolated Shell host for other targets. True means the request was accepted.
+// Starts applications through the isolated Shell host, including shortcuts
+// with arguments, working directories or elevation. True means accepted.
 bool OpenDesktopApplication(const std::wstring&);
 // Prestarts the isolated STA used by organizer context menus.
 void WarmOrganizerShellContextMenuHost();

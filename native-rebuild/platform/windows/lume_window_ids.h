@@ -35,11 +35,22 @@ inline constexpr wchar_t GlassRestackPendingProp[] = L"LumeGlassRestackPending";
 // The icon HWND supplies the stable length of the Dock's frosted canvas.
 inline constexpr wchar_t DockHorizontalStageProp[] = L"LumeDockHorizontalStage";
 inline constexpr wchar_t DockVerticalStageProp[] = L"LumeDockVerticalStage";
+// The fullscreen launchpad suppresses the Dock's glass. Removed at close
+// start so the worker can prepare a frame while its owner remains hidden.
+inline constexpr wchar_t DockLaunchpadCoverProp[] = L"LumeDockLaunchpadCover";
+// A fullscreen Lume surface owns this monitor through its closing animation.
+inline constexpr wchar_t FullscreenOverlayMonitorProp[] = L"LumeFullscreenOverlayMonitor";
+inline constexpr wchar_t FullscreenOverlayReturnProp[] = L"LumeFullscreenOverlayReturn";
 // Runtime-only display policy; never changes the persisted enabled preference.
 inline constexpr wchar_t LayerSuppressedProp[] = L"LumeLayerSuppressed";
 inline constexpr wchar_t LayerRoleProp[] = L"LumeLayerRole";
 // Fully covered desktop content; independent of layer suppression/visibility.
 inline constexpr wchar_t ContentOccludedProp[] = L"LumeContentOccluded";
+// A nonzero DWORD tick set only on the background player during a seek.
+// The second marker must match the first, and only accompanies an iconic HWND.
+inline constexpr wchar_t QuietMediaSeekProp[] = L"Lume.QuietMediaSeek.v1";
+inline constexpr wchar_t QuietMediaSeekMinimizedProp[] = L"Lume.QuietMediaSeek.Minimized.v1";
+inline constexpr DWORD QuietMediaSeekMs = 2200;
 
 // Class names.
 // Every native desktop surface (Dock, clock, calendar, widgets) starts with this.
@@ -47,6 +58,8 @@ inline constexpr wchar_t DesktopClassPrefix[] = L"LumeNativeDesktop";
 inline constexpr wchar_t AnimationOwnerProperty[] = L"Lume.MinimizeAnimation.Active.v1";
 inline constexpr wchar_t DockIconsClass[] = L"LumeNativeDesktopDock";
 inline constexpr wchar_t DockBarClass[] = L"LumeNativeDesktopDockBar";
+inline constexpr wchar_t MenuBarClass[] = L"Lume.Native.MenuBar";
+inline constexpr wchar_t IslandClass[] = L"LumeWindowsDynamicIsland";
 inline constexpr wchar_t LaunchpadClass[] = L"LumeDockLaunchpad";
 inline constexpr wchar_t CollectionPopupClass[] = L"LumeDockCollectionPopup";
 inline constexpr wchar_t WidgetMenuClass[] = L"LumeWidgetMenuWindow";
@@ -63,6 +76,9 @@ inline constexpr UINT TrayOpenMessage = WM_APP + 42;
 inline constexpr UINT ShellWakeMessage = WM_APP + 43;
 // Ask a material worker to recheck its current owner and desktop companions.
 inline constexpr UINT GlassRestackMessage = WM_APP + 1;
+// Recheck only the top edge shared by a menu bar and an overlay island.
+inline constexpr UINT MenuBarStackChanged = WM_APP + 0x6e8;
+inline constexpr UINT MenuBarOverlayChanged = WM_APP + 0x6e9;
 // Also cross-window, defined beside their protocols and checked below:
 // widget_snap::Message/CancelMessage (WM_APP+0x6a4/0x6a5, sent between
 // desktop widgets) and LumeMaterialStatusChangedMessage (WM_APP+0x5a0, posted

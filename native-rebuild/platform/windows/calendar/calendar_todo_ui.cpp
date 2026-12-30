@@ -1,4 +1,5 @@
 #include "platform/windows/calendar/calendar_todo_ui.h"
+#include "core/ui/motion.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/text_util.h"
 #include "platform/windows/lume_window_ids.h"
@@ -20,10 +21,27 @@
 namespace lume::platform::windows::todo_ui {
 namespace {
 constexpr wchar_t kComposing[]=L"LumeTodoImeComposing";
+constexpr wchar_t kOpenPicker[]=L"LumeTodoOpenPicker";
 constexpr UINT kPresentSurface=WM_APP+542;
 constexpr UINT_PTR kMaterialSubclass=0x544f444f,kCaretTimer=0x544f444f;
 constexpr UINT_PTR kFirstFrameTimer=0x544f4450;
+constexpr UINT_PTR kEntryTimer=0x544f4451,kExitTimer=0x544f4452;
+bool Animate(bool picker) {
+    BOOL effects=TRUE,menus=TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&effects,0);
+    if(picker)SystemParametersInfoW(SPI_GETMENUANIMATION,0,&menus,0);
+    return effects&&menus;
+}
 LRESULT CALLBACK ControlProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR target) {
+    // A real second click deactivates the popup *before* BN_CLICKED. Consume
+    // that press while the button still knows which picker it opened.
+    if(m==WM_MOUSEACTIVATE&&HIWORD(lp)==WM_LBUTTONDOWN){
+        const auto picker=static_cast<HWND>(GetPropW(w,kOpenPicker));
+        if(picker&&IsWindowVisible(picker)&&GetWindow(picker,GW_OWNER)==reinterpret_cast<HWND>(target)){
+            SendMessageW(picker,WM_CLOSE,0,0);
+            return MA_ACTIVATEANDEAT;
+        }
+    }
     // Request before dispatch: a key handler can synchronously destroy its owner.
     switch(m) {
     case WM_PAINT:case WM_SETTEXT:case WM_SETFONT:case WM_ENABLE:case WM_SHOWWINDOW:
@@ -89,7 +107,7 @@ struct Surface::MaterialLayer {
     HWND shadow=nullptr;
     int shadowWidth=0,shadowHeight=0;
     WidgetMaterialRuntime runtime;
-    bool pending=false,glass=false,failed=false,caretVisible=true;
+    bool pending=false,glass=false,failed=false,caretVisible=true,presenting=false;
     bool showRequested=false;
     HWND initialFocus=nullptr;
     HWND caretWindow=nullptr;
@@ -98,7 +116,8 @@ struct Surface::MaterialLayer {
     ~MaterialLayer(){Detach();}
     struct Dib {
         HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ old=nullptr;std::uint32_t* pixels=nullptr;
-        Dib(int width,int height) {
+        const int width,height;
+        Dib(int w,int h):width(w),height(h) {
             dc=CreateCompatibleDC(nullptr);if(!dc)return;
             BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
             info.bmiHeader.biWidth=width;info.bmiHeader.biHeight=-height;
@@ -107,11 +126,91 @@ struct Surface::MaterialLayer {
             if(bitmap){old=SelectObject(dc,bitmap);pixels=static_cast<std::uint32_t*>(bits);}
         }
         ~Dib(){if(old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
+        bool PresentTo(HWND target,float opacity=1.f) const {
+            POINT origin{};SIZE size{width,height};
+            BLENDFUNCTION blend{AC_SRC_OVER,0,static_cast<BYTE>(std::lround(255.f*opacity)),AC_SRC_ALPHA};
+            return UpdateLayeredWindow(target,nullptr,nullptr,&size,dc,&origin,0,&blend,ULW_ALPHA)!=FALSE;
+        }
     };
+    using Motion=ui::MotionValue;
+    struct Transition {
+        Motion amount;
+        std::unique_ptr<Dib> image,frame;
+        bool picker=false,above=false;
+        int radius=0;
+        float pivotX=.5f,pivotY=.82f;
+        bool DrawSheet(float progress) const {
+            const int w=image->width,h=image->height;
+            Gdiplus::Bitmap source(w,h,w*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(image->pixels));
+            Gdiplus::Bitmap output(w,h,w*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(frame->pixels));
+            Gdiplus::Graphics graphics(&output);
+            graphics.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            graphics.Clear(Gdiplus::Color(0,0,0,0));
+            const float scale=.945f+.055f*progress;
+            const Gdiplus::RectF bounds(w*(1-scale)*pivotX,h*(1-scale)*pivotY,w*scale,h*scale);
+            return graphics.DrawImage(&source,bounds,0.f,0.f,static_cast<float>(w),static_cast<float>(h),
+                                      Gdiplus::UnitPixel)==Gdiplus::Ok;
+        }
+        void DrawPicker(float progress) const {
+            // Clip rows instead of stretching the type. Move the outer border
+            // and both rounded corners with the advancing edge of the reveal.
+            const int w=image->width,h=image->height;
+            const int r=std::min({radius,w/2,h/2});
+            const int visible=2*r+static_cast<int>(std::lround((h-2*r)*progress));
+            const int top=above?h-visible:0;
+            std::fill_n(frame->pixels,static_cast<std::size_t>(w)*h,0u);
+            std::copy_n(image->pixels+top*w,visible*w,frame->pixels+top*w);
+            for(int i=0;i<r;++i){
+                const auto src=image->pixels+(above?i:h-1-i)*w;
+                const auto dest=frame->pixels+(above?top+i:visible-1-i)*w;
+                if(i==0)std::copy_n(src,w,dest);
+                else {std::copy_n(src,r,dest);std::copy_n(src+w-r,r,dest+w-r);}
+            }
+        }
+        bool Present(HWND target,float progress) {
+            if(progress>=1.f)return image->PresentTo(target);
+            if(!frame||frame->width!=image->width||frame->height!=image->height)
+                frame=std::make_unique<Dib>(image->width,image->height);
+            if(!frame->pixels)return false;
+            if(picker)DrawPicker(progress);
+            else if(!DrawSheet(progress))return false;
+            return frame->PresentTo(target,progress);
+        }
+    };
+    HWND trigger=nullptr,exitWindow=nullptr;
+    std::optional<POINT> sheetOrigin;
+    std::unique_ptr<Transition> entry,exit;
+    bool PresentImage(const Dib& image) {
+        presenting=true;
+        const bool result=image.PresentTo(window);
+        presenting=false;
+        return result;
+    }
+    bool PresentEntry(float progress) {
+        presenting=true;
+        const bool result=entry->Present(window,progress);
+        presenting=false;
+        return result;
+    }
+    MaterialLayer* Sheet() const {
+        DWORD_PTR data=0;
+        const auto owner=GetWindow(window,GW_OWNER);
+        if(!trigger||!owner||!GetWindowSubclass(owner,Proc,kMaterialSubclass,&data))return nullptr;
+        return reinterpret_cast<MaterialLayer*>(data);
+    }
     void Attach(HWND owner) {
         window=owner;
         if(!SetWindowSubclass(window,Proc,kMaterialSubclass,reinterpret_cast<DWORD_PTR>(this))){failed=true;return;}
-        if(surface.opaque_)return;
+        if(surface.opaque_){
+            if(trigger)SetPropW(trigger,kOpenPicker,window);
+            if(auto sheet=Sheet()){
+                sheet->StopExit();
+                sheet->FinishEntry();
+            }
+            return;
+        }
         LumeMaterialParameters p{};p.size=sizeof(p);p.owner=window;
         for(HWND ancestor=GetWindow(window,GW_OWNER);ancestor;ancestor=GetWindow(ancestor,GW_OWNER))
             if(GetPropW(ancestor,lume::window_ids::GlassOwnerProp))p.sceneAnchor=ancestor;
@@ -143,6 +242,8 @@ struct Surface::MaterialLayer {
         Refresh();
     }
     void Detach() {
+        if(window&&trigger&&GetPropW(trigger,kOpenPicker)==window)RemovePropW(trigger,kOpenPicker);
+        StopEntry();StopExit();
         if(shadow){DestroyWindow(shadow);shadow=nullptr;}
         if(window){KillTimer(window,kCaretTimer);KillTimer(window,kFirstFrameTimer);RemovePropW(window,L"LumeTodoGlassActive");RemoveWindowSubclass(window,Proc,kMaterialSubclass);}
         window=nullptr;showRequested=false;initialFocus=nullptr;runtime.Detach();
@@ -165,6 +266,7 @@ struct Surface::MaterialLayer {
         }
     }
     void Fallback() {
+        StopEntry();StopExit();
         if(shadow)ShowWindow(shadow,SW_HIDE);
         glass=false;KillTimer(window,kCaretTimer);caretInterval=0;
         RemovePropW(window,L"LumeTodoGlassActive");
@@ -226,27 +328,115 @@ struct Surface::MaterialLayer {
         }
         auto brush=CreateSolidBrush(surface.foreground);FillRect(dc,&rect,brush);DeleteObject(brush);
     }
-    bool PresentOpaque() {
+    std::unique_ptr<Dib> CaptureOpaque() {
         RECT rect{};GetClientRect(window,&rect);
-        const int width=rect.right,height=rect.bottom;if(width<=0||height<=0)return false;
-        Dib image(width,height);if(!image.pixels)return false;
-        surface.capturing_=true;Print(window,image.dc);DrawCaret(image.dc);
+        const int width=rect.right,height=rect.bottom;if(width<=0||height<=0)return {};
+        auto image=std::make_unique<Dib>(width,height);if(!image->pixels)return {};
+        surface.capturing_=true;Print(window,image->dc);DrawCaret(image->dc);
+        // This capture painted the complete native tree. Consume the same
+        // update regions together, otherwise each invalid child queues a new
+        // whole-sheet capture before Windows can dispatch animation timers.
+        RedrawWindow(window,nullptr,nullptr,RDW_VALIDATE|RDW_NOERASE|RDW_NOFRAME|RDW_ALLCHILDREN);
         surface.capturing_=false;GdiFlush();
         const float radius=std::min({surface.opaqueRadius_*surface.dpi/96.f,width*.5f,height*.5f});
         for(int y=0;y<height;++y)for(int x=0;x<width;++x){
             const float dx=std::max({radius-(x+.5f),x+.5f-(width-radius),0.f});
             const float dy=std::max({radius-(y+.5f),y+.5f-(height-radius),0.f});
             const auto alpha=static_cast<unsigned>(std::lround(255.f*std::clamp(radius+.5f-std::hypot(dx,dy),0.f,1.f)));
-            auto& pixel=image.pixels[static_cast<std::size_t>(y)*width+x];
+            auto& pixel=image->pixels[static_cast<std::size_t>(y)*width+x];
             const auto red=(((pixel>>16)&255u)*alpha+127)/255;
             const auto green=(((pixel>>8)&255u)*alpha+127)/255;
             const auto blue=((pixel&255u)*alpha+127)/255;
             pixel=(alpha<<24)|(red<<16)|(green<<8)|blue;
         }
+        return image;
+    }
+    bool Above() const {
+        RECT anchor{},bounds{};
+        return trigger&&GetWindowRect(trigger,&anchor)&&GetWindowRect(window,&bounds)&&
+            bounds.top+bounds.bottom<anchor.top+anchor.bottom;
+    }
+    void StopEntry() {
+        if(window&&entry)KillTimer(window,kEntryTimer);
+        entry.reset();
+    }
+    void FinishEntry() {
+        if(!entry)return;
+        auto image=std::move(entry->image);
+        StopEntry();
+        if(image&&!PresentImage(*image)){failed=true;Fallback();}
+    }
+    void EntryFrame() {
+        if(!entry)return;
+        const auto now=Motion::Clock::now();
+        if(!entry->amount.Active(now)||!PresentEntry(entry->amount.Value(now)))FinishEntry();
+    }
+    bool PresentOpaque() {
+        auto image=CaptureOpaque();
+        if(!image)return false;
         const auto style=GetWindowLongPtrW(window,GWL_EXSTYLE);
         if(!(style&WS_EX_LAYERED))SetWindowLongPtrW(window,GWL_EXSTYLE,style|WS_EX_LAYERED);
-        POINT origin{};SIZE size{width,height};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-        return UpdateLayeredWindow(window,nullptr,nullptr,&size,image.dc,&origin,0,&blend,ULW_ALPHA)!=FALSE;
+        if(showRequested&&surface.Light()&&Animate(trigger!=nullptr)&&SetTimer(window,kEntryTimer,15,nullptr)){
+            entry=std::make_unique<Transition>();
+            entry->picker=trigger!=nullptr;
+            entry->above=Above();
+            entry->radius=Px(surface.opaqueRadius_,surface.dpi);
+            if(!trigger&&sheetOrigin){
+                auto point=*sheetOrigin;
+                if(ScreenToClient(window,&point)){
+                    entry->pivotX=std::clamp(static_cast<float>(point.x)/image->width,0.f,1.f);
+                    entry->pivotY=std::clamp(static_cast<float>(point.y)/image->height,0.f,1.f);
+                }
+            }
+            entry->amount.Snap(.06f);
+            entry->amount.Retarget(1.f,Motion::Clock::now(),Motion::Duration(trigger?180:205));
+        }
+        if(!entry)return PresentImage(*image);
+        entry->image=std::move(image);
+        EntryFrame();
+        return !failed;
+    }
+    void StopExit() {
+        if(window&&exit)KillTimer(window,kExitTimer);
+        if(exitWindow&&GetWindow(exitWindow,GW_OWNER)==window)DestroyWindow(exitWindow);
+        exitWindow=nullptr;
+        exit.reset();
+    }
+    void ExitFrame() {
+        if(!exit)return;
+        const auto now=Motion::Clock::now();
+        if(!IsWindowVisible(window)||!IsWindow(exitWindow)||!exit->amount.Active(now)||
+           !exit->Present(exitWindow,exit->amount.Value(now)))StopExit();
+    }
+    // The actual picker and its controls close synchronously. Only the sheet
+    // owns this noninteractive snapshot, so a new picker can replace it at once.
+    void StartExit(const RECT& bounds,std::unique_ptr<Transition> snapshot,float progress) {
+        StopExit();
+        WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpfnWndProc=ShadowProc;wc.lpszClassName=L"LumeTodoPickerExit";
+        if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+        exitWindow=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+            wc.lpszClassName,L"",WS_POPUP,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+            window,nullptr,wc.hInstance,nullptr);
+        if(!exitWindow)return;
+        window_layer::Register(exitWindow,window_layer::Kind::Popup,window);
+        exit=std::move(snapshot);
+        if(!exit->Present(exitWindow,progress)||!SetTimer(window,kExitTimer,15,nullptr)){StopExit();return;}
+        exit->amount.Snap(progress);
+        exit->amount.Retarget(0.f,Motion::Clock::now(),Motion::Duration(100));
+        ShowWindow(exitWindow,SW_SHOWNOACTIVATE);
+    }
+    void DismissPicker() {
+        if(!trigger||!window||failed||!IsWindowVisible(window)||!Animate(true))return;
+        const auto sheet=Sheet();
+        RECT bounds{};
+        if(!sheet||!IsWindowVisible(sheet->window)||!GetWindowRect(window,&bounds))return;
+        const float progress=entry?entry->amount.Value(Motion::Clock::now()):1.f;
+        StopEntry();
+        auto snapshot=std::make_unique<Transition>();
+        snapshot->picker=true;snapshot->above=Above();snapshot->radius=Px(surface.opaqueRadius_,surface.dpi);
+        snapshot->image=CaptureOpaque();
+        if(snapshot->image)sheet->StartExit(bounds,std::move(snapshot),progress);
     }
     bool Present() {
         RECT rect{};GetClientRect(window,&rect);
@@ -347,8 +537,20 @@ struct Surface::MaterialLayer {
     static LRESULT CALLBACK Proc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
         auto& self=*reinterpret_cast<MaterialLayer*>(data);
         if(m==WM_NCDESTROY){RemoveWindowSubclass(w,Proc,id);self.Detach();return DefSubclassProc(w,m,wp,lp);}
+        if(m==WM_TIMER&&wp==kEntryTimer){self.EntryFrame();return 0;}
+        if(m==WM_TIMER&&wp==kExitTimer){self.ExitFrame();return 0;}
+        if(m==WM_SETTINGCHANGE||m==WM_DPICHANGED||m==WM_ENTERSIZEMOVE||
+           (m==WM_SHOWWINDOW&&!wp)||(m==WM_ACTIVATEAPP&&!wp)){
+            self.FinishEntry();self.StopExit();
+        }
         if(m==kPresentSurface){self.Refresh();return 0;}
-        if(m==SurfaceChangedMessage){self.Request(wp!=WM_PAINT);return 0;}
+        if(m==SurfaceChangedMessage){
+            // Only the sheet scales its pixels. Picker rows never move, so
+            // early clicks and Escape can reverse the reveal without a jump.
+            if(!self.trigger&&!self.surface.capturing_&&(wp==WM_LBUTTONDOWN||wp==WM_KEYDOWN||wp==WM_MOUSEWHEEL))
+                self.FinishEntry();
+            self.Request(wp!=WM_PAINT);return 0;
+        }
         if(m==LumeMaterialStatusChangedMessage){self.Request();return 0;}
         if(m==WM_TIMER&&wp==kCaretTimer){self.caretVisible=!self.caretVisible;self.Request();return 0;}
         if(m==WM_TIMER&&wp==kFirstFrameTimer){
@@ -361,8 +563,14 @@ struct Surface::MaterialLayer {
             case WM_PAINT:
                 if(self.glass){PAINTSTRUCT ps;BeginPaint(w,&ps);EndPaint(w,&ps);self.Request();return 0;}
                 break;
+            case WM_WINDOWPOSCHANGED:
+                // Updating our layered pixels can synchronously report a
+                // position change even though the application did not move
+                // or resize the window. Do not queue another capture for it.
+                if(!self.presenting)self.Request();
+                break;
             case WM_COMMAND:case WM_SETFOCUS:case WM_KILLFOCUS:case WM_ACTIVATE:
-            case WM_WINDOWPOSCHANGED:case WM_SHOWWINDOW:case WM_ENABLE:
+            case WM_SHOWWINDOW:case WM_ENABLE:
                 self.Request(m==WM_COMMAND||m==WM_SETFOCUS);break;
             default:break;
             }
@@ -410,16 +618,24 @@ void Fence(const std::vector<HWND> &items,HWND current,bool backwards) {
     i=(i+(backwards?-1:1)+static_cast<int>(enabled.size()))%static_cast<int>(enabled.size());
     SetFocus(enabled[static_cast<std::size_t>(i)]);
 }
-Surface::Surface(unsigned d,const calendar::Preferences &p):dpi(d),foreground(Rgb(p.TextColor().rgb)),accent(Rgb(p.HighlightColor().rgb)),preferences_(p){
+Surface::Surface(unsigned d,const calendar::Preferences &p,bool light):
+    dpi(d),foreground(light?SheetText:Rgb(p.TextColor().rgb)),accent(light?SheetAccent:Rgb(p.HighlightColor().rgb)),
+    preferences_(p),light_(light){
     Gdiplus::GdiplusStartupInput input;Gdiplus::GdiplusStartup(&graphicsToken_,&input,nullptr);
     // The native EDIT keeps input semantics and font metrics. Its visible text
     // is painted by the DirectWrite adapter, including the glass matte passes.
     font=CreateFontW(-Px(13,d),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,ui_font::Family(L"日程"));
-    background=CreateSolidBrush(RGB(31,33,38));editBackground=CreateSolidBrush(RGB(28,30,34));
+    background=CreateSolidBrush(light?SheetPaper:RGB(31,33,38));
+    editBackground=CreateSolidBrush(light?SheetPaper:RGB(28,30,34));
 }
 Surface::~Surface(){material_.reset();if(font)DeleteObject(font);if(background)DeleteObject(background);if(editBackground)DeleteObject(editBackground);if(graphicsToken_)Gdiplus::GdiplusShutdown(graphicsToken_);}
 void Surface::Attach(HWND window,bool popoverShadow){popoverShadow_=popoverShadow;material_=std::make_unique<MaterialLayer>(*this);material_->Attach(window);}
-void Surface::AttachOpaque(HWND window,float radius){opaque_=true;opaqueRadius_=std::max(0.f,radius);material_=std::make_unique<MaterialLayer>(*this);material_->Attach(window);}
+void Surface::AttachOpaque(HWND window,float radius,std::optional<POINT> origin,HWND pickerTrigger){
+    opaque_=true;opaqueRadius_=std::max(0.f,radius);
+    material_=std::make_unique<MaterialLayer>(*this);
+    material_->sheetOrigin=origin;material_->trigger=pickerTrigger;material_->Attach(window);
+}
+void Surface::DismissPicker(){if(material_)material_->DismissPicker();}
 void Surface::Show(HWND initialFocus){if(material_)material_->Show(initialFocus);}
 void Surface::Refresh(){if(material_)material_->Request();}
 void Surface::Clear(HDC dc,RECT rect) const {
@@ -434,6 +650,7 @@ HWND Surface::Add(HWND parent,HWND target,const wchar_t *kind,const wchar_t *tex
     return w;
 }
 void Surface::Background(HDC dc,RECT r) const {
+    if(light_){Clear(dc,r);Rounded(dc,r,16.f*dpi/96.f,CLR_INVALID,RGB(216,215,218));return;}
     if(capturing_){Clear(dc,r);Rounded(dc,r,16.f*dpi/96.f,CLR_INVALID,RGB(255,255,255),255,61);return;}
     RoundedWindowPaint buffer(dc,r.right,r.bottom);
     FillRect(buffer.Dc(),&r,background);
@@ -448,9 +665,10 @@ void Surface::Label(HDC dc,const std::wstring &text,CalendarRect r,unsigned alig
     RECT rect{Px(r.x,dpi),Px(r.y,dpi),Px(r.Right(),dpi),Px(r.Bottom(),dpi)};
     direct_write::Draw(dc,text,rect,foreground,style);
 }
-void Surface::EditFrame(HDC dc,CalendarRect r) const {
+void Surface::EditFrame(HDC dc,CalendarRect r,bool focused) const {
     const RECT rect{Px(r.x,dpi),Px(r.y,dpi),Px(r.Right(),dpi),Px(r.Bottom(),dpi)};
-    if(capturing_)Rounded(dc,rect,14.f*dpi/96.f,RGB(0,0,0),RGB(255,255,255),26,56);
+    if(light_)Rounded(dc,rect,12.f*dpi/96.f,SheetPaper,focused?accent:RGB(222,223,228));
+    else if(capturing_)Rounded(dc,rect,14.f*dpi/96.f,RGB(0,0,0),RGB(255,255,255),26,56);
     else Rounded(dc,rect,14.f*dpi/96.f,RGB(28,30,34),RGB(80,82,86));
 }
 void Surface::Separator(HDC dc,float y,float width) const {
@@ -464,6 +682,35 @@ void Surface::Separator(HDC dc,float y,float width) const {
 void Surface::Button(const DRAWITEMSTRUCT &item,bool selected,COLORREF swatch,Appearance appearance,
                      bool today,bool muted,int fontSize) const{
     auto dc=item.hDC;RECT r=item.rcItem;Clear(dc,r);const bool down=(item.itemState&ODS_SELECTED)!=0;
+    if(light_) {
+        const float scale=dpi/96.f;
+        const bool choice=appearance==Appearance::Choice,filled=!choice&&(selected||appearance==Appearance::Filled);
+        const bool focus=(item.itemState&ODS_FOCUS)!=0;
+        const auto fill=filled?(down?RGB(34,97,214):accent):down?RGB(216,230,255):focus?RGB(231,239,255):SheetPaper;
+        const auto border=!filled&&!choice&&(today||focus)?accent:CLR_INVALID;
+        Rounded(dc,r,11.f*scale,fill,border);
+        if(focus&&filled){
+            RECT inner=r;InflateRect(&inner,-Px(2,dpi),-Px(2,dpi));
+            Rounded(dc,inner,8.f*scale,CLR_INVALID,SheetPaper,255,170);
+        }
+        auto ink=filled?SheetPaper:today?accent:muted?RGB(146,146,151):foreground;
+        if(item.itemState&ODS_DISABLED)ink=RGB(182,183,188);
+        if(choice){
+            if(selected){
+                Gdiplus::Graphics graphics(dc);graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::Pen pen(todo_ui::Color(accent),1.6f*scale);
+                const float y=(r.bottom+r.top)*.5f;
+                graphics.DrawLine(&pen,7.f*scale,y,10.f*scale,y+3.f*scale);
+                graphics.DrawLine(&pen,10.f*scale,y+3.f*scale,16.f*scale,y-4.f*scale);
+            }
+            r.left+=Px(24,dpi);r.right-=Px(8,dpi);
+        }
+        direct_write::Style style;
+        style.size=static_cast<float>(Px(static_cast<float>(fontSize),dpi));
+        style.flags=(choice?DT_LEFT:DT_CENTER)|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX;
+        direct_write::Draw(dc,Text(item.hwndItem),r,ink,style);
+        return;
+    }
     if(appearance==Appearance::Swatch) {
         Gdiplus::Graphics graphics(dc);graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         const float scale=static_cast<float>(dpi)/96.f,diameter=22*scale;

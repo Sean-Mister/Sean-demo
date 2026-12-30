@@ -5,7 +5,7 @@
 namespace lume::minimize_animation {
 enum class Engine { Modern, Classic };
 struct Preferences {
-    bool enabled = false;
+    bool enabled = true;
     int durationMs = 450;
     bool restore = true;
     bool launch = true;  // "展开动画": new windows open out of the Dock (or taskbar)

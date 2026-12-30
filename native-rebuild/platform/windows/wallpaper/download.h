@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace lume::platform::windows::wallpaper {
 
@@ -41,6 +42,8 @@ struct DownloadOptions {
     ProtectedWriterFactory protectedWriter;
     // Explicit fixture-only escape hatch. Production callers leave this false.
     bool allowLoopbackForTests = false;
+    // Short-lived URL from this download's ticket. Never part of a catalog or library entry.
+    std::string memberDeliveryUrl{};
 };
 
 struct CatalogFetchOptions {
@@ -50,7 +53,19 @@ struct CatalogFetchOptions {
     bool allowLoopbackForTests = false;
     // Refresh short-preview metadata without fetching the much larger image catalog.
     bool videoOnly = false;
+    bool imageOnly = false;
+    bool mixedCollection = false; // A curated single manifest can contain images and videos.
 };
+
+struct CatalogSlice {
+    std::string bytes, etag, error;
+    std::uint64_t total = 0;
+};
+
+// Worker only. Start with offset 0 and no tag; subsequent chunks require
+// the exact quoted strong ETag returned with the first chunk.
+CatalogSlice FetchCatalogSlice(bool images, std::uint64_t offset,
+    const std::string& etag, const std::atomic<bool>& cancel) noexcept;
 
 // Native authenticated cache v2. A per-library 32-byte key is protected using
 // DPAPI CurrentUser in root/cache-key.bin. No legacy cache migration is attempted.
@@ -78,6 +93,13 @@ ProtectedWriterFactory MakeProtectedWriterFactory(const std::string& libraryRoot
 using VideoCatalogReady = std::function<void(const lume::wallpaper::CatalogResult&)>;
 lume::wallpaper::CatalogResult FetchCatalog(const std::atomic<bool>& cancel,
     const CatalogFetchOptions& options = {}, const VideoCatalogReady& videosReady = {}) noexcept;
+// The gallery shares a WinHTTP session across its concurrent cover requests.
+// Opening the first connection remains worker-only, after a disk cache miss.
+class ThumbnailTransport;
+std::shared_ptr<ThumbnailTransport> MakeThumbnailTransport();
+std::vector<unsigned char> FetchThumbnailBytes(const std::string& url, const std::atomic<bool>& cancel,
+    bool preview = false, ThumbnailTransport* transport = nullptr) noexcept;
+std::vector<unsigned char> FetchPreviewClip(const std::string& url, const std::atomic<bool>& cancel) noexcept;
 DownloadResult Download(const lume::wallpaper::CatalogItem& item, const std::string& destination,
     const std::atomic<bool>& cancel, const ProgressCallback& progress = {},
     const DownloadOptions& options = {}) noexcept;

@@ -24,7 +24,9 @@ void Expect(bool value, const char* reason) {
 }
 class Server {
 public:
-    explicit Server(std::vector<std::string> replies, int delayMs = 0) {
+    using Responder = std::function<std::string(const std::string&)>;
+    explicit Server(std::vector<std::string> replies, int delayMs = 0, Responder respond = {},
+                    std::function<void()> afterFirstChunk = {}) {
         listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         sockaddr_in address{}; address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -34,24 +36,34 @@ public:
         int length = sizeof(address);
         getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length);
         port_ = ntohs(address.sin_port);
-        worker_ = std::thread([this, replies = std::move(replies), delayMs] {
-            for (const auto& reply : replies) {
+        worker_ = std::thread([this, replies = std::move(replies), delayMs, respond = std::move(respond),
+                               afterFirstChunk = std::move(afterFirstChunk)]() mutable {
+            for (auto& reply : replies) {
                 auto client = accept(listener_, nullptr, nullptr);
                 if (client == INVALID_SOCKET) break;
                 char bytes[4096];
                 DWORD timeout = 3000;
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-                const auto got = recv(client, bytes, sizeof(bytes), 0);
-                { std::lock_guard<std::mutex> lock(mutex_); headers_.emplace_back(bytes, got > 0 ? static_cast<std::size_t>(got) : 0); }
+                std::string request;
+                while (request.size() < 16384 && request.find("\r\n\r\n") == std::string::npos) {
+                    const auto got = recv(client, bytes, sizeof(bytes), 0);
+                    if (got <= 0) break;
+                    request.append(bytes, got);
+                }
+                { std::lock_guard<std::mutex> lock(mutex_); headers_.push_back(request); }
                 ++requests;
+                if (respond) reply = respond(request);
                 for (int elapsed = 0; elapsed < delayMs && !stopped_; elapsed += 10)
                     std::this_thread::sleep_for(10ms);
                 std::size_t sent = 0;
+                const auto firstChunk = reply.find("\r\n\r\n") + 4 + 8192;
                 while (sent < reply.size() && !stopped_) {
+                    const auto end = afterFirstChunk && sent < firstChunk ? std::min(firstChunk,reply.size()) : reply.size();
                     const auto count = send(client, reply.data() + sent,
-                        static_cast<int>(std::min<std::size_t>(16384, reply.size() - sent)), 0);
+                        static_cast<int>(std::min<std::size_t>(16384, end - sent)), 0);
                     if (count <= 0) break;
                     sent += static_cast<std::size_t>(count);
+                    if (sent == firstChunk && afterFirstChunk) afterFirstChunk();
                 }
                 shutdown(client, SD_BOTH); closesocket(client);
                 if (stopped_) break;
@@ -141,6 +153,47 @@ void ResumeShortBody(const std::filesystem::path& base) {
     const std::string encoded{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     Expect(encoded == std::string("LUMEWP02") + ";89", "resumed bytes form the verified file once");
 }
+void MemberDelivery(const std::filesystem::path& base) {
+    std::atomic<bool> cancel{false};
+    const std::string query = "?lumesig=0123456789abcdef0123456789abcdef&lumets=1798400000";
+    auto options = Options();
+    const auto run = [&](Server& member, Server& standard) {
+        options.memberDeliveryUrl = member.Url() + query;
+        return Download(Item(standard.Url()), (base / "delivery.apk").u8string(), cancel, {}, options);
+    };
+    {
+        Server member({Response("abc")}), standard({Response("bad")});
+        Expect(run(member, standard).ok && member.requests == 1 && !standard.requests &&
+            member.Headers().front().find("/lume/test.mp4" + query + " ") != std::string::npos,
+            "deliver the signed path and query without issuing a second download");
+    }
+    {
+        Server member({"HTTP/1.1 200 Fixture\r\nContent-Type: video/mp4\r\nContent-Length: 3\r\nConnection: close\r\n\r\na"});
+        Server standard({"HTTP/1.1 206 Fixture\r\nContent-Type: video/mp4\r\nContent-Range: bytes 1-2/3\r\n"
+            "Content-Length: 2\r\nConnection: close\r\n\r\nbc"});
+        Expect(run(member, standard).ok && member.requests == 1 && standard.requests == 1,
+            "continue a short member response on the standard CDN with the same writer and digest");
+        const auto request = standard.Headers().front();
+        Expect(request.find("Range: bytes=1-2") != std::string::npos && request.find("lumesig") == std::string::npos,
+            "only fetch missing bytes and never forward member query parameters");
+    }
+    {
+        Server redirect({Response("bad")}), standard({Response("abc")});
+        Server member({"HTTP/1.1 302 Found\r\nLocation: " + redirect.Url() +
+            "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+        Expect(run(member, standard).ok && !redirect.requests && member.requests == 1 && standard.requests == 1,
+            "a signed transfer never follows a redirect, even to another allowed endpoint");
+    }
+    {
+        Server member({Response("bad")}), standard({Response("abc")});
+        const auto result = run(member, standard);
+        Expect(!result.ok && result.error == "WALLPAPER_SHA256_MISMATCH" && !standard.requests,
+            "a bad final digest is terminal, not a route failure");
+    }
+    const auto signedUrl = "https://vip-static.lumedesktop.com/lume/wallpapers/official/videos/test.mp4" + query;
+    Expect(Download(Item(signedUrl), (base / "invalid.apk").u8string(), cancel, {}, options).error ==
+        "WALLPAPER_DOWNLOAD_URL_INVALID", "member delivery cannot become a catalog source");
+}
 void FailureDoesNotPublish(const std::filesystem::path& base) {
     Server server({Response("abd")});
     const auto target = base / "unchanged.apk";
@@ -171,6 +224,62 @@ void Cancellation(const std::filesystem::path& base) {
     Expect(result.cancelled && !result.ok && std::chrono::steady_clock::now() - cancelledAt < 1s,
         "cancellation has a distinct terminal result");
     Expect(!std::filesystem::exists(base / "cancel.apk"), "cancelled transfer does not publish");
+}
+void SlowFirstChunk(const std::filesystem::path& base) {
+    // Hold the remaining bytes until the first 8 KiB have reached the UI.
+    // A large fixed read otherwise hides progress on a slow connection.
+    std::atomic<bool> cancel{false}, early{false};
+    std::promise<void> arrived;
+    auto signal = arrived.get_future();
+    const std::string body(1024*1024,'a');
+    Server server({Response(body)},0,{},[&] { early = signal.wait_for(2s)==std::future_status::ready; });
+    auto item=Item(server.Url());
+    item.sizeBytes=body.size();
+    item.sha256="9bc1b2a288b26af7257a36277ae3816a7d4f16e89c1e7e77d0a5c48bad62b360";
+    std::uint64_t first=0;
+    const auto result=Download(item,(base/"slow.apk").u8string(),cancel,[&](const DownloadProgress& p) {
+        if (!first && p.receivedBytes) { first=p.receivedBytes; arrived.set_value(); }
+    },Options());
+    Expect(early && first<=8192 && result.ok && result.receivedBytes==body.size() && server.requests==1,
+        "report a slow first chunk before the rest is released and finish the same verified request");
+}
+void ParallelGap(const std::filesystem::path& base) {
+    // The first range breaks part-way through. Later ranges complete while
+    // the edge returns three temporary errors for the gap.
+    constexpr std::size_t part = 2 * 1024 * 1024, partial = 65536;
+    const auto body = std::string(part, 'a') + std::string(part, 'b') + "end";
+    unsigned retries = 0;
+    // A member URL can expire while parallel requests are being scheduled.
+    Server expired(std::vector<std::string>(3, Response({}, 403)));
+    Server server(std::vector<std::string>(12), 0, [&](const std::string& request) {
+        const auto pos = request.find("Range: bytes=");
+        Expect(pos != std::string::npos && request.find("lumesig") == std::string::npos,
+            "large media keeps ranges, not signatures, on the standard CDN");
+        const auto dash = request.find('-', pos);
+        const auto first = std::stoul(request.substr(pos + 13));
+        const auto last = std::stoul(request.substr(dash + 1));
+        Expect(last < body.size() && first <= last, "valid range in parallel recovery");
+        if (first == partial && ++retries <= 3) return Response({}, 503);
+        const auto length = last - first + 1;
+        return "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes " +
+            std::to_string(first) + "-" + std::to_string(last) + "/" + std::to_string(body.size()) +
+            "\r\nContent-Length: " + std::to_string(length) + "\r\nConnection: close\r\n\r\n" +
+            body.substr(first, first == 0 ? partial : length);
+    });
+    auto item = Item(server.Url());
+    item.sizeBytes = body.size();
+    item.sha256 = "500ccc54bf403eee125fd95529d35b7a671cb3ac0268908416cff9ff34dd9817";
+    auto options = Options();
+    options.memberDeliveryUrl = expired.Url() + "?lumesig=0123456789abcdef0123456789abcdef&lumets=1798400000";
+    options.protectedWriter = MakeProtectedWriterFactory(base.u8string());
+    std::atomic<bool> cancel{false};
+    std::uint64_t previous = 0;
+    auto result = Download(item, (base / "parallel.apk").u8string(), cancel, [&](const auto& p) {
+        Expect(p.receivedBytes >= previous && p.receivedBytes <= item.sizeBytes, "download progress never goes backwards");
+        previous = p.receivedBytes;
+    }, options);
+    Expect(result.ok && previous == body.size() && expired.requests >= 1 && expired.requests <= 3 && server.requests == 7,
+        "only retry missing range bytes; preserve completed siblings and verify encrypted output");
 }
 void CancelWithExclusiveWriter(const std::filesystem::path& base) {
     const auto root=base/"cancel-exclusive";
@@ -306,6 +415,17 @@ void PartialCatalogs() {
             result.items.size() == 1 && videos.requests == 1 && images.requests == 0,
             "preview metadata refresh fetches only videos and leaves the image collection untouched");
     }
+    {
+        std::atomic<bool> cancel{false};
+        Server videos({Response(Manifest(true), 200, "application/json")});
+        Server images({Response(Manifest(false), 200, "application/json")});
+        CatalogFetchOptions options{videos.Url(), images.Url(), true};
+        options.imageOnly = true;
+        const auto result = FetchCatalog(cancel, options);
+        Expect(result.error.empty() && !result.videoCatalogLoaded && result.imageCatalogLoaded &&
+            result.items.size() == 1 && videos.requests == 0 && images.requests == 1,
+            "requesting static images later does not fetch the video catalog again");
+    }
     std::atomic<bool> cancel{false};
     {
         // {"wallpapers":[]} gzip encoded, as a compressing CDN returns it.
@@ -414,6 +534,9 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(base);
     SuccessAndRetry(base);
     ResumeShortBody(base);
+    MemberDelivery(base);
+    SlowFirstChunk(base);
+    ParallelGap(base);
     FailureDoesNotPublish(base);
     Cancellation(base);
     CancelWithExclusiveWriter(base);

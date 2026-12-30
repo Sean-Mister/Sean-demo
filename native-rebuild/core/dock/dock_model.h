@@ -65,6 +65,7 @@ struct Preferences {
     int reflectionTransparency = DefaultReflectionTransparency;
     bool systemTray = false;   // retired status strip; kept only so old files round-trip
     bool controlCenter = true; // Lume control center at the right edge
+    bool statusIcons = false; // Optional desktop controls, separate from the retired systemTray.
     bool showNotificationArea = true;
     bool showRunning = true;   // separate running-app section; pinned running state is retained
     bool runningPreview = false;
@@ -86,7 +87,7 @@ struct Preferences {
     int iconSpacing = DefaultIconSpacing;  // DIPs before iconScale is applied
     int launchpadScale=DefaultLaunchpadScale;
     int launchpadIconScale=DefaultLaunchpadIconScale;
-    bool launchpadMaximized = false;      // the launchpad fills the work area above the Dock
+    bool launchpadMaximized = false;      // full-screen launchpad, with the Dock kept in front
     bool lumeVisible = true;              // whether the Lume manager icon is shown
     int lumePosition = 0;                 // insertion slot among pinned items (0 = first)
     std::vector<std::string> pinned;  // Dock order around the optional Lume item.
@@ -99,7 +100,7 @@ struct Preferences {
 using TextKey = organizer::TextKey;
 bool Valid(const Preferences&, const TextKey& pathKey);
 bool Encode(const Preferences&, std::string& output);
-bool Decode(const std::string& input, Preferences& output, const TextKey& pathKey);
+bool Decode(const std::string& input, Preferences& output, const TextKey& pathKey, bool defaultAnimation = false);
 
 struct Entry {
     std::string path, name;
@@ -134,6 +135,8 @@ struct RunningApp {
     bool asWindows = false;  // shown as its window thumbnails instead of a running icon
     std::uint64_t frontWindow = 0;
     std::vector<std::uint64_t> windows;
+    std::string appId; // Runtime identity, never a filesystem path or command.
+    bool sharedHost = false;
 };
 // A program window shown at the end of the Dock as a live thumbnail: every
 // window of a program that is not pinned, and minimized windows of pinned ones.
@@ -158,6 +161,7 @@ struct Item {
     std::string runningProgram;
     std::vector<std::uint64_t> animationWindows;
     std::vector<std::string> collectionPrograms;  // resolved targets, including apps that have not started yet
+    std::string appId;
 };
 // Items the user can drag to a new place, and drag off the Dock to remove.
 bool Movable(const Item&);
@@ -176,13 +180,18 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             bool lumeVisible = true, int lumePosition = 0,
                             std::string_view lumePath = {}, bool systemTray = false, bool showRunning = true,
-                            bool runningPreview = false);
+                            bool runningPreview = false, const std::vector<std::string>& pinIds = {});
 std::vector<Item> DockItemsFor(const Preferences&, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             std::string_view lumePath = {}, bool managerOpen = false,
-                            const std::map<std::string, std::vector<std::string>>& collectionTargets = {});
+                            const std::map<std::string, std::vector<std::string>>& collectionTargets = {},
+                            const std::vector<std::string>& pinIds = {});
 
 enum class Change { Invalid, Unchanged, Changed, Limit };
+// Updates saved references after a file or folder has already been renamed.
+// Folder descendants follow the new prefix and colliding references are kept once.
+// Collection identities and the Lume insertion slot stay attached to their items.
+Change RenameItemPaths(Preferences&, std::string_view oldPath, std::string_view newPath, const TextKey& pathKey);
 Change Pin(Preferences&, std::string_view path, const TextKey& pathKey);
 Change Unpin(Preferences&, std::string_view path, const TextKey& pathKey);
 bool IsPinned(const Preferences&, std::string_view path, const TextKey& pathKey);

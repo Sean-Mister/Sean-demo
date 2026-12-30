@@ -10,10 +10,10 @@
 // Audio spectrum widget: a row of rainbow bars drawn from what the computer
 // is playing (system loopback). Pure model, settings and analysis only.
 namespace lume::spectrum {
-inline constexpr widget::Limits WindowLimits{880,300,200,60,2640,600};
+inline constexpr auto WindowLimits=widget::DesktopWidgetLimits({400,190,200,60,2640,600});
 inline constexpr int MinBarWidth=2,MaxBarWidth=24;
 inline constexpr int MinBarGap=0,MaxBarGap=12;
-// 组件大小: percent of the default width; the current aspect ratio is kept.
+// 组件大小: percent of the default width and height; the baseline aspect ratio is kept.
 inline constexpr int MinScale=50,MaxScale=300;
 
 // Each look keeps its own settings, so switching styles never loses the
@@ -38,7 +38,7 @@ struct Preferences {
 };
 const char* StyleName(Style);
 int ScalePercent(const widget::Preferences&);
-// Window bounds at `percent` of the default width, same aspect, within limits.
+// Window bounds at `percent` of the shared rectangular widget baseline.
 widget::Preferences Scaled(widget::Preferences,int percent);
 bool DecodePreferences(const std::string&,Preferences&);
 bool EncodePreferences(const Preferences&,std::string&);

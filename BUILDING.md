@@ -1,111 +1,42 @@
-# 构建说明
+# 在 Windows 上构建 Lume 1.2.0
 
-只支持在 Windows x64 上构建，产物是 x64 程序。以下版本是官方构建实际使用的版本；更新的版本通常也可以，
-但不保证与官方安装包逐字节一致。
+## 环境
 
-## 1. 环境
+- Windows x64；Visual Studio 2022 或 Build Tools 2022，选择“使用 C++ 的桌面开发”，包括 MSVC v143 x64/x86、Windows SDK（含 C++/WinRT）和 C++ CMake 工具。建议 MSVC 14.44、Windows SDK 10.0.26100。
+- CMake 3.25 或更新版本、Ninja、PowerShell 7（`pwsh.exe`）、Node.js 22 或更新版本。Node 仅用于校验任务栏依赖，不需要 npm 安装依赖。
+- 制作安装器另需 Inno Setup 6（`ISCC.exe`）、支持该安装包的 innounp（已测试 2.67.9）。可通过 `PATH`、`-Iscc` 和 `-InnoUnp` 指定。
 
-| 工具 | 官方构建版本 | 说明 |
-|---|---|---|
-| Windows | 10 / 11 x64 | |
-| Visual Studio 2022 Build Tools | MSVC 14.44（cl 19.44.35227） | 安装“使用 C++ 的桌面开发”工作负载，包括 MSVC x64/x86 生成工具、Windows SDK、C++ CMake 工具 |
-| Windows SDK | 10.0.26100.0 | 需包含 C++/WinRT 头文件（`cppwinrt/winrt/Windows.Graphics.Capture.h`），材质模块要用 |
-| CMake | 3.25 或更高（官方用 4.3.2） | |
-| Ninja | 1.13.2 | 或使用 Build Tools 自带的 Ninja |
-| PowerShell | Windows PowerShell 5.1 或 PowerShell 7 | 构建材质 DLL、打包脚本 |
-| Node.js | 24.x（官方用 24.15.0） | 只用于运行界面测试和重新生成音乐特效包（可选） |
-| Inno Setup | 6.x | 只用于生成安装程序（可选） |
-| innounp | 任意版本 | 打包脚本用它解开安装包做校验（可选） |
+请把 ZIP 完整解压到可写的本地目录，例如 `D:\src\Lume`。从源码根目录运行以下命令，不需要 Git 历史、本机开发脚本或开发者的证书。建议避免过深的目录，以免触发 Windows 工具链路径限制。
 
-首次配置时 CMake 会从 nuget.org 下载固定版本的 WebView2 SDK（1.0.2903.40，校验 SHA-256），
-需要能访问网络；下载后缓存在 `build-artifacts/dependencies/`。如果代理或防火墙导致下载失败
-（例如报 `SSL peer certificate ... was not OK`），可以手动下载
-`https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg`，
-改名为 `sdk.zip` 放到 `build-artifacts/dependencies/webview2-1.0.2903.40/`，CMake 会校验它的 SHA-256。
-客户端界面使用的第三方源码与资源随仓库提供。在线音乐运行库另有固定版本的 npm 依赖；生成包含该运行库的安装包时，还需要访问 npm、Node.js 下载站以及锁文件记录的上游地址。
-
-## 2. 编译
-
-在 “x64 Native Tools Command Prompt for VS 2022”（或先运行 `vcvars64.bat`）里，进入本仓库根目录：
-
-```bat
-chcp 65001
-cd native-rebuild
-cmake --preset windows-release
-cmake --build --preset windows-release
-```
-
-`chcp 65001` 让 Ninja 正确识别中文系统下编译器的依赖输出，建议保留。
-
-产物在 `build-artifacts/native-rebuild/release/`（与 `native-rebuild/` 同级）。主要文件：
-
-- `LumeShell.exe`：主程序；`LumeLauncher.exe`：启动器
-- `LumeMusicHost.exe`、`LumeIconHost.exe`、`LumeMinimizeHost*.exe`：辅助进程
-- `LumeGlass.dll`：材质；`lume-mpv-stream.dll`：mpv 插件
-- `ui/`：界面网页资源；`taskbar-runtime/`：任务栏核心
-
-直接运行 `LumeShell.exe` 即可启动。壁纸播放还需要 mpv：把 `mpv.exe`（及其 `d3dcompiler_43.dll`）
-放到 `build-artifacts/native-rebuild/wallpaper-runtime/`，或从已安装的 Lume 目录的 `wallpaper-runtime/` 复制。
-
-## 3. 测试
-
-```bat
-ctest --preset windows-release
-```
-
-界面测试（在 `native-rebuild/ui/` 下）：
-
-```bat
-node --test tests/
-```
-
-部分测试依赖桌面环境（真实窗口、显卡、Edge），在无桌面的环境中会失败或跳过。
-
-## 4. 生成安装程序（可选）
-
-在线音乐运行库的源码位于 `native-rebuild/music-runtime/`，Folia 适配器原始源码、修改记录和许可保存在其 `vendor/` 下。生成运行库需要官方 Node.js 24.15.0，在 `native-rebuild/` 下运行：
+## 编译客户端
 
 ```powershell
-.\tools\build-folia-runtime.ps1 -Destination ..\build-artifacts\music-runtime-stage -NodePath 'C:\Program Files\nodejs\node.exe'
+.\Build.cmd
 ```
 
-目标目录须为空。构建脚本使用锁文件安装依赖，生成运行库清单并核对哈希。打包时可以通过 `-MusicRuntimeRoot <运行库目录>` 复用已验证的运行库。
+脚本通过 `vswhere` 加载 x64 MSVC 环境，使用 `native-rebuild` 下的 `settings-shell` 预设。输出为 `build-artifacts\native-rebuild\settings-shell\LumeShell.exe`。此步骤不需要下载安装器；只编译时缺少独立分发的任务栏组件、动态壁纸播放器和部分字体。可设置环境变量 `CMAKE_BUILD_PARALLEL_LEVEL` 限制编译并行度。
 
-需要 Inno Setup 6 和 innounp。默认在 `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe` 和 WinGet 的 innounp 位置查找，
-也可以用环境变量 `LUME_ISCC`、`LUME_INNOUNP` 指定。还需要上一节提到的 `wallpaper-runtime/mpv.exe`。
+## 生成安装包
 
-打包脚本要求源码在一个干净的 git 工作区里（它记录源码提交号）。在仓库根目录先 `git init` 并提交一次，然后：
+在 [1.2.0 发布页](https://github.com/HloongDev/Lumedesktop/releases/tag/v1.2.0) 下载 `LumeSetup-1.2.0.exe`。任选一种方式：
 
-```bat
-cd native-rebuild
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\scripts\package-original-pages.ps1 ^
-  -IncludeWallpaperValidationRuntime -WallpaperValidationOnly -VerificationMode Quick -OutputDirectory <输出目录>
+```powershell
+.\Build.cmd -Installer "D:\Downloads\LumeSetup-1.2.0.exe"
+.\Build.cmd -AppDir "D:\Apps\Lume"
 ```
 
-## 5. 重新生成音乐特效包（可选）
+第一种方式校验安装包的 SHA-256 后按文件名提取所需依赖，不运行安装器。第二种方式从现有 1.2.0 安装目录读取同一组依赖。路径必须指向含 `taskbar-runtime`、`wallpaper-runtime` 和 `ui` 的目录。若找不到工具，可运行：
 
-`native-rebuild/ui/music-visualizers/vendor/`、`ui/music-effects/reference/` 等目录里的 `.js`
-是由同目录 `source/` 下的原始源码用 esbuild 0.25.12 生成的，生成脚本在 `native-rebuild/ui/tools/`。
-直接使用已生成的文件即可构建；要修改特效时：
-
-```bat
-set LUME_ESBUILD_PATH=<esbuild 0.25.12 的 node_modules/esbuild 目录>
-node tools/extract-music-3d.mjs
-node tools/extract-music-3d.mjs --check
+```powershell
+.\Build.cmd -Installer "D:\Downloads\LumeSetup-1.2.0.exe" -Iscc "D:\Tools\Inno Setup 6\ISCC.exe" -InnoUnp "D:\Tools\innounp.exe"
 ```
 
-各目录的 `manifest.json` 记录了所有输入和输出的 SHA-256，`--check` 会逐字节核对。
+`Prepare-Runtime.ps1` 校验并准备 `mpv.exe`、`d3dcompiler_43.dll` 和 6 个时钟字体。`Prepare-Taskbar.ps1` 校验并准备含 x64、ARM64、运行库、框架及许可的 38 项任务栏依赖。对应的 TranslucentTB 源码版本和修改见 [SOURCE.md](native-rebuild/vendor/taskbar-runtime/2026.1/SOURCE.md)。外部文件的使用条款见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
-## 6. 目录结构
+其余文件从本仓库编译或按清单复制。安装包输出到 `build-artifacts\native-rebuild\package-remake\<时间戳>\LumeSetup-1.2.0.exe`。打包脚本解包校验文件数量、每项 SHA-256、版本、安装目录规则和播放器启动。查看同目录的 `verification.json`、`build.log`、`compile.log` 和 `extract.log`。这些本地文件可能包含你的目录名，请勿原样公开。
 
-| 目录 | 内容 |
-|---|---|
-| `native-rebuild/apps/` | 各程序入口：shell（主程序）、launcher、music-host 等 |
-| `native-rebuild/core/` | 与平台无关的模型与逻辑 |
-| `native-rebuild/platform/windows/` | Windows 实现：窗口、壁纸、任务栏、组件、材质、音乐协议 |
-| `native-rebuild/ui/` | 设置与音乐界面（WebView2 页面，原生 ES 模块，无需打包） |
-| `native-rebuild/music-runtime/` | 在线音乐运行库、固定依赖清单与 Folia 适配器源码 |
-| `native-rebuild/vendor/` | 随附的第三方代码与运行时 |
-| `native-rebuild/tests/` | 单元测试与打包脚本 |
-| `native-rebuild/packaging/` | Inno Setup 安装脚本 |
-| `native-rebuild/cmake/` | CMake 模块 |
+## 与签名发行版的区别
+
+`SOURCE-REVISION.txt` 标记客户端基线和正式安装包摘要。公开版保留客户端实现及安装器逻辑，调整了路径、字符集、依赖获取方式和来源说明中的本机路径。默认本地打包不签名，包含 97 个应用文件；正式版的 110 个文件另含 10 个通知身份文件和 3 个外部图标。自编译版不自动注册已签名的 Windows 通知身份，依赖它的通知功能可能受限。
+
+签名、通知身份清单、编译路径和时间戳会影响二进制内容。正式安装包的哈希只用于核对输入，不应拿它检查自编译安装器。打包不会启动安装或修改已有安装。自行运行安装器会使用与正式版相同的应用标识，建议在独立测试系统中验证安装和升级。

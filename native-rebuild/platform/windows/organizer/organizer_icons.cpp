@@ -32,6 +32,7 @@ struct OrganizerIconCache::Impl {
         unsigned requestedSize=0;
         ULONGLONG retryAfter=0;
         std::uint64_t used=0;
+        bool refreshNeeded=false;
     };
     Impl(Loader loader,bool keepRecent,std::size_t maxWanted)
         : loader(std::move(loader)),keepRecent(keepRecent),maxWanted(maxWanted){}
@@ -89,7 +90,7 @@ struct OrganizerIconCache::Impl {
             for(const auto& path:paths){
                 const auto found=cache.find(path);
                 if((found==cache.end()||found->second.requestedSize!=requestedSize)&&
-                   !(path==loading&&loadingSize==requestedSize)&&
+                   !(path==loading&&loadingSize==requestedSize&&loadingEpoch==epoch)&&
                    queued.insert(path).second)queue.push_back(path);
             }
             // The worker changes accepting under this same lock before ending
@@ -113,12 +114,13 @@ struct OrganizerIconCache::Impl {
         OrganizerIconExtractor extractor;
         ++workers;ready.set_value(true);
         for(;;){
-            std::wstring path;unsigned pixelSize=0;
+            std::wstring path;unsigned pixelSize=0;std::uint64_t jobEpoch=0;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if(cancelled||queue.empty()){accepting=false;break;}
                 path=std::move(queue.front());queue.pop_front();loading=path;
                 pixelSize=requestedSize;loadingSize=pixelSize;
+                jobEpoch=loadingEpoch=epoch;
                 ++attempts[path];
             }
             std::shared_ptr<const WidgetBitmap> pixels;
@@ -131,6 +133,7 @@ struct OrganizerIconCache::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 loading.clear();loadingSize=0;
                 if(cancelled){accepting=false;break;}
+                if(jobEpoch!=epoch)continue;
                 const bool active=wanted.count(path)!=0;
                 if((active||keepRecent)&&pixelSize==requestedSize){
                     // A cold Shell lookup may fail once. Retry only inside this
@@ -139,6 +142,7 @@ struct OrganizerIconCache::Impl {
                     if(!pixels&&active&&attempts[path]%2==1&&attempts[path]<6)queue.push_back(path);
                     else{
                         auto& entry=cache[path];
+                        entry.refreshNeeded=!pixels&&static_cast<bool>(entry.pixels);
                         if(pixels)entry.pixels=std::move(pixels);
                         entry.used=++useSerial;
                         entry.retryAfter=GetTickCount64()+(attempts[path]<=2?5000:30000);
@@ -156,13 +160,34 @@ struct OrganizerIconCache::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             for(auto& [path,entry]:cache)
-                if(wanted.count(path)&&!entry.pixels&&entry.requestedSize==requestedSize&&attempts[path]<6&&GetTickCount64()>=entry.retryAfter){
+                if(wanted.count(path)&&(!entry.pixels||entry.refreshNeeded)&&entry.requestedSize==requestedSize&&attempts[path]<6&&GetTickCount64()>=entry.retryAfter){
                     entry.requestedSize=0;retry=true;
                 }
             if(!retry)return true;
             paths.assign(wanted.begin(),wanted.end());callback=notify;size=requestedSize;
         }
         return SetPaths(paths,std::move(callback),size);
+    }
+    bool Invalidate(const std::vector<std::wstring>& paths){
+        for(const auto& path:paths)
+            if(!Local(path)&&!IsDockShellTarget(path))return false;
+        std::vector<std::wstring> active;Notify callback;unsigned size=0;bool changed=false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for(const auto& path:paths){
+                const auto found=cache.find(path);
+                if(found==cache.end()&&!wanted.count(path))continue;
+                if(found!=cache.end())found->second.requestedSize=0;
+                attempts.erase(path);changed=true;
+            }
+            if(!changed)return true;
+            // One epoch also rejects a read already in flight. SetPaths
+            // queues that interrupted path again if it is still wanted.
+            ++epoch;
+            active.assign(wanted.begin(),wanted.end());callback=notify;size=requestedSize;
+        }
+        if(active.empty())return true;
+        return SetPaths(active,std::move(callback),size);
     }
     void Suspend(){
         cancelled=true;
@@ -187,12 +212,13 @@ struct OrganizerIconCache::Impl {
     std::map<std::wstring,unsigned> attempts;
     std::deque<std::wstring> queue;std::wstring loading;
     unsigned requestedSize=64,loadingSize=0;
-    std::uint64_t useSerial=0;
+    std::uint64_t useSerial=0,epoch=0,loadingEpoch=0;
 };
 OrganizerIconCache::OrganizerIconCache(Loader loader,bool keepRecent,std::size_t maxWanted)
     :impl_(std::make_unique<Impl>(std::move(loader),keepRecent,maxWanted)){}
 OrganizerIconCache::~OrganizerIconCache()=default;
 bool OrganizerIconCache::SetPaths(const std::vector<std::wstring>& paths,Notify notify,unsigned pixelSize){return impl_->SetPaths(paths,std::move(notify),pixelSize);}
+bool OrganizerIconCache::Invalidate(const std::vector<std::wstring>& paths){return impl_->Invalidate(paths);}
 bool OrganizerIconCache::RetryMissing(){return impl_->RetryMissing();}
 std::shared_ptr<const WidgetBitmap> OrganizerIconCache::Find(const std::wstring& path)const{return impl_->Find(path);}
 std::size_t OrganizerIconCache::CachedPaths()const{std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->cache.size();}

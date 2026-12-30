@@ -3,6 +3,7 @@
 #include "platform/windows/widget_ui/widget_corner.h"
 #include "platform/windows/calendar/calendar_css_shadow.h"
 #include "core/calendar/lunar_calendar.h"
+#include "core/calendar/time_progress.h"
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -696,6 +697,33 @@ void DrawSquareCalendar(Canvas& c,float w,float h,const calendar::CalendarModel&
         const int days=DaysToSpringFestival(today);
         c.Text(days==0?L"今天过年":days>0?L"距离过年还有 "+std::to_wstring(days)+L"天":L"",at(0,122,152,15),9.5f*k,text,semi);
         break;}
+    case calendar::Theme::Progress:{
+        SYSTEMTIME now{};GetLocalTime(&now);
+        const auto progress=calendar::TimeProgress(today,now.wHour*3600+now.wMinute*60+now.wSecond);
+        c.Text(day,at(13,6,125,54),49*k,text,bold,false);
+        auto label=TodoWide(std::string(details.lunarDate));
+        if(label.empty())label=std::to_wstring(today.month)+L"月"+std::to_wstring(today.day)+L"日";
+        label+=L"  周"+std::wstring(kDays[weekday]);
+        c.Text(label,at(14,60,126,17),10.5f*k,accent,semi,false,true);
+        c.Line(ox+14*k,oy+84*k,ox+138*k,oy+84*k,Color(prefs.TextColor(),.17f),.7f*k);
+        constexpr const wchar_t* labels[]{L"今日剩余",L"本月剩余",L"今年剩余"};
+        for(int i=0;i<3;++i){
+            const float x=ox+(34+i*42)*k,y=oy+111*k,r=15*k;
+            c.Ellipse({x-r,y-r,2*r,2*r},Color(prefs.HighlightColor(),.2f),5*k);
+            const double left=std::clamp(1-progress[i],0.,1.);
+            const int segments=std::max(1,static_cast<int>(std::ceil(left*90)));
+            for(int n=0;n<segments;++n){
+                const double a=6.283185307179586*left*n/segments,b=6.283185307179586*left*(n+1)/segments;
+                c.Line(x+static_cast<float>(std::sin(a))*r,y-static_cast<float>(std::cos(a))*r,
+                    x+static_cast<float>(std::sin(b))*r,y-static_cast<float>(std::cos(b))*r,accent,5*k);
+            }
+            c.Ellipse({x-2.5f*k,y-r-2.5f*k,5*k,5*k},accent);
+            const double end=6.283185307179586*left;
+            c.Ellipse({x+static_cast<float>(std::sin(end))*r-2.5f*k,y-static_cast<float>(std::cos(end))*r-2.5f*k,5*k,5*k},accent);
+            c.Text(std::to_wstring(static_cast<int>(std::floor(left*100)))+L"%",{x-14*k,y-9*k,28*k,18*k},8*k,accent,bold);
+            c.Text(labels[i],at(13+i*42.f,134,42,13),8.2f*k,dim);
+        }
+        break;}
     case calendar::Theme::Remaining:{
         SYSTEMTIME now{};GetLocalTime(&now);
         const float left=1-static_cast<float>(now.wHour*3600+now.wMinute*60+now.wSecond)/86400;
@@ -772,8 +800,10 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
         return c.Finish(bitmap);
     };
     if(calendar::IsSquare(prefs.theme)) {
-        c.Rounded({0,0,w,h},l.cornerRadius,D2D1::ColorF(0,0,0,1.f/255));
-        if(prefs.MaterialChoice()==calendar::Material::Solid)c.Rounded({0,0,w,h},l.cornerRadius,Color(prefs.PanelColor()));
+        if(!view.foregroundOnly) {
+            c.Rounded({0,0,w,h},l.cornerRadius,D2D1::ColorF(0,0,0,1.f/255));
+            if(prefs.MaterialChoice()==calendar::Material::Solid)c.Rounded({0,0,w,h},l.cornerRadius,Color(prefs.PanelColor()));
+        }
         DrawSquareCalendar(c,w,h,model,prefs);
         if(outputLayout)*outputLayout=l;
         if(agenda)*agenda={};
@@ -782,8 +812,10 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
     if(prefs.theme==calendar::Theme::Island) {
         const auto today=model.Today();
         if(model.Selected()==today&&date.year==today.year&&date.month==today.month)l.islandToday={};
-        c.Rounded({0,0,w,h},l.cornerRadius,D2D1::ColorF(0,0,0,1.f/255));
-        if(prefs.MaterialChoice()==calendar::Material::Solid)c.Rounded({0,0,w,h},l.cornerRadius,Color(prefs.PanelColor()));
+        if(!view.foregroundOnly) {
+            c.Rounded({0,0,w,h},l.cornerRadius,D2D1::ColorF(0,0,0,1.f/255));
+            if(prefs.MaterialChoice()==calendar::Material::Solid)c.Rounded({0,0,w,h},l.cornerRadius,Color(prefs.PanelColor()));
+        }
         DrawIslandCalendar(c,l,model,prefs,view);
         if(outputLayout)*outputLayout=l;
         if(agenda)*agenda={};
@@ -803,10 +835,12 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
     const float titleWidth=split?c.Measure(label,l.monthFont):monthWidth+labelGap+yearWidth;
     l=CalculateCalendarLayout(prefs.theme,w,h,titleWidth,view.agendaOpen,prefs.boardView,rows); l.cornerRadius=panelCorner(l.cornerRadius); if(outputLayout) *outputLayout=l;
     // The same rounded body accepts input for every material, including none.
-    c.Rounded({0,0,w,h},l.cornerRadius,D2D1::ColorF(0,0,0,1.0f/255));
-    if(prefs.MaterialChoice()==calendar::Material::Solid){
-        c.Rounded({0,0,w,h},l.cornerRadius,Color(prefs.PanelColor()));
-        c.Rounded({.5f,.5f,w-1,h-1},l.cornerRadius-.5f,D2D1::ColorF(1,1,1,.08f),1);
+    if(!view.foregroundOnly) {
+        c.Rounded({0,0,w,h},l.cornerRadius,D2D1::ColorF(0,0,0,1.0f/255));
+        if(prefs.MaterialChoice()==calendar::Material::Solid){
+            c.Rounded({0,0,w,h},l.cornerRadius,Color(prefs.PanelColor()));
+            c.Rounded({.5f,.5f,w-1,h-1},l.cornerRadius-.5f,D2D1::ColorF(1,1,1,.08f),1);
+        }
     }
     const auto text=Color(prefs.TextColor()),highlight=Color(prefs.HighlightColor());
     auto covered=[&](CalendarRect r){return view.pickerVisible&&Intersects(r,l.picker);};
@@ -816,13 +850,10 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
         const int index=next?2:0;
         const bool active=!disabled&&view.pressedNavigation==index;
         const bool hover=!disabled&&(view.hover==index||(view.keyboardFocus&&view.focus==index));
-        if(active||hover){
-            c.Rounded(r,r.width/2,active?D2D1::ColorF(0,0,0,.12f):D2D1::ColorF(1,1,1,.08f));
-            c.Rounded(r,r.width/2,D2D1::ColorF(1,1,1,active?.3f:.4f),1);
-        }else if(prefs.MaterialChoice()!=calendar::Material::None&&!view.materialReady){
-            c.Rounded(r,r.width/2,D2D1::ColorF(.706f,.773f,.788f,.14f));
-            c.Rounded(r,r.width/2,D2D1::ColorF(1,1,1,.18f),1);
-        }
+        c.Rounded(r,r.width/2,D2D1::ColorF(0x0d1523u,active||hover?.23f:.16f));
+        const CalendarRect border{r.x+.5f,r.y+.5f,r.width-1,r.height-1};
+        c.Rounded(border,std::max(0.f,(r.width-1)/2),
+            active||hover?D2D1::ColorF(0xa9d8ffu,.75f):D2D1::ColorF(1,1,1,.20f),1);
         c.Chevron(r,next,Color(prefs.TextColor(),disabled?.3f:1),todoTheme?1.0f:l.navScale);
     };
     navigation(l.previous,false,date.year==1&&date.month==1);

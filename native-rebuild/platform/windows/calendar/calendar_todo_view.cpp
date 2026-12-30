@@ -57,7 +57,11 @@ const std::vector<CalendarTimeBlock>& CalendarTodoView::TimeBlocksForDay(calenda
         const float last=end&&end->date==date?end->hour*60.f+end->minute:1440.f;
         blocks.push_back({i,first,std::max(last,first+15),0,1,start,end});
     }
-    std::sort(blocks.begin(),blocks.end(),[](const auto& p,const auto& q){return p.start<q.start;});
+    ArrangeTimeBlocks(blocks);
+    return timeBlocks_.emplace(key,std::move(blocks)).first->second;
+}
+void ArrangeTimeBlocks(std::vector<CalendarTimeBlock>& blocks){
+    std::stable_sort(blocks.begin(),blocks.end(),[](const auto& p,const auto& q){return p.start<q.start;});
     for(std::size_t b=0;b<blocks.size();){
         std::size_t e=b;float end=blocks[b].end;int lanes=0;
         using Active=std::pair<float,int>;
@@ -72,7 +76,6 @@ const std::vector<CalendarTimeBlock>& CalendarTodoView::TimeBlocksForDay(calenda
         for(std::size_t m=b;m<e;++m)blocks[m].lanes=lanes;
         b=e;
     }
-    return timeBlocks_.emplace(key,std::move(blocks)).first->second;
 }
 CalendarAgendaLayout CalculateAgendaLayout(const CalendarLayout& l,float width){
     CalendarAgendaLayout a;a.area=l.agenda;

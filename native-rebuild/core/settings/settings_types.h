@@ -7,7 +7,7 @@
 
 namespace lume::settings {
 
-constexpr std::uint32_t kCurrentSchemaVersion = 3;
+constexpr std::uint32_t kCurrentSchemaVersion = 4;
 
 struct WidgetLayout {
     std::string id;

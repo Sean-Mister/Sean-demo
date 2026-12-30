@@ -17,6 +17,8 @@ struct CalendarTimeBlock {
     std::size_t task=0;float start=0,end=0;int lane=0,lanes=1;
     std::optional<todo::LocalDateTime> localStart,localEnd;
 };
+// Partition overlapping time intervals into side-by-side lanes.
+void ArrangeTimeBlocks(std::vector<CalendarTimeBlock>& blocks);
 class CalendarTodoView {
 public:
     void Update(todo::RepositorySnapshot snapshot,const todo::ILocalTimePort* time=nullptr);

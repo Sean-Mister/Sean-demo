@@ -7,6 +7,8 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <chrono>
+#include <string_view>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
@@ -19,6 +21,19 @@ namespace lume::platform::windows {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr std::size_t MaxImage=64u*1024u*1024u,HistoryBudget=96u*1024u*1024u,DiskLimit=128u*1024u*1024u;
+std::uint64_t ClipboardTime() {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+bool IsLink(std::wstring_view value) {
+    const auto start = value.find_first_not_of(L" \t\r\n");
+    if (start == value.npos) return false;
+    value = value.substr(start,value.find_last_not_of(L" \t\r\n")-start+1);
+    if (value.find_first_of(L" \t\r\n") != value.npos) return false;
+    for (const std::wstring_view prefix : {L"https://",L"http://",L"ftp://",L"www.",L"mailto:"})
+        if (value.size()>prefix.size() && !_wcsnicmp(value.data(),prefix.data(),prefix.size())) return true;
+    return false;
+}
 UINT PngFormat(){static const auto format=RegisterClipboardFormatW(L"PNG");return format;}
 UINT EffectFormat(){static const auto format=RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);return format;}
 struct ClipboardLease { bool open=false; ~ClipboardLease(){if(open)CloseClipboard();} };
@@ -323,7 +338,7 @@ struct IslandToolsData::Storage {
     }
     void Save(const Snapshot& snapshot){
         using json=nlohmann::json;json value={{"schema",1},{"history",json::array()},{"files",json::array()}};
-        for(const auto& clip:snapshot.history){json row={{"id",clip->id},{"kind",static_cast<int>(clip->kind)},{"text",text::Utf8(clip->text)},
+        for(const auto& clip:snapshot.history){json row={{"id",clip->id},{"firstCopy",clip->firstCopy},{"lastUse",clip->lastUse},{"uses",clip->uses},{"kind",static_cast<int>(clip->kind)},{"text",text::Utf8(clip->text)},
             {"effect",clip->effect},{"imageType",static_cast<int>(clip->imageType)},{"files",json::array()},{"image",json::binary(clip->image)}};
             if(Stored(*clip)&&clip->thumbnail){
                 // The image itself is in its own file; keep what a restart needs to list it.
@@ -360,6 +375,9 @@ struct IslandToolsData::Storage {
                 if(tools.history.size()>=IslandClipboardMaxLimit)break;
                 IslandClip clip;const int kind=row.at("kind").get<int>();if(kind<0||kind>2)continue;clip.kind=static_cast<IslandClip::Kind>(kind);
                 if(const auto id=row.find("id");id!=row.end()&&id->is_number_unsigned())clip.id=id->get<std::uint64_t>();
+                clip.firstCopy=row.value("firstCopy",std::uint64_t{});
+                clip.lastUse=row.value("lastUse",std::uint64_t{});
+                clip.uses=row.value("uses",std::uint64_t{});
                 clip.text=text::Wide(row.at("text").get<std::string>());if(clip.text.size()>IslandTextLimit)continue;
                 clip.effect=row.value("effect",DWORD(DROPEFFECT_COPY));if(clip.effect!=DROPEFFECT_MOVE)clip.effect=DROPEFFECT_COPY;
                 for(const auto& path:row.at("files")){if(clip.files.size()>=200)break;clip.files.push_back(text::Wide(path.get<std::string>()));}
@@ -379,7 +397,15 @@ IslandToolsData::IslandToolsData(std::filesystem::path file){
     if(!file.empty()){storage_=std::make_unique<Storage>(std::move(file));storage_->Load(*this);}
     for(const auto& clip:history)if(clip->id>=nextClipId_)nextClipId_=clip->id+1;
     std::unordered_set<std::uint64_t> seen;bool migrated=false;
+    auto legacyTime=ClipboardTime();
     for(auto& entry:history){
+        if (!entry->firstCopy || !entry->lastUse) {
+            auto upgraded=std::make_shared<IslandClip>(*entry);
+            upgraded->firstCopy=upgraded->lastUse=legacyTime--;
+            upgraded->uses=1;
+            entry=std::move(upgraded);
+            migrated=true;
+        }
         if(entry->id&&seen.insert(entry->id).second)continue;
         auto clip=std::make_shared<IslandClip>(*entry);
         // A stored image is bound to its old ID; reload it so it moves along.
@@ -409,9 +435,55 @@ bool IslandToolsData::TrimHistory(){
     }
     return false;
 }
-void IslandToolsData::ApplyPreferences(bool clipboard,bool stash,std::size_t limit){
+void IslandToolsData::ApplyPreferences(bool clipboard,bool stash,std::size_t limit,Policy next){
     clipboardEnabled=clipboard;stashEnabled=stash;clipboardLimit=std::clamp(limit,std::size_t(1),IslandClipboardMaxLimit);
-    if(TrimHistory())Changed();
+    const bool reorder = next.order != policy.order;
+    policy=next;
+    Expire();
+    if(reorder)SortHistory();
+    if(TrimHistory() || (reorder && !history.empty()))Changed();
+}
+bool IslandToolsData::Accepts(const IslandClip& clip) const {
+    if(!clipboardEnabled)return false;
+    if(clip.kind==IslandClip::Kind::Image)return policy.images;
+    if(clip.kind==IslandClip::Kind::Files)return policy.files;
+    return IsLink(clip.text) ? policy.links : policy.text;
+}
+void IslandToolsData::SortHistory() {
+    std::stable_sort(history.begin(),history.end(),[order=policy.order](const auto& a,const auto& b){
+        if(order==Policy::Order::MostUsed && a->uses!=b->uses)return a->uses>b->uses;
+        if(order==Policy::Order::FirstCopy)return a->firstCopy>b->firstCopy;
+        return a->lastUse>b->lastUse;
+    });
+}
+bool IslandToolsData::MarkUsed(std::uint64_t id) {
+    const auto it=std::find_if(history.begin(),history.end(),[id](const auto& clip){return clip->id==id;});
+    if(it==history.end())return false;
+    // The persistence worker may still be writing the previous immutable entry.
+    auto next=std::make_shared<IslandClip>(**it);
+    next->lastUse=ClipboardTime();
+    ++next->uses;
+    *it=next;
+    if(policy.order!=Policy::Order::FirstCopy){
+        std::rotate(history.begin(),it,it+1);
+        if(policy.order==Policy::Order::MostUsed)SortHistory();
+    }
+    Changed();
+    return true;
+}
+bool IslandToolsData::Expire() {
+    if(!policy.days || history.empty())return false;
+    const auto now=ClipboardTime();
+    const auto lifetime=static_cast<std::uint64_t>(policy.days)*86400000;
+    const auto expired=std::remove_if(history.begin(),history.end(),[=](const auto& clip){
+        return clip->lastUse && now>=clip->lastUse && now-clip->lastUse>=lifetime;
+    });
+    if(expired==history.end())return false;
+    history.erase(expired,history.end());Changed();return true;
+}
+void IslandToolsData::ClearHistory(){
+    if(history.empty())return;
+    history.clear();Changed();
 }
 std::shared_ptr<const IslandClip> IslandToolsData::FindClip(std::uint64_t id) const {
     if(!id)return {};
@@ -423,17 +495,20 @@ bool IslandToolsData::RemoveClip(std::uint64_t id){
     if(it==history.end())return false;
     history.erase(it);Changed();return true;
 }
-bool IslandToolsData::Remember(IslandClip clip){
-    if(!clipboardEnabled)return false;
+bool IslandToolsData::Remember(IslandClip clip, bool freshSequence){
+    if(!Accepts(clip))return false;
     SealImage(clip);
-    if(!history.empty()&&history.front()->Same(clip))return false;
+    if(!freshSequence && !history.empty() && history.front()->Same(clip))return false;
     const auto previous=std::find_if(history.begin(),history.end(),[&](const auto& item){return item->Same(clip);});
-    clip.id=previous==history.end()?AllocateClipId():(*previous)->id;
-    history.erase(std::remove_if(history.begin(),history.end(),[&](const auto& item){return item->Same(clip);}),history.end());
+    if(previous!=history.end())return MarkUsed((*previous)->id);
+    clip.id=AllocateClipId();
+    clip.firstCopy=clip.lastUse=ClipboardTime();
+    clip.uses=1;
     auto entry=std::make_shared<IslandClip>(std::move(clip));
     history.push_front(entry);
     TrimHistory();
-    const bool admitImage=!history.empty()&&history.front()==entry&&entry->kind==IslandClip::Kind::Image&&!entry->image.empty();
+    if(policy.order==Policy::Order::MostUsed)SortHistory();
+    const bool admitImage=entry->kind==IslandClip::Kind::Image&&!entry->image.empty()&&FindClip(entry->id)!=nullptr;
     Changed(admitImage?entry.get():nullptr);
     return true;
 }

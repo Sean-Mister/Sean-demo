@@ -14,6 +14,11 @@ constexpr wchar_t kClass[]=L"LumeCalendarTodoPicker";
 enum Id { Previous=200,Year,Month,Mode,Next,Hour,Minute,Now,Done,Cancel,Number,None,Decrease,Increase,DayFirst=300,MonthFirst=400,ChoiceFirst=500 };
 }
 struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
+    explicit Impl(Language language):locale(language){}
+    const Language locale;
+    const wchar_t* T(const wchar_t* zh,const wchar_t* en,const wchar_t* tw=nullptr) const {
+        return locale==Language::English?en:locale==Language::Traditional&&tw?tw:zh;
+    }
     HWND window=nullptr,owner=nullptr,trigger=nullptr;
     RECT host{};unsigned dpi=96;bool numeric=false,choice=false,monthView=false,updating=false,closing=false;
     std::vector<std::wstring> options;int chosen=-1;ChoiceChanged choiceChanged;
@@ -24,6 +29,7 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
     CurrentTime nowProvider;
     std::unique_ptr<todo_ui::Surface> surface;
     std::vector<HWND> controls,tabs;
+    std::vector<std::pair<int,CalendarRect>> inputFrames;
     std::array<calendar::DayCell,42> days{};
     float width=304,height=306,contentHeight=306,scroll=0;
     std::wstring error;
@@ -33,11 +39,12 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
         controls.push_back(w);
         return w;
     }
-    void Close(bool restore) {
+    void Close(bool restore,bool animate=true) {
         auto keep=shared_from_this();
-        if(closing)return;
+        if(closing||!window)return;
         closing=true;
         const auto old=window,focus=trigger;
+        if(animate&&surface)surface->DismissPicker();
         window=nullptr;
         if(old){SetWindowLongPtrW(old,GWLP_USERDATA,0);DestroyWindow(old);}
         pendingAction=0;pendingSource=nullptr;
@@ -46,13 +53,17 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
         closing=false;
     }
     bool Open(HINSTANCE instance,const calendar::Preferences &prefs,bool opaque) {
-        surface=std::make_unique<todo_ui::Surface>(dpi,prefs);
+        surface=std::make_unique<todo_ui::Surface>(dpi,prefs,opaque);
+        const DWORD inputStyle=ES_NUMBER|ES_CENTER|(opaque?0u:WS_BORDER);
         WNDCLASSEXW wc{};
         wc.cbSize=sizeof(wc);wc.hInstance=instance;wc.lpfnWndProc=Proc;
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=kClass;
         if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
+        const auto title=choice?(opaque?T(L"选择选项",L"Choose an option",L"選擇選項"):T(L"重复",L"Repeat",L"重複")):
+            numeric?T(L"提前提醒分钟数",L"Reminder lead time",L"提前提醒分鐘數"):
+            T(L"选择日期时间",L"Choose date and time",L"選擇日期與時間");
         window=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_CONTROLPARENT,kClass,
-            choice?L"重复":numeric?L"提前提醒分钟数":L"选择日期时间",WS_POPUP|WS_CLIPCHILDREN,
+            title,WS_POPUP|WS_CLIPCHILDREN,
             host.left,host.top,1,1,owner,nullptr,instance,this);
         if(!window)return false;
         window_layer::Register(window,window_layer::Kind::Popup,owner);
@@ -60,12 +71,12 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
             for(std::size_t i=0;i<options.size();++i)Add(L"BUTTON",options[i].c_str(),ChoiceFirst+static_cast<int>(i),BS_OWNERDRAW);
         } else if(numeric) {
             Add(L"BUTTON",L"−",Decrease,BS_OWNERDRAW);
-            auto input=Add(L"EDIT",L"",Number,ES_NUMBER|ES_CENTER|ES_AUTOHSCROLL|WS_BORDER);
+            auto input=Add(L"EDIT",L"",Number,inputStyle|ES_AUTOHSCROLL);
             SendMessageW(input,EM_SETLIMITTEXT,6,0);
             Add(L"BUTTON",L"+",Increase,BS_OWNERDRAW);
-            Add(L"BUTTON",L"不提醒",None,BS_AUTOCHECKBOX);
-            Add(L"BUTTON",L"取消",Cancel,BS_OWNERDRAW);
-            Add(L"BUTTON",L"完成",Done,BS_OWNERDRAW);
+            Add(L"BUTTON",T(L"不提醒",L"No reminder"),None,BS_AUTOCHECKBOX);
+            Add(L"BUTTON",T(L"取消",L"Cancel"),Cancel,BS_OWNERDRAW);
+            Add(L"BUTTON",T(L"完成",L"Done"),Done,BS_OWNERDRAW);
             auto n=reminder.kind==todo::ReminderKind::Relative&&reminder.leadMilliseconds>=0&&
                 reminder.leadMilliseconds<=525600LL*60000&&reminder.leadMilliseconds%60000==0?
                 reminder.leadMilliseconds/60000:10;
@@ -74,22 +85,26 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
             ToggleNone();
         } else {
             Add(L"BUTTON",L"‹",Previous,BS_OWNERDRAW);
-            Add(L"EDIT",L"",Year,ES_NUMBER|ES_CENTER|WS_BORDER);
-            Add(L"EDIT",L"",Month,ES_NUMBER|ES_CENTER|WS_BORDER);
+            Add(L"EDIT",L"",Year,inputStyle);
+            Add(L"EDIT",L"",Month,inputStyle);
             Add(L"BUTTON",L"▦",Mode,BS_OWNERDRAW);
             Add(L"BUTTON",L"›",Next,BS_OWNERDRAW);
             for(int i=0;i<42;++i)Add(L"BUTTON",L"",DayFirst+i,BS_OWNERDRAW);
-            for(int i=0;i<12;++i)Add(L"BUTTON",(std::to_wstring(i+1)+L"月").c_str(),MonthFirst+i,BS_OWNERDRAW);
-            Add(L"EDIT",L"",Hour,ES_NUMBER|ES_CENTER|WS_BORDER);
-            Add(L"EDIT",L"",Minute,ES_NUMBER|ES_CENTER|WS_BORDER);
-            Add(L"BUTTON",L"此刻",Now,BS_OWNERDRAW);
-            Add(L"BUTTON",L"完成",Done,BS_OWNERDRAW);
+            constexpr const wchar_t* months[]{L"Jan",L"Feb",L"Mar",L"Apr",L"May",L"Jun",L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"};
+            for(int i=0;i<12;++i) {
+                const std::wstring caption=locale==Language::English?months[i]:std::to_wstring(i+1)+L"月";
+                Add(L"BUTTON",caption.c_str(),MonthFirst+i,BS_OWNERDRAW);
+            }
+            Add(L"EDIT",L"",Hour,inputStyle);
+            Add(L"EDIT",L"",Minute,inputStyle);
+            Add(L"BUTTON",T(L"此刻",L"Now"),Now,BS_OWNERDRAW);
+            Add(L"BUTTON",T(L"完成",L"Done"),Done,BS_OWNERDRAW);
             SendMessageW(Get(Year),EM_SETLIMITTEXT,4,0);
             for(auto id:{Month,Hour,Minute})SendMessageW(Get(id),EM_SETLIMITTEXT,2,0);
             WriteInputs();
         }
         Layout();
-        if(opaque)surface->AttachOpaque(window,8.f);
+        if(opaque)surface->AttachOpaque(window,8.f,{},trigger);
         else surface->Attach(window,true);
         surface->Show(Get(choice?ChoiceFirst+std::max(chosen,0):numeric?(reminder.kind==todo::ReminderKind::None?None:Number):Year));
         return true;
@@ -112,30 +127,40 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
            !todo_ui::Number(Get(Month),1,12,next.date.month)||
            !todo_ui::Number(Get(Hour),0,23,next.hour)||
            !todo_ui::Number(Get(Minute),0,59,next.minute)) {
-            Error(L"请输入有效年、月、小时和分钟");return false;
+            Error(T(L"请输入有效年、月、小时和分钟",L"Invalid date or time",L"請輸入有效的日期和時間"));return false;
         }
         next.date.day=std::min(next.date.day,calendar::DaysInMonth(next.date.year,next.date.month));
         next.second=0;next.millisecond=0;value=next;
         return true;
     }
     void Error(std::wstring message){error=std::move(message);InvalidateRect(window,nullptr,FALSE);}
-    void Place(int id,float x,float y,float w,float h){todo_ui::Move(Get(id),{x,y-scroll,w,h},dpi);tabs.push_back(Get(id));}
+    void Place(int id,float x,float y,float w,float h){
+        CalendarRect rect{x,y-scroll,w,h};
+        if(surface->Light()&&(id==Year||id==Month||id==Hour||id==Minute||id==Number)){
+            inputFrames.emplace_back(id,rect);
+            rect={rect.x+3,rect.y+3,w-6,h-6};
+        }
+        todo_ui::Move(Get(id),rect,dpi);tabs.push_back(Get(id));
+    }
     void Layout() {
         if(!window)return;
-        updating=true;tabs.clear();
+        updating=true;tabs.clear();inputFrames.clear();
         RECT anchor{};GetWindowRect(trigger,&anchor);
         const float scale=96.f/static_cast<float>(dpi);
         const CalendarRect hostDip{0,0,(host.right-host.left)*scale,(host.bottom-host.top)*scale};
         const CalendarRect anchorDip{(anchor.left-host.left)*scale,(anchor.top-host.top)*scale,(anchor.right-anchor.left)*scale,(anchor.bottom-anchor.top)*scale};
-        contentHeight=choice?16.f+34.f*static_cast<float>(options.size()):numeric?147:TodoDatePickerHeight(value.date.year,value.date.month,monthView);
-        auto rect=PlaceTodoPicker(hostDip,anchorDip,numeric||choice?std::clamp(anchorDip.width,252.f,304.f):304.f,contentHeight);
+        const bool lightChoice=choice&&surface->Light();
+        const float row=lightChoice?30.f:34.f;
+        contentHeight=choice?(lightChoice?10.f:16.f)+row*static_cast<float>(options.size()):numeric?147:TodoDatePickerHeight(value.date.year,value.date.month,monthView);
+        auto rect=PlaceTodoPicker(hostDip,anchorDip,numeric||choice?std::clamp(anchorDip.width,lightChoice?198.f:252.f,304.f):304.f,contentHeight);
         width=rect.width;height=rect.height;
         scroll=std::clamp(scroll,0.f,std::max(0.f,contentHeight-height));
         SetWindowPos(window,nullptr,host.left+todo_ui::Px(rect.x,dpi),host.top+todo_ui::Px(rect.y,dpi),
                      todo_ui::Px(width,dpi),todo_ui::Px(height,dpi),SWP_NOZORDER|SWP_NOACTIVATE);
         ConfigureRoundedWindow(window,8.f*dpi/96.f);
         if(choice) {
-            for(std::size_t i=0;i<options.size();++i)Place(ChoiceFirst+static_cast<int>(i),11,11.f+34.f*static_cast<float>(i),width-22,30);
+            const float inset=lightChoice?5.f:11.f;
+            for(std::size_t i=0;i<options.size();++i)Place(ChoiceFirst+static_cast<int>(i),inset,(lightChoice?6.f:11.f)+row*static_cast<float>(i),width-2*inset,lightChoice?28.f:30.f);
         }
         else if(numeric) {
             const float x=(width-228)/2;
@@ -174,7 +199,7 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
         const auto selected=value;
         auto keep=shared_from_this();
         if(callback&&!callback(selected)) {
-            if(window)Error(L"该本地时间无效，请重新选择");
+            if(window)Error(T(L"该本地时间无效，请重新选择",L"Invalid local time",L"此本機時間無效，請重新選擇"));
             return false;
         }
         if(!window)return true;
@@ -186,6 +211,7 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
         if(choice) {
             if(id<ChoiceFirst||id>=ChoiceFirst+static_cast<int>(options.size()))return;
             const auto callback=choiceChanged;
+            chosen=id-ChoiceFirst;
             Close(true);
             if(callback)callback(id-ChoiceFirst);
             return;
@@ -203,7 +229,7 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
                 int minutes=0;
                 const bool none=SendMessageW(Get(None),BM_GETCHECK,0,0)==BST_CHECKED;
                 if(!none&&!todo_ui::Number(Get(Number),0,525600,minutes)) {
-                    Error(L"请输入 0～525600 的整数");return;
+                    Error(T(L"请输入 0～525600 的整数",L"Enter 0–525600",L"請輸入 0～525600 的整數"));return;
                 }
                 const auto callback=reminderChanged;
                 const todo::ReminderDraft next{none?todo::ReminderKind::None:todo::ReminderKind::Relative,
@@ -218,7 +244,7 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
             const auto callback=nowProvider;
             auto selected=callback?callback():std::optional<todo::LocalDateTime>(today);
             if(!window)return;
-            if(!selected){Error(L"当前时间不可用，请重试");return;}
+            if(!selected){Error(T(L"当前时间不可用，请重试",L"Time unavailable. Try again.",L"目前時間無法使用，請重試"));return;}
             today=*selected;value=*selected;value.second=0;value.millisecond=0;
             monthView=false;WriteInputs();Publish(false);return;
         }
@@ -266,18 +292,20 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
     void Draw(HDC dc) {
         RECT client{};GetClientRect(window,&client);
         surface->Background(dc,client);
-        if(numeric)surface->Label(dc,L"分钟前",{(width-228)/2+168,19-scroll,60,28});
+        for(const auto& [id,rect]:inputFrames)surface->EditFrame(dc,rect,GetFocus()==Get(id));
+        if(numeric)surface->Label(dc,T(L"分钟前",L"min early",L"分鐘前"),{(width-228)/2+168,19-scroll,60,28});
         else if(!choice) {
-            surface->Label(dc,L"年",{110,11-scroll,18,28});
-            surface->Label(dc,L"月",{168,11-scroll,18,28});
+            surface->Label(dc,T(L"年",L"yr"),{110,11-scroll,18,28});
+            surface->Label(dc,T(L"月",L"mo"),{168,11-scroll,24,28});
             if(!monthView) {
-                const wchar_t *names=L"日一二三四五六";
+                constexpr const wchar_t* weekdays[]{L"Sun",L"Mon",L"Tue",L"Wed",L"Thu",L"Fri",L"Sat"};
+                constexpr const wchar_t* names[]{L"日",L"一",L"二",L"三",L"四",L"五",L"六"};
                 const float cw=(width-22-18)/7;
                 for(int i=0;i<7;++i)
-                    surface->Label(dc,std::wstring(1,names[i]),{11+i*(cw+3),47-scroll,cw,14},DT_CENTER,11);
+                    surface->Label(dc,T(names[i],weekdays[i]),{11+i*(cw+3),47-scroll,cw,14},DT_CENTER,11);
             }
-            surface->Label(dc,L"时",{(width-160)/2+57,contentHeight-84-scroll,20,28});
-            surface->Label(dc,L"分",{(width+16)/2+57,contentHeight-84-scroll,20,28});
+            surface->Label(dc,T(L"时",L"hr",L"時"),{(width-160)/2+57,contentHeight-84-scroll,20,28});
+            surface->Label(dc,T(L"分",L"min"),{(width+16)/2+57,contentHeight-84-scroll,28,28});
         }
         if(!error.empty())surface->Label(dc,error,{78,contentHeight-37-scroll,width-156,26},DT_CENTER,10);
     }
@@ -306,7 +334,10 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
                 id>=MonthFirst&&id<MonthFirst+12?id-MonthFirst+1==self->value.date.month:
                 self->choice&&id-ChoiceFirst==self->chosen;
             const auto *day=id>=DayFirst&&id<DayFirst+42?&self->days[static_cast<std::size_t>(id-DayFirst)]:nullptr;
-            self->surface->Button(item,selected,CLR_INVALID,todo_ui::Surface::Appearance::Plain,
+            using Appearance=todo_ui::Surface::Appearance;
+            const auto appearance=self->surface->Light()?(self->choice?Appearance::Choice:
+                id==Done?Appearance::Filled:Appearance::Plain):Appearance::Plain;
+            self->surface->Button(item,selected,CLR_INVALID,appearance,
                                   day&&day->today,day&&!day->currentMonth);return TRUE;
         }
         case WM_COMMAND:
@@ -347,20 +378,22 @@ struct CalendarTodoPicker::Impl : std::enable_shared_from_this<Impl> {
             self->scroll=std::clamp(self->scroll-GET_WHEEL_DELTA_WPARAM(wp)/120.f*48,
                                    0.f,std::max(0.f,self->contentHeight-self->height));
             self->Layout();return 0;
-        case WM_ACTIVATEAPP:if(!wp)self->Close(false);return 0;
-        case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE&&reinterpret_cast<HWND>(lp)!=w)self->Close(false);return 0;
+        case WM_ACTIVATEAPP:if(!wp)self->Close(false,false);return 0;
+        case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE&&reinterpret_cast<HWND>(lp)!=w)
+            self->Close(false,reinterpret_cast<HWND>(lp)==self->owner);return 0;
         case WM_CLOSE:self->Close(true);return 0;
         case WM_NCDESTROY:self->window=nullptr;SetWindowLongPtrW(w,GWLP_USERDATA,0);return DefWindowProcW(w,m,wp,lp);
         default:return DefWindowProcW(w,m,wp,lp);
         }
     }
 };
-CalendarTodoPicker::CalendarTodoPicker(bool opaque):opaque_(opaque){}
+CalendarTodoPicker::CalendarTodoPicker(bool opaque,std::string_view language):opaque_(opaque),
+    language_(language=="en"?Language::English:language=="zh-TW"?Language::Traditional:Language::Simplified){}
 CalendarTodoPicker::~CalendarTodoPicker(){Close();}
 bool CalendarTodoPicker::OpenDate(HINSTANCE instance,HWND owner,HWND trigger,RECT host,unsigned dpi,
     const calendar::Preferences &prefs,todo::LocalDateTime value,todo::LocalDateTime now,DateChanged callback,CurrentTime nowProvider) {
     Close();
-    auto p=std::make_shared<Impl>();
+    auto p=std::make_shared<Impl>(language_);
     impl_=p;p->owner=owner;p->trigger=trigger;p->host=host;p->dpi=dpi;
     p->value=value;p->today=now;p->dateChanged=std::move(callback);p->nowProvider=std::move(nowProvider);
     return p->Open(instance,prefs,opaque_);
@@ -368,7 +401,7 @@ bool CalendarTodoPicker::OpenDate(HINSTANCE instance,HWND owner,HWND trigger,REC
 bool CalendarTodoPicker::OpenReminder(HINSTANCE instance,HWND owner,HWND trigger,RECT host,unsigned dpi,
     const calendar::Preferences &prefs,todo::ReminderDraft value,ReminderChanged callback) {
     Close();
-    auto p=std::make_shared<Impl>();
+    auto p=std::make_shared<Impl>(language_);
     impl_=p;p->owner=owner;p->trigger=trigger;p->host=host;p->dpi=dpi;
     p->numeric=true;p->reminder=value;p->reminderChanged=std::move(callback);
     return p->Open(instance,prefs,opaque_);
@@ -377,7 +410,7 @@ bool CalendarTodoPicker::OpenChoice(HINSTANCE instance,HWND owner,HWND trigger,R
     const calendar::Preferences &prefs,std::vector<std::wstring> options,int chosen,ChoiceChanged callback) {
     Close();
     if(options.empty())return false;
-    auto p=std::make_shared<Impl>();
+    auto p=std::make_shared<Impl>(language_);
     impl_=p;p->owner=owner;p->trigger=trigger;p->host=host;p->dpi=dpi;
     p->choice=true;p->options=std::move(options);p->chosen=chosen;p->choiceChanged=std::move(callback);
     return p->Open(instance,prefs,opaque_);

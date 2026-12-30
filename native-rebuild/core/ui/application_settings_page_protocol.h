@@ -8,7 +8,8 @@ namespace lume::ui {
 enum class ApplicationSettingsAction {
     Snapshot, Language, UiTheme, BalancedMode, PerformanceSettings, Autostart, UpdateReminders,
     CheckUpdate, DownloadUpdate, InstallUpdate,
-    ChooseWallpaperDirectory, SetWallpaperDirectory, ChooseDataDirectory, InterfaceScale, PreviewInterfaceScale, ChooseGame, RemoveGame
+    ChooseWallpaperDirectory, SetWallpaperDirectory, ChooseDataDirectory, InterfaceScale, PreviewInterfaceScale, ChooseGame, RemoveGame,
+    ResetLanguageAndAutostart // Native preference heading; not accepted from page JSON.
 };
 struct ApplicationSettingsPageCommand {
     ApplicationSettingsAction action = ApplicationSettingsAction::Snapshot;

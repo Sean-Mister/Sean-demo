@@ -39,15 +39,29 @@ bool IsOfficialUpdateUrl(std::string_view url) noexcept {
     const auto host = url.substr(prefix.size(), end - prefix.size());
     return host == "lumedesktop.com" || host == "www.lumedesktop.com" || host == "static.lumedesktop.com";
 }
-ManifestResult EvaluateManifest(std::string_view body, std::string_view current) noexcept {
+namespace {
+enum class Edition { Original, Remake };
+
+ManifestResult EvaluateRelease(std::string_view body, std::string_view current, Edition edition) noexcept {
     try {
         const auto json = detail::ParseObject(body);
         const auto version = json.at("version").get<std::string>();
         const auto comparison = CompareVersions(version, current);
         if (!comparison) return {{"error", {}, 0}, "update-version"};
-        if (*comparison <= 0) return {{"current", version, 0}, {}};
+        // Retain the original client's handling of historical manifests.
+        if (edition == Edition::Original && *comparison <= 0) return {{"current", version, 0}, {}};
+        // Both generations use the official feed and channel so installed older
+        // clients can discover the same settings-shell package.
         if (!json.contains("runtime") || !json["runtime"].is_string() || json["runtime"] != NativeRuntime ||
             !json.contains("channel") || !json["channel"].is_string() || json["channel"] != NativeChannel)
+            return {{"incompatible", version, 0}, "update-incompatible"};
+        if (*comparison <= 0) return {{"current", version, 0}, {}};
+        // The shared filename alone cannot distinguish a future original-shell
+        // build. Older clients tolerate this extra field; settings-shell clients
+        // require it before exposing a newer installer.
+        if (edition == Edition::Remake &&
+            (!json.contains("implementation") || !json["implementation"].is_string() ||
+             json["implementation"] != SettingsShellImplementation))
             return {{"incompatible", version, 0}, "update-incompatible"};
         const auto url = json.at("downloadUrl").get<std::string>();
         const auto checksum = json.at("sha256").get<std::string>();
@@ -58,7 +72,18 @@ ManifestResult EvaluateManifest(std::string_view body, std::string_view current)
             })) return {{"error", version, 0}, "update-manifest"};
         if (!json.contains("size") || !json["size"].is_number_integer() || json["size"] < 2 ||
             json["size"] > 1073741824) return {{"error", version, 0}, "update-manifest"};
+        if (edition == Edition::Remake && pathname.substr(pathname.rfind('/') + 1) != "LumeSetup-" + version + ".exe")
+            return {{"incompatible", version, 0}, "update-incompatible"};
         return {{"available", version, 0}, {}, {url, checksum, json["size"].get<std::uint64_t>()}};
     } catch (...) { return {{"error", {}, 0}, "update-manifest"}; }
+}
+}
+
+ManifestResult EvaluateManifest(std::string_view body, std::string_view current) noexcept {
+    return EvaluateRelease(body, current, Edition::Original);
+}
+
+ManifestResult EvaluateRemakeManifest(std::string_view body, std::string_view current) noexcept {
+    return EvaluateRelease(body, current, Edition::Remake);
 }
 }

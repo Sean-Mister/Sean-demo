@@ -123,6 +123,9 @@ std::string FolderKey(const std::string& key) {
 // for a dedicated install folder: shared folders (a drive root, Program
 // Files, Windows) hold unrelated programs.
 bool InstallSubfolder(const std::string& target, const std::string& running) {
+    // Unresolved shortcuts stay in their original folder (often Desktop).
+    // Neither they nor Explorer locations identify a launcher's install tree.
+    if (!EndsWith(target, ".exe") || !EndsWith(running, ".exe")) return false;
     const auto folder = FolderKey(target);
     if (folder.empty() || running.size() <= folder.size() + 1 || running.compare(0, folder.size(), folder) != 0 ||
         (running[folder.size()] != '\\' && running[folder.size()] != '/')) return false;
@@ -219,6 +222,7 @@ bool Encode(const Preferences& value, std::string& output) {
         }
         if (!value.screenIdentity.empty()) text["screenIdentity"] = value.screenIdentity;
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
+        if (value.statusIcons) text["statusIcons"] = true;
         auto encoded = text.dump();
         if (encoded.size() > MaxPreferencesBytes) return false;
         output = std::move(encoded);
@@ -226,7 +230,7 @@ bool Encode(const Preferences& value, std::string& output) {
     } catch (...) { return false; }
 }
 
-bool Decode(const std::string& input, Preferences& output, const TextKey& pathKey) {
+bool Decode(const std::string& input, Preferences& output, const TextKey& pathKey, bool defaultAnimation) {
     // The JSON lexer treats raw NUL as EOF, so reject it before strict parsing.
     if (input.empty() || input.size() > MaxPreferencesBytes || input.find('\0') != std::string::npos) return false;
     try {
@@ -245,6 +249,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("edge") ? 1 : 0;
         optional += json.contains("summonMode") ? 1 : 0;
         optional += json.contains("showNotificationArea") ? 1 : 0;
+        optional += json.contains("customTray") ? 1 : 0;
+        optional += json.contains("statusIcons") ? 1 : 0;
         for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "animation", "animateRestore", "animateLaunch", "animateClose", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale",
                                 "screen", "screenIdentity", "lumeVisible", "lumePosition", "reflectionRatio", "reflectionTransparency"})
             optional += json.contains(key) ? 1 : 0;
@@ -260,11 +266,17 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.contains("reflection")) value.reflection = json.at("reflection").get<bool>();
         if (json.contains("systemTray")) value.systemTray = json.at("systemTray").get<bool>();
         if (json.contains("controlCenter")) value.controlCenter = json.at("controlCenter").get<bool>();
+        if (json.contains("statusIcons")) {
+            if (!json.at("statusIcons").is_boolean()) return false;
+            value.statusIcons = json.at("statusIcons").get<bool>();
+        }
         if (json.contains("showNotificationArea")) {
             if (!json.at("showNotificationArea").is_boolean()) return false;
             value.showNotificationArea = json.at("showNotificationArea").get<bool>();
         }
-        if (json.contains("animation")) value.animation = json.at("animation").get<bool>();
+        // Accept the previous test build's switch without retaining it.
+        if (json.contains("customTray") && !json.at("customTray").is_boolean()) return false;
+        value.animation = json.value("animation", defaultAnimation);
         if (json.contains("animateRestore")) value.animateRestore = json.at("animateRestore").get<bool>();
         if (json.contains("animateLaunch")) value.animateLaunch = json.at("animateLaunch").get<bool>();
         if (json.contains("animateClose")) value.animateClose = json.at("animateClose").get<bool>();
@@ -470,26 +482,47 @@ std::vector<Entry> PageItems(const std::vector<Entry>& items, int page) {
 
 std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
-                            bool lumeVisible, int lumePosition, std::string_view lumePath, bool systemTray, bool showRunning, bool runningPreview) {
+                            bool lumeVisible, int lumePosition, std::string_view lumePath, bool systemTray, bool showRunning,
+                            bool runningPreview, const std::vector<std::string>& pinIds) {
     std::vector<Item> items{{Kind::Launchpad, {}, "\xe5\x90\xaf\xe5\x8a\xa8\xe5\x8f\xb0", false}};
     const auto lumeSlot = std::clamp(lumePosition, 0, static_cast<int>(pinned.size()));
     const auto addLume = [&] {
         if (lumeVisible) items.push_back({Kind::Lume, std::string(lumePath), "Lume", false, static_cast<std::size_t>(lumeSlot)});
     };
-    std::set<std::string> runningKeys, claimed;
-    for (const auto& app : running) runningKeys.insert(pathKey(app.executable));
+    std::set<std::string> claimed;
+    std::map<std::string, const RunningApp*> byId, byPath, anonymousExe;
+    for (const auto& app : running) {
+        if (!app.appId.empty()) byId.emplace(app.appId, &app);
+        const auto path = pathKey(app.executable);
+        if (path.empty()) continue;
+        byPath.emplace(path, &app);
+        // Some ordinary Win32 apps publish an ID on the shortcut only. Never
+        // infer a browser profile, hosted app or different ID from its path.
+        if (app.appId.empty() && !app.sharedHost && EndsWith(path, ".exe"))
+            anonymousExe.emplace(path, &app);
+    }
     for (std::size_t i = 0; i < pinned.size(); ++i) {
         if (static_cast<int>(i) == lumeSlot) addLume();
         const auto target = pathKey(i < targets.size() && !targets[i].empty() ? targets[i] : pinned[i]);
-        const bool live = !target.empty() && runningKeys.count(target) != 0;
-        if (live) claimed.insert(target);
-        items.push_back({Kind::Pinned, pinned[i], EntryName(pinned[i]), live, i});
-        if (i < targets.size()) items.back().target = targets[i];
+        items.push_back({Kind::Pinned, pinned[i], EntryName(pinned[i]), false, i});
+        auto& item = items.back();
+        if (i < targets.size()) item.target = targets[i];
+        if (i < pinIds.size()) item.appId = pinIds[i];
+        const auto match = byId.find(item.appId);
+        const auto& paths = item.appId.empty() ? byPath : anonymousExe;
+        const auto path = paths.find(target);
+        const auto* app = match != byId.end() ? match->second :
+            path != paths.end() ? path->second : nullptr;
+        if (app) {
+            item.running = true;
+            claimed.insert(pathKey(app->executable));
+            if (!item.appId.empty()) item.runningProgram = app->executable;
+        }
     }
     // Match launchers to their UI process for activation and the running dot.
     // This match does not remove the app from the separate running section.
     for (auto& item : items) {
-        if (item.kind != Kind::Pinned || item.running) continue;
+        if (item.kind != Kind::Pinned || item.running || !item.appId.empty()) continue;
         const auto target = pathKey(item.target.empty() ? item.path : item.target);
         for (const auto& app : running) {
             const auto key = pathKey(app.executable);
@@ -505,10 +538,11 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         std::vector<Item> extra;
         std::set<std::string> shown;
         for (const auto& app : running) {
-            const auto key = pathKey(app.executable);
+            const auto key = app.appId.empty() ? pathKey(app.executable) : "id:" + app.appId;
             if (key.empty() || !shown.insert(key).second) continue;
             if (app.asWindows) continue;  // its window thumbnails stand for it
             extra.push_back({Kind::Running, app.executable, app.name.empty() ? EntryName(app.executable) : app.name, true});
+            extra.back().appId = app.appId;
             if (runningPreview) extra.back().window = app.frontWindow;
         }
         if (!extra.empty()) {
@@ -521,6 +555,67 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         items.push_back({Kind::SystemTray, {}, "控制中心", false});
     }
     return items;
+}
+
+Change RenameItemPaths(Preferences& value, std::string_view oldPath, std::string_view newPath,
+                       const TextKey& pathKey) {
+    if (!pathKey) return Change::Invalid;
+    const auto oldNormalized = organizer::NormalizeLocalPath(oldPath);
+    const auto newNormalized = organizer::NormalizeLocalPath(newPath);
+    if (!oldNormalized || *oldNormalized != oldPath || !newNormalized || *newNormalized != newPath ||
+        oldNormalized->size() <= 3 || newNormalized->size() <= 3 ||
+        pathKey(*oldNormalized).empty() || pathKey(*newNormalized).empty() || !Valid(value, pathKey))
+        return Change::Invalid;
+    if (*oldNormalized == *newNormalized) return Change::Unchanged;
+    const auto oldKey = pathKey(*oldNormalized);
+    const auto depth = std::count(oldPath.begin(), oldPath.end(), '\\');
+    bool changed = false;
+    const auto replace = [&](std::string& path) {
+        // Compare original path segments because case folding may change the
+        // UTF-8 byte length of a key.
+        std::size_t end = 0;
+        for (auto level = decltype(depth){0}; level <= depth; ++level) {
+            end = path.find('\\', end + 1);
+            if (end == std::string::npos) break;
+        }
+        const auto prefix = std::string_view(path).substr(0, end);
+        if (prefix == newPath || pathKey(prefix) != oldKey) return;
+        path.replace(0, prefix.size(), *newNormalized);
+        changed = true;
+    };
+    const auto remap = [&](std::vector<std::string>& paths, std::set<std::string>& seen,
+                           bool collectionKeys = false, int* slot = nullptr) {
+        const auto originalSlot = slot ? *slot : 0;
+        int keptBeforeSlot = 0;
+        std::vector<std::string> unique;
+        unique.reserve(paths.size());
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            auto path = paths[i];
+            const bool collection = collectionKeys && IsCollectionKey(path);
+            if (!collection) replace(path);
+            const auto identity = collection ? path : pathKey(path);
+            if (seen.insert(identity).second) {
+                if (slot && i < static_cast<std::size_t>(originalSlot)) ++keptBeforeSlot;
+                unique.push_back(std::move(path));
+            } else {
+                changed = true;
+            }
+        }
+        paths = std::move(unique);
+        if (slot) *slot = keptBeforeSlot;
+    };
+    auto next = value;
+    std::set<std::string> seen;
+    remap(next.pinned, seen, false, &next.lumePosition);
+    seen.clear(); remap(next.added, seen);
+    seen.clear(); remap(next.order, seen, true);
+    seen.clear(); remap(next.removed, seen);
+    seen.clear();
+    for (auto& collection : next.collections) remap(collection.paths, seen);
+    if (!changed) return Change::Unchanged;
+    if (!Valid(next, pathKey)) return Change::Invalid;
+    value = std::move(next);
+    return Change::Changed;
 }
 
 Change Pin(Preferences& value, std::string_view path, const TextKey& pathKey) {
@@ -547,7 +642,8 @@ void AppendWindows(std::vector<Item>& items, const std::vector<ProgramWindow>& w
 std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             std::string_view lumePath, bool managerOpen,
-                            const std::map<std::string, std::vector<std::string>>& collectionTargets) {
+                            const std::map<std::string, std::vector<std::string>>& collectionTargets,
+                            const std::vector<std::string>& pinIds) {
     auto openApps = running;
     // Window enumeration excludes our own process so resident widgets never
     // become running apps. Add only the open manager, even if its pin is hidden.
@@ -556,18 +652,26 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
             return pathKey(app.executable) == pathKey(lumePath);
         })) openApps.push_back({std::string(lumePath), "Lume"});
     auto items = DockItems(prefs.pinned, targets, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
-                           SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview);
+                           SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview, pinIds);
     if (prefs.animation) {
+        std::set<std::string_view> activeIds;
+        for (const auto& app : openApps)
+            if (!app.appId.empty()) activeIds.insert(app.appId);
         for (auto& item : items) {
             if (item.kind != Kind::Pinned && item.kind != Kind::Running && item.kind != Kind::Lume) continue;
+            if (item.kind == Kind::Pinned && !item.running) continue;
+            const bool byId = activeIds.count(item.appId) != 0;
+            // A plain executable pin represents all its windows. A running
+            // group with no ID and a link-only ID fallback own only untagged ones.
+            const bool anonymousOnly = !byId && (item.kind == Kind::Running || !item.appId.empty());
             const auto key = pathKey(!item.runningProgram.empty() ? item.runningProgram :
                                      !item.target.empty() ? item.target : item.path);
-            const auto found = std::find_if(openApps.begin(), openApps.end(),
-                [&](const auto& app) { return pathKey(app.executable) == key; });
-            if (found == openApps.end()) continue;
-            item.animationWindows = found->windows;
-            if (item.animationWindows.empty() && found->frontWindow)
-                item.animationWindows.push_back(found->frontWindow);
+            for (const auto& app : openApps) {
+                if (anonymousOnly && !app.appId.empty()) continue;
+                if (byId ? app.appId != item.appId : pathKey(app.executable) != key) continue;
+                item.animationWindows.insert(item.animationWindows.end(), app.windows.begin(), app.windows.end());
+                if (app.windows.empty() && app.frontWindow) item.animationWindows.push_back(app.frontWindow);
+            }
         }
     }
     std::vector<Item> groups;
@@ -873,6 +977,7 @@ bool Movable(const Item& item) {
 }
 bool Removable(const Item& item) { return Movable(item); }
 std::string MotionKey(const Item& item) {
+    if (item.kind == Kind::Running && !item.appId.empty()) return "running-id:" + item.appId;
     return std::to_string(static_cast<int>(item.kind)) + "|" + item.path +
            (item.kind == Kind::Window && item.window ? "#" + std::to_string(item.window) : std::string{});
 }

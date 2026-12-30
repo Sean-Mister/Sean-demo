@@ -6,9 +6,11 @@
 #include "platform/windows/today_todo/today_todo_view.h"
 #include "platform/windows/widget_ui/native_widget_window.h"
 #include "platform/windows/calendar/todo_sheet_window.h"
+#include "platform/windows/calendar/calendar_todo_ui.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <array>
+#include <sstream>
 #include "core/todo/todo_time.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/widget_ui/LumeWidgetColorPicker.h"
@@ -17,14 +19,14 @@ namespace lume::shell {
 using namespace platform::windows;
 namespace {
 // It can be dragged narrower than the other widgets, down to 220 DIP.
-constexpr widget::Limits Limits{400,190,220,152,720,720};
+constexpr auto Limits=widget::DesktopWidgetLimits({400,190,220,152,720,720});
 constexpr UINT_PTR DateTimer=0xA11;
 
 }
 struct TodayTodoSession::Impl {
     Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,
          CalendarTodoPort todos,settings::IFileStore* files,
-         std::function<void(const std::string&,calendar::Date,HWND)> openTodoEditor,Impl* owner=nullptr,unsigned slot=0):
+         TodayTodoSession::OpenEditor openTodoEditor,Impl* owner=nullptr,unsigned slot=0):
         root(owner?owner:this),externalFiles(files),instance(instance),path(std::move(path)),notify(std::move(notify)),openSettings(std::move(settings)),
         todos(std::move(todos)),openTodoEditor(std::move(openTodoEditor)),
         slot(slot),
@@ -66,21 +68,29 @@ struct TodayTodoSession::Impl {
         auto json=widget_session::StateJson({"todayTodo",Enabled(),Running(),look.locked,look.transparent?"none":look.solid?"solid":look.acrylic?"acrylic":look.frosted?"frosted-glass":"liquid-glass",shown.window.MaterialState(),shown.loaded.state,visibleError,look.width,look.height,applied,saved&&visibleError.empty()});
         json.pop_back();
         return json+L",\"color\":\""+widget_session::ColorText(look.panelColor)+
+            L"\",\"textColor\":\""+widget_session::ColorText(look.textColor)+
             L"\",\"instance\":"+std::to_wstring(1+CountBefore(shown.slot))+
             L",\"instances\":"+std::to_wstring(std::max(1u,CountBefore(32)))+L"}";
     }
-    // The settings page's 组件颜色: like the calendar's, the panel colour,
-    // and choosing one switches to the solid material.
-    std::wstring EditColor(HWND owner){
-        if(root!=this)return root->EditColor(owner);
-        if(stopped||applying||!owner||!IsWindow(owner))return State();
-        auto& target=Selected();
+    std::optional<bool> PickColor(HWND owner,bool fromMenu,bool text){
+        if(stopped||applying||!IsWindow(owner))return {};
+        const auto guard=alive;
+        const auto current=[&]{return !fromMenu||((text||prefs.solid)&&window.Handle()==owner);};
+        if(!current())return {};
         PickerGraphics graphics;
-        const int panel=target.prefs.panelColor;
-        LumeWidgetColor color{static_cast<BYTE>((panel>>16)&255),static_cast<BYTE>((panel>>8)&255),static_cast<BYTE>(panel&255),255};
-        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(44,44,46))||stopped)return State();
-        auto next=target.prefs;next.solid=true;next.transparent=false;next.acrylic=false;next.panelColor=(color.red<<16)|(color.green<<8)|color.blue;
-        const bool saved=target.Apply(next);return State(true,saved);
+        const int initial=text?prefs.textColor:prefs.panelColor;
+        LumeWidgetColor color{static_cast<BYTE>((initial>>16)&255),static_cast<BYTE>((initial>>8)&255),static_cast<BYTE>(initial&255),255};
+        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,text?RGB(255,255,255):RGB(44,44,46))||
+            !*guard||!IsWindow(owner)||!current())return {};
+        auto next=prefs;
+        if(text)next.textColor=(color.red<<16)|(color.green<<8)|color.blue;
+        else{next.solid=true;next.transparent=false;next.acrylic=false;next.panelColor=(color.red<<16)|(color.green<<8)|color.blue;}
+        return Apply(next);
+    }
+    std::wstring EditColor(HWND owner,bool text=false){
+        if(stopped||applying)return State();
+        const auto saved=Selected().PickColor(owner,false,text);
+        return saved?State(true,*saved):State();
     }
     bool Enabled()const{if(prefs.enabled)return true;for(const auto& child:children)if(child&&child->prefs.enabled)return true;return false;}
     bool Running()const{if(window.Handle()&&timer)return true;for(const auto& child:children)if(child&&child->Running())return true;return false;}
@@ -115,6 +125,7 @@ struct TodayTodoSession::Impl {
         // Have real data ready for the first paint, before showing the window.
         if(!todos.time||!todos.now||!todos.read)return false;
         view.Update(todos.read(),*todos.time,todos.now());
+        view.SetTextColor(static_cast<unsigned>(value.textColor));
         if(!window.Configure(value)||!window.Start())return false;
         if(!CheckDate()){StopRuntime();return false;}
         return true;
@@ -152,6 +163,61 @@ struct TodayTodoSession::Impl {
         }
         prefs=next;loaded.state=widget::LoadState::Loaded;error.clear();applying=false;return true;
     }
+    // A settings switch pauses the visible lists. Closing a single window
+    // from its menu is different: that slot must not come back on re-enable.
+    bool SetListsEnabled(bool enable) {
+        if (!enable && !Enabled()) return true;
+        const auto paused = path + ".paused";
+        std::array<bool, 32> resume{};
+        std::string slots;
+        if (enable && !Enabled() && Files().Exists(paused)) {
+            if (!Files().ReadBounded(paused, 128, slots)) { error = L"save"; return false; }
+            std::istringstream input(slots);
+            for (unsigned i = 0; input >> i;) {
+                if (i < resume.size() && (!i || children[i-1])) resume[i] = true;
+            }
+        } else if (!enable) {
+            for (const auto& child : children) {
+                if (child && child->prefs.enabled) slots += std::to_string(child->slot) + "\n";
+            }
+            // With just the primary list, the regular enable command suffices.
+            if (!slots.empty() && prefs.enabled) slots += "0\n";
+        }
+        const bool restoring = std::any_of(resume.begin(), resume.end(), [](bool on) { return on; });
+        std::vector<std::pair<Impl*, widget::Preferences>> changed;
+        std::wstring failure = L"save";
+        const auto set = [&](Impl& list, bool on) {
+            if (list.prefs.enabled == on && (list.window.Handle() != nullptr) == on) return true;
+            auto before = list.prefs, next = before;
+            next.enabled = on;
+            if (!list.Apply(next)) {
+                if (!list.error.empty()) failure = list.error;
+                return false;
+            }
+            changed.emplace_back(&list, before);
+            return true;
+        };
+        bool saved = set(*this, enable && (!restoring || resume[0]));
+        for (auto& child : children) {
+            if (saved && child) saved = set(*child, enable && (child->prefs.enabled || resume[child->slot]));
+        }
+        if (saved && !enable && !slots.empty()) {
+            const auto temp = paused + ".tmp";
+            saved = Files().Write(temp, slots) && Files().Rename(temp, paused);
+            if (!saved) Files().Remove(temp);
+        } else if (saved && Files().Exists(paused)) {
+            saved = Files().Remove(paused);
+        }
+        if (!saved) {
+            for (auto i = changed.rbegin(); i != changed.rend(); ++i)
+                if (!i->first->Apply(i->second)) failure = L"rollback";
+            error = failure;
+            return false;
+        }
+        error.clear();
+        if (glassChanged) glassChanged();
+        return true;
+    }
     std::optional<std::wstring> HandlePage(ui::PageCommand command){
         if(stopped||applying)return {};
         if(command==ui::PageCommand::Ready)return State();
@@ -161,15 +227,15 @@ struct TodayTodoSession::Impl {
             else for(auto& child:children)if(child&&child->prefs.enabled&&CountBefore(child->slot)==ordinal){Select(child->slot);break;}
             return State();
         }
-        const bool groupSwitch=command==ui::PageCommand::TodayTodoEnable||command==ui::PageCommand::TodayTodoDisable;
+        if(command==ui::PageCommand::TodayTodoEnable||command==ui::PageCommand::TodayTodoDisable)
+            return State(true,SetListsEnabled(command==ui::PageCommand::TodayTodoEnable));
         const bool legacyGroupMaterial=!explicitlySelected&&command!=ui::PageCommand::TodayTodoAcrylic&&
-            command!=ui::PageCommand::TodayTodoReset&&AppearanceFor(prefs,command).has_value();
-        if(!groupSwitch&&!legacyGroupMaterial){
+            command!=ui::PageCommand::TodayTodoReset&&command!=ui::PageCommand::WidgetResetAppearance&&
+            AppearanceFor(prefs,command).has_value();
+        if(!legacyGroupMaterial){
             return Selected().HandleAppearance(command);
         }
-        auto next=prefs;
-        if(groupSwitch)next.enabled=command==ui::PageCommand::TodayTodoEnable;
-        else next=*AppearanceFor(next,command);
+        auto next=*AppearanceFor(prefs,command);
         bool saved=true;
         std::vector<std::pair<Impl*,widget::Preferences>> changed;
         const auto apply=[&](Impl& target,widget::Preferences value){
@@ -177,10 +243,8 @@ struct TodayTodoSession::Impl {
             if(!target.Apply(value))return false;
             changed.push_back({&target,before});return true;
         };
-        if(command==ui::PageCommand::TodayTodoDisable||legacyGroupMaterial)for(auto& child:children)if(child){
-            auto value=child->prefs;
-            if(groupSwitch)value.enabled=false;
-            else value=*AppearanceFor(value,command);
+        for(auto& child:children)if(child){
+            auto value=*AppearanceFor(child->prefs,command);
             if(!apply(*child,value)){saved=false;break;}
         }
         if(saved)saved=apply(*this,next);
@@ -199,7 +263,7 @@ struct TodayTodoSession::Impl {
     std::optional<std::wstring> HandleAppearance(ui::PageCommand command){
         if(command>=ui::PageCommand::TodayTodoScaleFirst&&command<=ui::PageCommand::TodayTodoScaleLast){
             const int percent=widget::MinScalePercent+static_cast<int>(command)-static_cast<int>(ui::PageCommand::TodayTodoScaleFirst);
-            const auto next=widget::Scaled(prefs,percent,Limits.defaultWidth,Limits);
+            const auto next=widget::Scaled(prefs,percent,Limits.defaultWidth,Limits.defaultHeight,Limits);
             const bool saved=Apply(next);return State(true,saved);
         }
         const auto next=AppearanceFor(prefs,command);
@@ -213,6 +277,7 @@ struct TodayTodoSession::Impl {
             case ui::PageCommand::TodayTodoAcrylic:next.acrylic=true;next.frosted=false;next.transparent=false;next.solid=false;break;
             case ui::PageCommand::TodayTodoSolid:next.acrylic=false;next.solid=true;next.transparent=false;break;
             case ui::PageCommand::TodayTodoMaterialNone:next.acrylic=false;next.frosted=false;next.transparent=true;next.solid=false;break;
+            case ui::PageCommand::WidgetResetAppearance:next=widget::DefaultAppearance(next,Limits);break;
             case ui::PageCommand::TodayTodoReset:{
                 const bool enabled=next.enabled;
                 next=widget::Defaults(Limits);next.enabled=enabled;break;
@@ -289,7 +354,7 @@ struct TodayTodoSession::Impl {
         if(!saved||!current||date!=view.Date()||scope.accountKey!=view.Scope().accountKey||scope.generation!=view.Scope().generation||
            saved->id!=current->id||saved->completed!=current->completed||saved->revision!=current->revision||saved->updatedAt!=current->updatedAt)return 0;
         if(current->projected){
-            OpenEditor(*current);return 0;
+            OpenEditor(*current,RowTrigger(hit));return 0;
         }
         if(!view.Writable()||!todos.dispatch){view.SetError(L"待办暂不可修改");window.Paint();return 0;}
         todo::Command command;command.scope=view.Scope();command.id=current->id;
@@ -303,8 +368,16 @@ struct TodayTodoSession::Impl {
         if(!stopped){Refresh();view.SetError(result.ok?L"":L"保存失败，请重试");window.Paint();}
         return result;
     }
-    void OpenEditor(std::optional<todo::TaskView> task={}){
-        if(openTodoEditor){openTodoEditor(task?task->id:std::string{},view.Date(),window.Handle());return;}
+    std::optional<RECT> RowTrigger(int hit){
+        const auto row=view.VisibleRow(hit);
+        const auto hwnd=window.Handle();const auto dpi=GetDpiForWindow(hwnd);
+        if(!dpi||row.width<=0||row.height<=0)return {};
+        RECT bounds{todo_ui::Px(row.x,dpi),todo_ui::Px(row.y,dpi),todo_ui::Px(row.Right(),dpi),todo_ui::Px(row.Bottom(),dpi)};
+        MapWindowPoints(hwnd,nullptr,reinterpret_cast<POINT*>(&bounds),2);
+        return bounds;
+    }
+    void OpenEditor(std::optional<todo::TaskView> task,std::optional<RECT> trigger){
+        if(openTodoEditor){openTodoEditor(task?task->id:std::string{},view.Date(),window.Handle(),trigger);return;}
         if(editor.IsOpen()){SetForegroundWindow(editor.Handle());return;}
         if(!todos.time||!todos.now||!todos.read)return;
         const auto snapshot=todos.read();
@@ -317,21 +390,15 @@ struct TodayTodoSession::Impl {
             if(!seed.patch.schedule){view.SetError(L"日期不可用");window.Paint();return;}}
 
         const auto hwnd=window.Handle();const auto dpi=GetDpiForWindow(hwnd);
-        RECT owner{};GetWindowRect(hwnd,&owner);MONITORINFO monitor{sizeof(monitor)};
-        if(!GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor))return;
-        // Give the shared calendar form useful space even when the checklist is compact.
-        const auto work=monitor.rcWork;const int width=std::min<int>(work.right-work.left,MulDiv(480,dpi,96));
-        const int height=std::min<int>(work.bottom-work.top,MulDiv(560,dpi,96));
-        const int left=std::clamp<int>((owner.left+owner.right-width)/2,work.left,work.right-width);
-        const int top=std::clamp<int>((owner.top+owner.bottom-height)/2,work.top,work.bottom-height);
-        const RECT host{left,top,left+width,top+height};calendar::Preferences appearance;
+        RECT host{};if(!GetWindowRect(hwnd,&host))return;
+        calendar::Preferences appearance;
         appearance.ActiveAppearance().material=prefs.acrylic?calendar::Material::Acrylic:prefs.frosted?calendar::Material::FrostedGlass:calendar::Material::LiquidGlass;
         const auto guard=alive;
         const bool ok=editor.Open(instance,hwnd,host,dpi,appearance,*todos.time,seed,todos.now(),existing,
             [this,guard](const todo::Command& command){
                 if(!*guard){todo::CommandResult result;result.error=todo::Error::StaleScope;return result;}
                 return Submit(command);
-            },[this,guard]{if(*guard&&!stopped)Refresh();},todos.now);
+            },[this,guard]{if(*guard&&!stopped)Refresh();},todos.now,TodoSheetWindow::Mode::Task,{},false,trigger);
         if(!ok){view.SetError(L"编辑窗口打开失败");window.Paint();}
     }
     bool CanCreate()const{
@@ -345,7 +412,8 @@ struct TodayTodoSession::Impl {
             if(!children[i])children[i]=std::make_unique<Impl>(instance,path+".instance-"+std::to_string(i+1)+".json",
                 notify,openSettings,todos,&Files(),openTodoEditor,this,static_cast<unsigned>(i+1));
             auto next=widget::Defaults(Limits);const auto bounds=source.window.Bounds();
-            next.enabled=true;next.frosted=source.prefs.frosted;next.acrylic=source.prefs.acrylic;next.solid=source.prefs.solid;next.panelColor=source.prefs.panelColor;next.placed=true;
+            next.enabled=true;next.frosted=source.prefs.frosted;next.acrylic=source.prefs.acrylic;next.solid=source.prefs.solid;
+            next.panelColor=source.prefs.panelColor;next.textColor=source.prefs.textColor;next.placed=true;
             const auto dpi=GetDpiForWindow(source.window.Handle());const int step=MulDiv(32*static_cast<int>(i+1),dpi,96);
             next.x=bounds.x+step;next.y=bounds.y+step;MONITORINFO monitor{sizeof(monitor)};
             if(GetMonitorInfoW(MonitorFromWindow(source.window.Handle(),MONITOR_DEFAULTTONEAREST),&monitor)){
@@ -367,19 +435,30 @@ struct TodayTodoSession::Impl {
         if(menuOpen||applying||editor.IsOpen())return;
         POINT point{GET_X_LPARAM(l),GET_Y_LPARAM(l)};if(point.x==-1&&point.y==-1)GetCursorPos(&point);
         POINT local=point;ScreenToClient(hwnd,&local);const auto dpi=GetDpiForWindow(hwnd);const float scale=96.f/(dpi?dpi:96);
-        CheckDate();Refresh();const auto selected=view.TaskAt(view.Hit(local.x*scale,local.y*scale));
+        CheckDate();Refresh();const auto hit=view.Hit(local.x*scale,local.y*scale);
+        const auto selected=view.TaskAt(hit);
+        // The popup menu moves the pointer off the original row before the
+        // command is dispatched. Keep the invocation position, not the menu item.
+        const auto row=RowTrigger(hit);
+        const RECT trigger{point.x,point.y,point.x+1,point.y+1};
         const auto scope=view.Scope();const auto day=view.Date();
         menuOpen=true;const auto command=LumeWidgetMenu::ShowTodayTodo(hwnd,point,selected.has_value(),
-            view.Writable(),CanCreate(),prefs.frosted,prefs.locked,prefs.solid,prefs.transparent,true,prefs.acrylic);menuOpen=false;
+            view.Writable(),CanCreate(),prefs.frosted,prefs.locked,prefs.solid,prefs.transparent,true,prefs.acrylic,
+            static_cast<unsigned>(prefs.panelColor),static_cast<unsigned>(prefs.textColor));menuOpen=false;
         if(stopped||!window.Handle()||!prefs.enabled)return;
-        if(command==52){OpenEditor();return;}
+        if(command==LumeWidgetMenu::PanelColorCommand||command==LumeWidgetMenu::TextColorCommand){
+            const auto saved=PickColor(hwnd,true,command==LumeWidgetMenu::TextColorCommand);
+            if(saved&&notify)notify(State(true,*saved),!*saved);
+            return;
+        }
+        if(command==52){OpenEditor({},trigger);return;}
         if(command==53){root->NewList(*this);return;}
         if(command==50||command==51){
             CheckDate();Refresh();
             if(!selected||day!=view.Date()||scope.accountKey!=view.Scope().accountKey||scope.generation!=view.Scope().generation||!todos.read)return;
             const auto snapshot=todos.read();const auto found=std::find_if(snapshot.tasks.begin(),snapshot.tasks.end(),[&](const auto& t){return t.id==selected->id&&!t.deletedAt;});
             if(found==snapshot.tasks.end()||(found->revision!=selected->revision||found->updatedAt!=selected->updatedAt)||!snapshot.writable)return;
-            if(command==50){OpenEditor(*found);return;}
+            if(command==50){OpenEditor(*found,row.value_or(trigger));return;}
             todo::Command remove;remove.scope=snapshot.scope;remove.id=found->id;remove.type=todo::CommandType::Delete;Submit(remove);return;
         }
         switch(command){
@@ -397,7 +476,7 @@ struct TodayTodoSession::Impl {
     void Shutdown(){if(stopped)return;stopped=true;*alive=false;for(auto& child:children)if(child)child->Shutdown();StopRuntime();}
     Impl* root;settings::IFileStore* externalFiles;bool childrenLoaded=false,menuOpen=false;
     HINSTANCE instance;std::string path;Notify notify;std::function<void()> openSettings;CalendarTodoPort todos;
-    std::function<void(const std::string&,calendar::Date,HWND)> openTodoEditor;MaterialSelectionHandler materialSelection;
+    TodayTodoSession::OpenEditor openTodoEditor;MaterialSelectionHandler materialSelection;
     unsigned slot=0,selectedSlot=0;
     bool explicitlySelected=false;
     std::function<void(uint32_t,uint32_t)> glassCopy;
@@ -410,10 +489,27 @@ struct TodayTodoSession::Impl {
     std::array<std::unique_ptr<Impl>,31> children;
 };
 TodayTodoSession::TodayTodoSession(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,CalendarTodoPort todos,settings::IFileStore* files,
-    std::function<void(const std::string&,calendar::Date,HWND)> openTodoEditor):
+    TodayTodoSession::OpenEditor openTodoEditor):
     impl_(std::make_unique<Impl>(instance,std::move(path),std::move(notify),std::move(settings),std::move(todos),files,std::move(openTodoEditor))){}
 TodayTodoSession::~TodayTodoSession()=default;
 bool TodayTodoSession::Restore(){return impl_->Restore();}
+bool TodayTodoSession::Add(){
+    auto& root=*impl_;
+    if(root.stopped||root.path.empty())return false;
+    for(std::size_t i=0;i<root.children.size();++i){
+        if(root.children[i]&&root.children[i]->prefs.enabled)continue;
+        if(!root.children[i])root.children[i]=std::make_unique<Impl>(root.instance,
+            root.path+".instance-"+std::to_string(i+1)+".json",root.notify,root.openSettings,
+            root.todos,&root.Files(),root.openTodoEditor,&root,static_cast<unsigned>(i+1));
+        auto next=widget::Defaults(Limits);
+        next.enabled=true;
+        const bool ok=root.children[i]->Apply(next);
+        if(ok)root.Select(static_cast<unsigned>(i+1));
+        if(root.notify)root.notify(root.State(),!ok);
+        return ok;
+    }
+    return false;
+}
 void TodayTodoSession::SetMaterialSelectionHandler(MaterialSelectionHandler handler){impl_->root->materialSelection=std::move(handler);}
 void TodayTodoSession::SetGlassHandlers(std::function<void(uint32_t,uint32_t)> copy,std::function<void()> changed){
     impl_->glassCopy=std::move(copy);impl_->glassChanged=std::move(changed);
@@ -422,6 +518,7 @@ uint32_t TodayTodoSession::SelectedGlassScope()const{return impl_->Selected().Sc
 std::optional<std::wstring> TodayTodoSession::HandleMaterialSelection(ui::PageCommand command,HWND source){return impl_->HandleMaterialSelection(command,source);}
 std::optional<std::wstring> TodayTodoSession::HandlePage(ui::PageCommand command){return impl_->HandlePage(command);}
 std::wstring TodayTodoSession::EditColor(HWND owner){return impl_->EditColor(owner);}
+std::wstring TodayTodoSession::EditTextColor(HWND owner){return impl_->EditColor(owner,true);}
 std::wstring TodayTodoSession::State()const{return impl_->State();}
 void TodayTodoSession::Shutdown(){impl_->Shutdown();}
 bool TodayTodoSession::Running()const{return impl_->Running();}

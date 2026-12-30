@@ -27,7 +27,7 @@ enum class PageCommand {
     ClockInsideDream,
     ClockSimple,
     ClockLargeDate, ClockAnalogClassic, ClockDigitalCard, ClockAnalogMinimal, ClockAnalogSquare,
-    ClockMaterialNone, ClockMaterialLiquid, ClockMaterialFrosted, ClockMaterialAcrylic,
+    ClockMaterialNone, ClockMaterialLiquid, ClockMaterialFrosted,
     ClockReset,
     CalendarEnable,
     CalendarDisable,
@@ -223,6 +223,21 @@ enum class PageCommand {
     MomentsScaleFirst, MomentsScaleLast = MomentsScaleFirst + 250,
     PomodoroScaleFirst, PomodoroScaleLast = PomodoroScaleFirst + 250,
     CountdownScaleFirst, CountdownScaleLast = CountdownScaleFirst + 250,
+    // Native settings use the same group on/off and selection semantics as other widgets.
+    MusicWidgetEnable, MusicWidgetDisable,
+    MusicWidgetInstanceFirst, MusicWidgetInstanceLast = MusicWidgetInstanceFirst + 15,
+    // Native settings only. Dispatch to the selected widget, never to the web page.
+    WidgetResetAppearance, ClockResetAppearance, ClockResetPosition, CalendarResetAppearance,
+    MomentsResetSlideshow, PomodoroResetDuration, CountdownResetCounting, OrganizerResetIcons,
+    TodayTodoTextColor, OrganizerTextColor, OrganizerResetIconAppearance,
+    ClockFlip, ClockDateOn, ClockDateOff, Clock12Hour, Clock24Hour,
+    ClockFlipOn, ClockFlipOff, ClockGridOn, ClockGridOff, ClockAccent,
+    CountdownGridOn, CountdownGridOff, CountdownHeader,
+    ClockGradient, ClockDayProgress, ClockStacked, ClockOrbit,
+    WeatherRainfall, MusicStyleStandard, MusicStyleVinyl, MusicStyleVinylCompact, CalendarProgress,
+    ClockWeatherDial,
+    ClockMaterialSolid, ClockPanelColor,
+    SpectrumMaterialNone, SpectrumLiquidGlass, SpectrumFrostedGlass,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

@@ -104,6 +104,27 @@ int main(){
     files.fail=false;Expect(store.Save("organizer.json",state)&&files.data["organizer.json.corrupt"]==before,"invalid primary is isolated before save");
     State decoded;
     {
+        auto colored=state;
+        colored.collections.front().textColor=0x18345a;
+        std::string text;
+        Expect(Encode(colored,text)&&Decode(text,decoded,key)&&decoded.collections.front().textColor==0x18345a,
+            "organizer text color survives a store roundtrip");
+        auto legacy=nlohmann::json::parse(text);
+        legacy["collections"][0].erase("textColor");
+        Expect(Decode(legacy.dump(),decoded,key)&&decoded.collections.front().textColor==0xffffff,
+            "legacy organizer text retains its original white color");
+        for(const auto& color:{nlohmann::json(-1),nlohmann::json(0x1000000),nlohmann::json(5.5),nlohmann::json("ffffff"),nlohmann::json(nullptr)}){
+            auto invalid=legacy;
+            invalid["collections"][0]["textColor"]=color;
+            Expect(!Decode(invalid.dump(),decoded,key),"malformed organizer text colors are rejected");
+        }
+        colored.collections.front().textColor=0x1000000;
+        Expect(!Valid(colored,key)&&!Encode(colored,text),"out-of-range in-memory organizer text color is rejected");
+        colored.collections.front().textColor=0x18345a;
+        Expect(Reset(colored.collections.front())==Change::Changed&&colored.collections.front().textColor==0xffffff,
+            "organizer reset restores the original text color");
+    }
+    {
         auto scaled=state;scaled.collections.front().iconScale=120;scaled.collections.front().iconSpacing=24;
         scaled.collections.front().showNames=false;scaled.collections.front().bounds=Bounds{0,0,120,216};
         std::string text;Expect(Encode(scaled,text)&&Decode(text,decoded,key)&&decoded.collections.front().iconScale==120&&

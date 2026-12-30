@@ -27,6 +27,16 @@ std::string Param(const std::string& url, const std::string& key) {
     start += key.size() + 1;
     return url.substr(start, url.find('&', start) - start);
 }
+struct DeviceNetworkTransport final : ITransport {
+    testing::EngagementTransport fixture;
+    std::atomic<bool> dropDeviceReply{false};
+    HttpResponse Send(const HttpRequest& request, const Cancellation& cancel) override {
+        auto response = fixture.Send(request, cancel);
+        if (request.target == Target::Device && request.method == "GET" && dropDeviceReply)
+            throw Failure(Error::Network);
+        return response;
+    }
+};
 struct Harness {
     std::shared_ptr<testing::FixtureTransport> http = std::make_shared<testing::FixtureTransport>();
     std::shared_ptr<testing::MemoryCredentials> store = std::make_shared<testing::MemoryCredentials>();
@@ -136,6 +146,67 @@ int main() {
         Until([&] { return h.State()["status"] == "signed-out" && !h.Busy(); }, "device loss cancels queued user work");
         Expect(h.State()["error"] == "device-inactive" && !h.store->Load() && h.http->profileWrites == 0,
             "device invalidation advances the session generation and preserves its failure reason");
+    }
+    {
+        auto transport = std::make_shared<DeviceNetworkTransport>();
+        auto& fixture = transport->fixture;
+        auto& auth = fixture.auth;
+        auto store = std::make_shared<testing::MemoryCredentials>();
+        auto now = std::make_shared<std::atomic<std::int64_t>>(1000);
+        const auto clock = [now] { return now->load(); };
+        Backend seed(transport, store, clock);
+        Cancellation cancel;
+        seed.Login({"fixture-code", "fixture-nonce", "fixture-verifier"}, cancel);
+        shell::AccountSessionOptions options;
+        options.verification = true; options.transport = transport; options.credentials = store; options.clock = clock;
+        shell::AccountSession session(GetModuleHandleW(nullptr), options, {});
+        const auto state = [&] { return StrictJson(Utf8(session.State())); };
+        const auto statsReady = [&] { return StrictJson(Utf8(session.WallpaperState()))["status"] == "ready"; };
+        session.Restore();
+        Until([&] { return session.SignedIn(); }, "restore completed before device network test");
+        const auto baseline = state();
+        const auto before = auth.deviceChecks.load();
+        auth.holdDevice = true; transport->dropDeviceReply = true; *now += 60;
+        Until([&] { return auth.deviceChecks > before; }, "device check in flight before queued stats");
+        fixture.holdStats = true;
+        session.HandleWallpaper({ui::WallpaperAction::Stats, "official-a"});
+        session.HandlePage({ui::AccountAction::MembershipCheckout, "monthly"});
+        Expect(auth.checkoutRequests == 0, "checkout must not interrupt a running device check");
+        auth.holdDevice = false;
+        Until([&] { return fixture.statsRequests > 0; }, "queued wallpaper stats start");
+        Expect(auth.checkoutRequests == 1, "checkout precedes queued wallpaper stats");
+        fixture.holdStats = false;
+        Until(statsReady, "wallpaper work still completes after checkout");
+        Expect(state() == baseline && store->Load(), "one dropped device reply does not disturb the verified account");
+        const auto first = auth.deviceChecks.load();
+        auth.membershipState = 2;
+        *now += 9; Pump(1050);
+        Expect(auth.deviceChecks == first, "a transient network failure must not trigger a tight retry loop");
+        *now += 6;
+        Until([&] { return state()["error"] == "network-unavailable"; }, "a repeated network failure is visible");
+        Expect(auth.deviceChecks == first + 1 && session.SignedIn() && store->Load(), "network failure retains login");
+        transport->dropDeviceReply = false;
+        *now += 119; Pump(1050);
+        Expect(auth.deviceChecks == first + 1, "persistent network failures use normal device backoff");
+        *now += 1;
+        Until([&] { return state()["error"] == ""; }, "successful device check clears only the device warning");
+
+        // A new isolated drop after recovery gets one quiet retry again.
+        transport->dropDeviceReply = true; *now += 60;
+        Until([&] { return auth.deviceChecks == first + 3; }, "healthy device cadence resumes");
+        session.HandleWallpaper({ui::WallpaperAction::Stats, "official-b"});
+        Until(statsReady, "the next independent device result has drained");
+        Expect(state()["error"] == "", "a new first drop is quiet after recovery");
+        session.HandlePage({ui::AccountAction::UpdateName, " "});
+        Expect(state()["error"] == "invalid-name", "foreground validation is still reported");
+        transport->dropDeviceReply = false; *now += 15;
+        Until([&] { return auth.deviceChecks == first + 4; }, "the second quiet retry runs");
+        session.HandleWallpaper({ui::WallpaperAction::Stats, "official-c"});
+        Until(statsReady, "successful background check has drained");
+        Expect(state()["error"] == "invalid-name", "a successful device probe does not erase a user action error");
+        auth.deviceInactive = true; *now += 60;
+        Until([&] { return !session.SignedIn(); }, "device revocation overrides the local warning");
+        Expect(state()["error"] == "device-inactive" && !store->Load(), "device revocation still clears credentials");
     }
     {
         auto http=std::make_shared<testing::EngagementTransport>();

@@ -104,10 +104,12 @@ std::string SettingsPath(const std::string& islandPath) {
         ? islandPath.substr(0, dot) + "-notifications.json" : islandPath + ".notifications.json";
 }
 }  // namespace
-IslandNotificationPreferences::IslandNotificationPreferences(settings::IFileStore& files, const std::string& islandPath)
-    : files_(files), path_(SettingsPath(islandPath)) { Load(); }
+IslandNotificationPreferences::IslandNotificationPreferences(settings::IFileStore& files,
+        const std::string& islandPath, const Preferences& defaults)
+    : files_(files), path_(SettingsPath(islandPath)), defaults_(defaults) { Load(); }
 void IslandNotificationPreferences::Load() {
-    if (path_.empty() || !files_.Exists(path_)) return;
+    if (path_.empty()) return;
+    if (!files_.Exists(path_)) { preferences_ = defaults_; return; }
     std::string data;
     if (files_.ReadBounded(path_, MaxFileBytes, data)) {
         const auto value = Json::parse(data, nullptr, false);
@@ -136,6 +138,19 @@ std::wstring IslandNotificationPreferences::State(bool applied, bool saved) cons
         {"availability", "not-connected"}, {"receiving", false}});
 }
 std::wstring IslandNotificationPreferences::State() const { return State(false, false); }
+bool IslandNotificationPreferences::Save(const Preferences& next) {
+    ++revision_;
+    Preferences checked;
+    if (!DecodeCurrent(Encode(next), checked)) { error_ = "invalid"; return false; }
+    return Commit(checked);
+}
+bool IslandNotificationPreferences::SetUpdateEnabled(bool enabled) {
+    if (preferences_.updateEnabled == enabled) return true;
+    ++revision_;
+    auto next = preferences_;
+    next.updateEnabled = enabled;
+    return Commit(next);
+}
 std::optional<std::wstring> IslandNotificationPreferences::Handle(std::wstring_view raw) {
     if (raw.size() > MaxCommandCharacters || raw.find(L"island-notifications") == std::wstring_view::npos) return {};
     const auto message = Json::parse(raw, nullptr, false);
@@ -147,7 +162,7 @@ std::optional<std::wstring> IslandNotificationPreferences::Handle(std::wstring_v
     const auto invalid = [&]() { error_ = "invalid"; return State(true, false); };
     if (!common) return invalid();
     Preferences next = preferences_;
-    if (message["action"] == "reset" && message.size() == 3) next = Preferences{};
+    if (message["action"] == "reset" && message.size() == 3) next = defaults_;
     else if (message["action"] == "set" && message.size() == 5 && message.contains("key") && message["key"].is_string() &&
              message.contains("value")) {
         if (!Set(next, message["key"].get<std::string>(), message["value"])) return invalid();

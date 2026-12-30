@@ -18,7 +18,7 @@ public:
     std::optional<std::wstring> HandlePage(ui::PageCommand);
     // 新建频谱 in the right-click menu; the entry is shown once this is set.
     void SetCreateHandler(std::function<void()>);
-    // The spectrum has no material; kept so that it fits WidgetInstances.
+    // Uses the shared glass settings; material choices are handled locally.
     void SetMaterialSelectionHandler(MaterialSelectionHandler) {}
     void SetGlassScope(uint32_t) {}
     // The settings page's 组件颜色 (样式二): a colour picker over owner.

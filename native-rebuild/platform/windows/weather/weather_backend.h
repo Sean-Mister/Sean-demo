@@ -22,6 +22,8 @@ struct WeatherBackendOptions {
     // and clock; empty uses Windows.
     bool systemLocation = true;
     std::optional<weather::LocationEnvironment> environment;
+    // Unlike systemLocation=false, this also rules out IP and cached fixes.
+    bool manualLocationOnly = false;
 };
 // Empty transport/clock/local use real WinHTTP, system UTC and Windows ICU.
 // Construct this factory's result on WeatherWorker, never on the UI thread.

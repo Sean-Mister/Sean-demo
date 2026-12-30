@@ -19,7 +19,7 @@ std::atomic_uint activeWorkers{0};
 bool Same(const Preferences& a, const Preferences& b) {
     return a.enabled == b.enabled && a.enableAutoHide == b.enableAutoHide &&
         a.autoHideDelay == b.autoHideDelay && a.showIconsOnAnyInput == b.showIconsOnAnyInput &&
-        a.manuallyHidden == b.manuallyHidden;
+        a.manuallyHidden == b.manuallyHidden && a.fullyHidden == b.fullyHidden;
 }
 bool Same(const DesktopIconsSnapshot& a, const DesktopIconsSnapshot& b) {
     return Same(a.preferences, b.preferences) && a.running == b.running &&
@@ -50,6 +50,7 @@ struct DesktopIconsRuntime::Impl {
         DesktopIconsTarget target;
         desktop_icons::Policy policy;
         bool touched = false;
+        bool hidePending = false;
     };
     struct Input {
         bool keyboard = false, leftDown = false, action = false;
@@ -60,7 +61,7 @@ struct DesktopIconsRuntime::Impl {
         Preferences preferences;
         std::promise<bool> completed;
     };
-    explicit Impl(Discover discover) : discover(std::move(discover)) {}
+    Impl(Discover discover, Observe observe) : discover(std::move(discover)), observe(std::move(observe)) {}
     ~Impl() { Stop(); }
     DesktopIconsSnapshot Snapshot() const {
         std::lock_guard<std::mutex> lock(mutex);
@@ -102,6 +103,7 @@ struct DesktopIconsRuntime::Impl {
         return true;
     }
     bool ReleaseInput() {
+        if (!inputDevices) return true;
         const auto devices = RawDevices();
         bool ok = devices.has_value();
         if (devices) for (auto device : *devices) {
@@ -134,16 +136,19 @@ struct DesktopIconsRuntime::Impl {
     }
     bool Apply(Desktop& desktop, Change change, bool saveManual = false) {
         if (change == Change::None) return true;
-        const auto before = ObserveDesktopIcons(desktop.target);
+        const auto before = observe(desktop.target);
         const auto beforePolicy = desktop.policy;
-        desktop.touched = true; // Also undo a queued request if acknowledgement fails.
-        const auto result = SetDesktopIconsVisible(desktop.target, desktop_icons::MakesVisible(change), cancel);
+        desktop.touched = true;
+        const bool show = desktop_icons::MakesVisible(change);
+        if (!show) desktop.hidePending = true;
+        const auto result = SetDesktopIconsVisible(desktop.target, show, cancel);
         if (result != DesktopVisibilityResult::Applied) {
             if (!Cancelled()) error = DesktopIconsError::Visibility;
             retryAfter = GetTickCount64() + 1000;
             return false;
         }
-        desktop.policy.Confirm(change, ObserveDesktopIcons(desktop.target));
+        desktop.hidePending = false;
+        desktop.policy.Confirm(change, observe(desktop.target));
         if (saveManual) {
             auto next = preferences;
             next.manuallyHidden = desktop.policy.Settings().manuallyHidden;
@@ -161,7 +166,9 @@ struct DesktopIconsRuntime::Impl {
         return true;
     }
     bool Restore(Desktop& desktop) {
-        if (!desktop.touched || !ValidDesktopIconsTarget(desktop.target)) return true;
+        if (!ValidDesktopIconsTarget(desktop.target)) return true;
+        // A queued hide can still be pending after an acknowledgement timeout.
+        if (!desktop.hidePending && desktop.policy.Stop(observe(desktop.target)) == Change::None) return true;
         return SetDesktopIconsVisible(desktop.target, true) == DesktopVisibilityResult::Applied;
     }
     bool Rescan() {
@@ -196,8 +203,10 @@ struct DesktopIconsRuntime::Impl {
         desktops = std::move(next);
         if ((different || (hooks.empty() && !desktops.empty())) && !WatchTargets()) return false;
         for (auto& desktop : desktops) {
-            // Only apply a persisted manual state when the target is first attached.
-            if (!desktop.touched && !Apply(desktop, desktop.policy.Attached(ObserveDesktopIcons(desktop.target))))
+            // Full hiding is enforced by Refresh, including after Explorer shows
+            // an existing list again. A manual preference applies only on attach.
+            if (!preferences.fullyHidden && !desktop.touched &&
+                !Apply(desktop, desktop.policy.Attached(observe(desktop.target))))
                 return false;
         }
         Refresh();
@@ -207,13 +216,13 @@ struct DesktopIconsRuntime::Impl {
         const auto now = GetTickCount64();
         due = desktops.empty() ? now + 1000 : Never;
         for (auto& desktop : desktops) {
-            auto observation = ObserveDesktopIcons(desktop.target);
+            auto observation = observe(desktop.target);
             if (!observation.available) { rescan = true; due = std::min(due, now + 1000); continue; }
             if (now >= retryAfter) {
                 const auto change = desktop.policy.Tick(observation);
                 if (change != Change::None) {
                     Apply(desktop, change);
-                    observation = ObserveDesktopIcons(desktop.target);
+                    observation = observe(desktop.target);
                 }
             }
             if (const auto delay = desktop.policy.NextWake(observation))
@@ -222,6 +231,7 @@ struct DesktopIconsRuntime::Impl {
         Publish();
     }
     void RawInput(HRAWINPUT handle) {
+        if (preferences.fullyHidden) return;
         RAWINPUT raw{};
         UINT size = sizeof(raw);
         if (GetRawInputData(handle, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
@@ -248,7 +258,7 @@ struct DesktopIconsRuntime::Impl {
             const auto& input = pending[i];
             for (auto& desktop : desktops) {
                 if (!desktop.policy.AutoHidden()) continue;
-                auto observation = ObserveDesktopIcons(desktop.target);
+                auto observation = observe(desktop.target);
                 if (!input.keyboard) {
                     observation.mouseX = input.point.x; observation.mouseY = input.point.y;
                 }
@@ -267,12 +277,34 @@ struct DesktopIconsRuntime::Impl {
                 if (clicks.Press(identity, clicked != nullptr, input.point.x, input.point.y, input.time,
                                  GetDoubleClickTime(), GetSystemMetrics(SM_CXDOUBLECLK) / 2,
                                  GetSystemMetrics(SM_CYDOUBLECLK) / 2)) {
-                    Apply(*clicked, clicked->policy.ManualToggle(ObserveDesktopIcons(clicked->target)), true);
+                    Apply(*clicked, clicked->policy.ManualToggle(observe(clicked->target)), true);
                     changed = true;
                 }
             }
         }
         if (changed) Refresh();
+    }
+    bool SaveConfiguration(const Preferences& next) {
+        // Acquire before committing so an input conflict leaves full hiding
+        // intact. Release only our registrations if the preference write fails.
+        const bool resumeInput = preferences.fullyHidden && !next.fullyHidden;
+        if (resumeInput && !AcquireInput()) return false;
+        if (!Save(next)) {
+            error = resumeInput && !ReleaseInput() ? DesktopIconsError::Rollback : DesktopIconsError::Save;
+            return false;
+        }
+        error = DesktopIconsError::None;
+        if (next.fullyHidden != preferences.fullyHidden) {
+            clicks.Reset();
+            inputCount = 0;
+            retryAfter = 0;
+            if (next.fullyHidden && !ReleaseInput()) error = DesktopIconsError::Startup;
+        }
+        preferences = next;
+        for (auto& desktop : desktops) desktop.policy.Configure(next);
+        // A visibility failure is retried separately from the saved mode.
+        Refresh();
+        return true;
     }
     void ProcessCommand() {
         std::shared_ptr<Command> pending;
@@ -281,17 +313,7 @@ struct DesktopIconsRuntime::Impl {
         auto next = pending->preferences;
         // A page setting change cannot overwrite a newer manual click saved by the worker.
         next.manuallyHidden = preferences.manuallyHidden;
-        bool saved = false;
-        if (!Cancelled() && next.enabled && desktop_icons::Valid(next)) {
-            if (Save(next)) {
-                preferences = next;
-                for (auto& desktop : desktops) desktop.policy.Configure(next);
-                error = DesktopIconsError::None; saved = true;
-                // Report persistence independently of the visibility operation.
-                // Refresh may publish a visibility error with the new preferences.
-                Refresh();
-            } else error = DesktopIconsError::Save;
-        }
+        const bool saved = !Cancelled() && next.enabled && desktop_icons::Valid(next) && SaveConfiguration(next);
         Publish();
         pending->completed.set_value(saved);
     }
@@ -338,7 +360,7 @@ struct DesktopIconsRuntime::Impl {
             window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
                                       0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
             if (!window) throw DesktopIconsError::Startup;
-            if (!AcquireInput() || !Rescan()) throw error;
+            if ((!preferences.fullyHidden && !AcquireInput()) || !Rescan()) throw error;
             if (persistEnable && !Save(preferences)) throw DesktopIconsError::Save;
             running = true; Refresh();
             ready.set_value(true); signalled = true;
@@ -405,7 +427,7 @@ struct DesktopIconsRuntime::Impl {
     }
     bool Start(const Preferences& initial, DesktopIconsCallbacks nextCallbacks, bool persistEnable) {
         if (!Stop()) return false;
-        if (!initial.enabled || !desktop_icons::Valid(initial) || !nextCallbacks.save || !discover) return false;
+        if (!initial.enabled || !desktop_icons::Valid(initial) || !nextCallbacks.save || !discover || !observe) return false;
         preferences = initial; callbacks = std::move(nextCallbacks);
         error = rescanError = DesktopIconsError::None;
         retryAfter = 0; due = rescanDue = Never; rescan = false;
@@ -458,6 +480,7 @@ struct DesktopIconsRuntime::Impl {
         return restoreOk;
     }
     Discover discover;
+    Observe observe;
     mutable std::mutex mutex;
     DesktopIconsSnapshot snapshot;
     std::shared_ptr<Command> command;
@@ -482,7 +505,8 @@ struct DesktopIconsRuntime::Impl {
     static thread_local Impl* threadState;
 };
 thread_local DesktopIconsRuntime::Impl* DesktopIconsRuntime::Impl::threadState = nullptr;
-DesktopIconsRuntime::DesktopIconsRuntime(Discover discover) : impl_(std::make_unique<Impl>(std::move(discover))) {}
+DesktopIconsRuntime::DesktopIconsRuntime(Discover discover, Observe observe)
+    : impl_(std::make_unique<Impl>(std::move(discover), std::move(observe))) {}
 DesktopIconsRuntime::~DesktopIconsRuntime() = default;
 bool DesktopIconsRuntime::Start(const Preferences& p, DesktopIconsCallbacks c, bool persist) { return impl_->Start(p, std::move(c), persist); }
 bool DesktopIconsRuntime::Configure(const Preferences& p) { return impl_->Configure(p); }

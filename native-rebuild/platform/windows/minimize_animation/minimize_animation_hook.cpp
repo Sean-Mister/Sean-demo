@@ -149,8 +149,11 @@ struct Animation {
     dock_animation::Destination destination{};
     std::atomic_bool ready{false};
     std::atomic_bool capturing{false};
+    std::atomic_bool targetDestroyed{false};
     bool captureAttempted=false;  // Only accessed on the window thread.
     bool captureAfterShow=false;
+    bool clickedLaunch=false;
+    bool clickedRestore=false;
     bool ownsCloak=false, transitionsChanged=false;
     BOOL previousTransitions=FALSE;
     bool deferred=false, revealedTaskbar=false;
@@ -197,12 +200,103 @@ struct Animation {
     }
     ~Animation() {
         RestoreWindow();
-        if (GetPropW(target,OwnedProperty)==reinterpret_cast<HANDLE>(this)) RemovePropW(target,OwnedProperty);
+        if (GetPropW(target,OwnedProperty)==reinterpret_cast<HANDLE>(this)) {
+            if (settings.dockOnly && presented && (kind==Kind::Restore || kind==Kind::Launch))
+                dock_animation::RecordOpening(target,static_cast<DWORD>(link->state->ownerPid),
+                    MonitorFromWindow(target,MONITOR_DEFAULTTONEAREST));
+            RemovePropW(target,OwnedProperty);
+        }
         for (HANDLE h:{cancel,captured,firstFrame}) if (h) CloseHandle(h);
     }
 };
 std::mutex activeMutex;
 std::map<HWND,std::shared_ptr<Animation>> active;
+struct DockOpening {
+    ULONGLONG expires;
+    bool clickedLaunch;
+    bool guardRestore;
+    DWORD inputStamp;
+};
+std::map<HWND,DockOpening> completedDockOpenings;
+constexpr ULONGLONG DockOpeningHandoffMs=1000;
+constexpr ULONGLONG RestoreBounceMs=180;
+bool LastInputStamp(DWORD& stamp) {
+    LASTINPUTINFO info{sizeof(info)};
+    if (!GetLastInputInfo(&info)) return false;
+    stamp=info.dwTime;
+    return true;
+}
+// A background seek forwarded to the existing NetEase window can cause it
+// to restore and steal focus. Never infer this from the class or PID alone.
+bool QuietMediaSeek(HWND hwnd,bool restoring) {
+    using namespace lume::window_ids;
+    const HANDLE marker=GetPropW(hwnd,QuietMediaSeekProp);
+    if (!marker) return false;
+    const DWORD tick=HandleToULong(marker);
+    if (marker!=ULongToHandle(tick) || GetTickCount()-tick>=QuietMediaSeekMs ||
+        GetWindowThreadProcessId(hwnd,nullptr)!=GetCurrentThreadId() ||
+        GetAncestor(hwnd,GA_ROOT)!=hwnd || !IsClass(hwnd,L"OrpheusBrowserHost") ||
+        GetForegroundWindow()==hwnd) return false;
+    if (restoring && (!IsIconic(hwnd) || GetPropW(hwnd,QuietMediaSeekMinimizedProp)!=marker)) return false;
+    // The mouse commonly keeps moving after the slider is released. Only a
+    // new input stamp accompanied by a click or switch gesture cancels this.
+    DWORD input=0;
+    if (!LastInputStamp(input)) return false;
+    if (input!=tick && input-tick<=0x7fffffffU) {
+        for (int key : {VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2,
+                        VK_MENU,VK_LWIN,VK_RWIN,VK_TAB,VK_RETURN})
+            if (GetAsyncKeyState(key)&0x8000) return false;
+    }
+    return true;
+}
+// SC_MINIMIZE and plain ShowWindow(SW_MINIMIZE) both reach HCBT_MINMAX
+// as command 6. Only the former has a preceding system command. Its lParam
+// contains coordinates, so keep a short, one-use marker on the GUI thread.
+thread_local ULONGLONG explicitMinimizeUntil=0;
+bool RestoreBounce(const DockOpening& opening) {
+    if (!opening.guardRestore || GetTickCount64()>=opening.expires-DockOpeningHandoffMs+RestoreBounceMs)
+        return false;
+    DWORD input=0;
+    return LastInputStamp(input) && input==opening.inputStamp;
+}
+constexpr std::size_t MaxCompletedDockOpenings=4096;
+// Called with activeMutex held. This is per HWND, not a process-wide grace
+// period: unrelated windows, including intentional tray startup, are unaffected.
+const DockOpening* RecentOpening(HWND hwnd) {
+    const auto found=completedDockOpenings.find(hwnd);
+    if (found==completedDockOpenings.end()) return nullptr;
+    if (found->second.expires>GetTickCount64()) return &found->second;
+    completedDockOpenings.erase(found);
+    return nullptr;
+}
+// The bar sends the marker synchronously before ShowWindowAsync. Keep only
+// the next non-activating command for this HWND, never a process-wide bypass.
+struct SiblingChange { unsigned show; DWORD sent; };
+std::map<HWND,SiblingChange> siblings;
+constexpr DWORD SiblingLifetimeMs=500;
+void MarkSibling(HWND hwnd,WPARAM show,LPARAM sent) {
+    const auto tick=static_cast<DWORD>(sent),now=GetTickCount();
+    if ((show!=SW_SHOWMINNOACTIVE && show!=SW_SHOWNOACTIVATE) || now-tick>=SiblingLifetimeMs ||
+        !IsWindowVisible(hwnd) || (IsIconic(hwnd)!=FALSE)!=(show==SW_SHOWNOACTIVATE)) return;
+    std::lock_guard<std::mutex> lock(activeMutex);
+    if (siblings.size()>=64) {
+        for (auto it=siblings.begin();it!=siblings.end();) {
+            if (now-it->second.sent>=SiblingLifetimeMs) it=siblings.erase(it);
+            else ++it;
+        }
+    }
+    if (siblings.size()<64) siblings[hwnd]={static_cast<unsigned>(show),tick};
+}
+bool SiblingCommand(HWND hwnd,unsigned command) {
+    std::lock_guard<std::mutex> lock(activeMutex);
+    const auto it=siblings.find(hwnd);
+    if (it==siblings.end()) return false;
+    const auto change=it->second;
+    siblings.erase(it);
+    if (command!=change.show || GetTickCount()-change.sent>=SiblingLifetimeMs) return false;
+    completedDockOpenings.erase(hwnd);
+    return true;
+}
 std::set<HWND> seen;
 struct Registration {
     std::shared_ptr<Animation> animation;
@@ -644,10 +738,8 @@ bool ClassicFrame(Surface& s,Animation& a,const TargetGeometry& g,float progress
     return true;
 }
 HWND SubmitDockFrame(Animation& a) {
-    const auto receiver=static_cast<HWND>(LongToHandle(Read(a.link->state->rendererWindow)));
-    DWORD pid=0;
-    GetWindowThreadProcessId(receiver,&pid);
-    if (!receiver || pid!=static_cast<DWORD>(Read(a.link->state->hostPid))) return nullptr;
+    const auto receiver=RendererWindow(*a.link->state);
+    if (!receiver) return nullptr;
     const auto bytes=SnapshotBytes(a.image.width,a.image.height);
     if (!bytes) return nullptr;
     const dock_genie::Packet header{a.rect,a.destination.rect,a.destination.edge,a.kind};
@@ -661,9 +753,7 @@ HWND SubmitDockFrame(Animation& a) {
     return static_cast<HWND>(LongToHandle(static_cast<LONG>(result)));
 }
 void CancelDockFrame(const Animation& a,HWND ghost) {
-    const HWND receiver=static_cast<HWND>(LongToHandle(Read(a.link->state->rendererWindow)));
-    DWORD pid=0; GetWindowThreadProcessId(receiver,&pid);
-    if (receiver && pid==static_cast<DWORD>(Read(a.link->state->hostPid)))
+    if (const auto receiver=RendererWindow(*a.link->state))
         PostMessageW(receiver,dock_genie::CancelPlayback,reinterpret_cast<WPARAM>(a.target),reinterpret_cast<LPARAM>(ghost));
 }
 UINT RetryCaptureMessage() {
@@ -782,7 +872,24 @@ DWORD WINAPI Worker(void* value) {
     {
         std::lock_guard<std::mutex> lock(activeMutex);
         const auto found=active.find(a->target);
-        if (found!=active.end() && found->second.get()==a.get()) active.erase(found);
+        if (found!=active.end() && found->second.get()==a.get()) {
+            active.erase(found);
+            if (!a->targetDestroyed && a->settings.dockOnly && (a->kind==Kind::Restore || a->clickedLaunch) &&
+                a->presented && WaitForSingleObject(a->cancel,0)==WAIT_TIMEOUT) {
+                const auto now=GetTickCount64();
+                if (completedDockOpenings.size()>=MaxCompletedDockOpenings) {
+                    for (auto it=completedDockOpenings.begin();it!=completedDockOpenings.end();) {
+                        if (it->second.expires<=now) it=completedDockOpenings.erase(it);
+                        else ++it;
+                    }
+                }
+                if (completedDockOpenings.size()<MaxCompletedDockOpenings) {
+                    DWORD input=0;
+                    const bool guard=a->clickedRestore && LastInputStamp(input);
+                    completedDockOpenings[a->target]={now+DockOpeningHandoffMs,a->clickedLaunch,guard,input};
+                }
+            }
+        }
     }
     InterlockedDecrement(&a->link->lease->workers);
     a.reset();
@@ -800,6 +907,16 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
     if (link->Stopping() || !ReadSettings(*link->state,preferences) || !preferences.enabled ||
         (link->state->targetProcess && static_cast<DWORD>(link->state->targetProcess)!=GetCurrentProcessId()))
         return false;
+    if (origin==Origin::DockClick && kind==Kind::Launch) {
+        // A visible, non-iconic window is only being brought forward. Consume
+        // the click so a later popup cannot use it for a spurious first show.
+        dock_animation::Destination unused{};
+        if (preferences.dockOnly && dock_animation::Find(target,link->state->ownerPid,unused,true,true)) {
+            std::lock_guard<std::mutex> lock(activeMutex);
+            if (seen.size()<4096) seen.insert(target);
+        }
+        return false;
+    }
     if (((kind==Kind::Restore || kind==Kind::Zoom) && !preferences.restore) ||
         (kind==Kind::Launch && !preferences.launch) ||
         (kind==Kind::Close && !preferences.close) ||
@@ -807,8 +924,10 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
     // QQ repeats SW_SHOWMINIMIZED while restoring a maximized window. A
     // window already minimized has no outgoing transition to cancel or start.
     if (kind==Kind::Minimize && IsIconic(target)) return false;
+    bool recentLaunch=false;
     {
         std::lock_guard<std::mutex> lock(activeMutex);
+        if (kind==Kind::Minimize || origin==Origin::BeforeShow) completedDockOpenings.erase(target);
         if (const auto it=active.find(target);it!=active.end()) {
             // Native restore may emit another restore/maximize notification.
             // Keep the prepared transition and its one-use Dock click intact.
@@ -826,9 +945,20 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
                     (animation.kind==Kind::Launch || animation.kind==Kind::Restore);
             });
             if (opening) return false;
+            const auto recent=RecentOpening(target);
+            recentLaunch=recent && recent->clickedLaunch;
+        }
+    }
+    if (recentLaunch) {
+        // Some apps replace a splash window with their main frame just
+        // after the opening worker exits. Never veto destruction itself.
+        for (const auto next : {GetActiveWindow(),GetForegroundWindow()}) {
+            if (next && next!=target && IsWindowVisible(next) && !IsIconic(next) && Eligible(next))
+                return false;
         }
     }
     dock_animation::Destination destination{};
+    bool consumedClick=false;
     if ((origin==Origin::BeforeShow || origin==Origin::DockClick) && !preferences.dockOnly) return false;
     if (origin==Origin::LegacyShow && preferences.dockOnly) return false;
     bool clickOnly=origin==Origin::DockClick;
@@ -845,12 +975,14 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
         DWORD affinity=0;
         if (!animations || (GetWindowDisplayAffinity(target,&affinity) && affinity!=WDA_NONE) ||
             !dock_animation::Find(target,link->state->ownerPid,destination,kind != Kind::Close,clickOnly,
-                                  kind==Kind::Minimize)) return false;
+                                  kind==Kind::Minimize,&consumedClick)) return false;
         if (kind==Kind::Zoom && FAILED(DwmGetWindowAttribute(target,DWMWA_EXTENDED_FRAME_BOUNDS,
             &destination.rect,sizeof(RECT))) && !GetWindowRect(target,&destination.rect)) return false;
     }
     auto a=std::make_shared<Animation>(); a->link=std::move(link);a->settings=preferences;
     a->target=target;a->kind=kind;a->destination=destination;
+    a->clickedLaunch=kind==Kind::Launch && origin==Origin::BeforeShow && consumedClick;
+    a->clickedRestore=kind==Kind::Restore && consumedClick;
     a->captureAfterShow=origin==Origin::BeforeShow || (preferences.dockOnly && kind==Kind::Restore);
     a->cancel=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     a->captured=CreateEventW(nullptr,TRUE,FALSE,nullptr);
@@ -929,12 +1061,12 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
         std::lock_guard<std::mutex> lock(activeMutex);
         if (seen.size()<4096) seen.insert(target);
     }
-    if (kind==Kind::Minimize || (kind==Kind::Launch && preferences.dockOnly && !a->captureAfterShow)) {
+    if (kind==Kind::Minimize) {
         HANDLE events[]={a->firstFrame,a->link->stop,a->link->owner};
         if (WaitForMultipleObjects(3,events,FALSE,200)!=WAIT_OBJECT_0 || !a->presented) {
             SetEvent(a->cancel);return false;
         }
-        if (kind==Kind::Minimize && preferences.dockOnly) {
+        if (preferences.dockOnly) {
             a->Hide();
             SetEvent(a->captured);
         }
@@ -942,6 +1074,10 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
     return a->deferred;
 }
 void Shown(HWND hwnd,UINT message,WPARAM w,LPARAM parameter) {
+    if (message && message==dock_animation::GroupSiblingMessage()) {
+        if (Eligible(hwnd)) MarkSibling(hwnd,w,parameter);
+        return;
+    }
     if (message==WM_SHOWWINDOW || message==WM_WINDOWPOSCHANGING) {
         const auto* position=reinterpret_cast<const WINDOWPOS*>(parameter);
         const bool showing=message==WM_SHOWWINDOW ? w!=0 && parameter==0 :
@@ -994,11 +1130,36 @@ void Shown(HWND hwnd,UINT message,WPARAM w,LPARAM parameter) {
 }
 }
 extern "C" __declspec(dllexport) LRESULT CALLBACK LumeMinimizeCbt(int code,WPARAM w,LPARAM l) {
-    if (code==HCBT_MINMAX) {
+    if (code==HCBT_SYSCOMMAND) {
+        explicitMinimizeUntil=(w&0xfff0)==SC_MINIMIZE ? GetTickCount64()+100 : 0;
+    } else if (code==HCBT_MINMAX) {
         const auto hwnd=reinterpret_cast<HWND>(w);
         const auto command=ShowCommand(static_cast<std::uintptr_t>(l));
+        const bool explicitMinimize=explicitMinimizeUntil && GetTickCount64()<explicitMinimizeUntil;
+        explicitMinimizeUntil=0;
         try {
+            if (SiblingCommand(hwnd,command)) return CallNextHookEx(nullptr,code,w,l);
+            if ((command==SW_RESTORE || command==SW_SHOWNORMAL || command==SW_SHOWMAXIMIZED ||
+                 command==SW_SHOW || command==SW_SHOWNOACTIVATE) && QuietMediaSeek(hwnd,true)) return 1;
             if (command==SW_MINIMIZE || command==SW_SHOWMINIMIZED || command==SW_SHOWMINNOACTIVE) {
+                if (command==SW_MINIMIZE && !explicitMinimize && !IsIconic(hwnd)) {
+                    // A direct replay immediately after revealing the restored
+                    // window must not reverse the same click. Fail open if
+                    // input changed or the desktop does not expose its stamp.
+                    std::lock_guard<std::mutex> lock(activeMutex);
+                    if (const auto recent=RecentOpening(hwnd); recent && RestoreBounce(*recent)) return 1;
+                } else if (command!=SW_MINIMIZE && !IsIconic(hwnd)) {
+                    std::lock_guard<std::mutex> lock(activeMutex);
+                    const auto current=active.find(hwnd);
+                    // Some applications replay a saved minimized show state
+                    // when a launch or restore is already showing a window.
+                    // These saved states are separate from a system command.
+                    if (current!=active.end() && current->second->settings.dockOnly &&
+                        (current->second->kind==Kind::Restore ||
+                         (current->second->clickedLaunch && IsWindowVisible(hwnd)))) return 1;
+                    if (const auto recent=RecentOpening(hwnd); recent && (!recent->clickedLaunch || IsWindowVisible(hwnd)))
+                        return 1;
+                }
                 if (Start(hwnd,Kind::Minimize)) return 1;
             } else if (IsIconic(hwnd) && (command==SW_RESTORE || command==SW_SHOWNORMAL ||
                                         command==SW_SHOWMAXIMIZED || command==SW_SHOW))
@@ -1011,6 +1172,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK LumeMinimizeCbt(int code,WPARA
     } else if (code==HCBT_ACTIVATE) {
         const auto hwnd=reinterpret_cast<HWND>(w);
         try {
+            const auto* activation=reinterpret_cast<const CBTACTIVATESTRUCT*>(l);
+            if (activation && !activation->fMouse && QuietMediaSeek(hwnd,false)) return 1;
             if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow()!=hwnd) {
                 bool existing=false;
                 {
@@ -1024,7 +1187,12 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK LumeMinimizeCbt(int code,WPARA
         const auto hwnd=reinterpret_cast<HWND>(w);
         try { if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) Start(hwnd,Kind::Close); } catch (...) {}
         std::lock_guard<std::mutex> lock(activeMutex);
-        if (const auto found=active.find(hwnd);found!=active.end()) SetEvent(found->second->cancel);
+        if (const auto found=active.find(hwnd);found!=active.end()) {
+            found->second->targetDestroyed=true;
+            SetEvent(found->second->cancel);
+        }
+        completedDockOpenings.erase(hwnd);
+        siblings.erase(hwnd);
         seen.erase(hwnd);
         snapshots.erase(hwnd);
     }

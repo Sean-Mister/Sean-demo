@@ -13,6 +13,13 @@ inline constexpr std::array<std::string_view,31> CompactWidgetIds{
     "weather","temperatureRange","humidity","windSpeed","windDirection","uv","sunriseSunset","pressure",
     "temperature","visibility","feelsLike","precipitation"};
 inline constexpr bool ValidCompactWidget(int value){return value>=0&&value<static_cast<int>(CompactWidget::Count);}
+inline constexpr bool SelectableCompactWidget(CompactWidget value) {
+    return ValidCompactWidget(static_cast<int>(value)) &&
+        value != CompactWidget::None && value != CompactWidget::Files;
+}
+inline constexpr bool WeatherCompactWidget(CompactWidget value) {
+    return value >= CompactWidget::Weather && value < CompactWidget::Count;
+}
 inline CompactWidget ParseCompactWidget(std::string_view id) {
     for(std::size_t i=0;i<CompactWidgetIds.size();++i)if(CompactWidgetIds[i]==id)return static_cast<CompactWidget>(i);
     return CompactWidget::Count;

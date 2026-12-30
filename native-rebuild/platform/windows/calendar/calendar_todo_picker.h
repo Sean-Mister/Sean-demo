@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 namespace lume::platform::windows {
 class CalendarTodoPicker final {
@@ -13,7 +14,7 @@ class CalendarTodoPicker final {
     using ReminderChanged=std::function<void(todo::ReminderDraft)>;
     using CurrentTime=std::function<std::optional<todo::LocalDateTime>()>;
     using ChoiceChanged=std::function<void(int)>;
-    explicit CalendarTodoPicker(bool opaque=false);
+    explicit CalendarTodoPicker(bool opaque=false,std::string_view language="zh-CN");
     ~CalendarTodoPicker();
     CalendarTodoPicker(const CalendarTodoPicker &)=delete;
     CalendarTodoPicker &operator=(const CalendarTodoPicker &)=delete;
@@ -28,8 +29,10 @@ class CalendarTodoPicker final {
     HWND Handle() const noexcept;
     bool IsOpen() const noexcept;
  private:
+    enum class Language { Simplified, Traditional, English };
     struct Impl;
     bool opaque_;
+    Language language_;
     std::shared_ptr<Impl> impl_;
 };
 }

@@ -123,6 +123,8 @@ struct MediaFoundation {
     decltype(&MFCreateAttributes) attributes=Function<decltype(&MFCreateAttributes)>(platform,"MFCreateAttributes");
     decltype(&MFCreateMediaType) mediaType=Function<decltype(&MFCreateMediaType)>(platform,"MFCreateMediaType");
     decltype(&MFCreateSourceReaderFromURL) sourceReader=Function<decltype(&MFCreateSourceReaderFromURL)>(reader,"MFCreateSourceReaderFromURL");
+    decltype(&MFCreateMFByteStreamOnStream) byteStream=Function<decltype(&MFCreateMFByteStreamOnStream)>(platform,"MFCreateMFByteStreamOnStream");
+    decltype(&MFCreateSourceReaderFromByteStream) streamReader=Function<decltype(&MFCreateSourceReaderFromByteStream)>(reader,"MFCreateSourceReaderFromByteStream");
     bool started=false;
     ~MediaFoundation(){
         if(started)shutdown();
@@ -203,9 +205,10 @@ void MomentsRoundCorners(WidgetBitmap& bitmap,float radius){
     }
 }
 struct MomentsPlayer::Impl {
-    struct Request { std::wstring path; unsigned width=0,height=0; float radius=0; };
+    struct Request { std::wstring path; unsigned width=0,height=0; float radius=0; OpenStream stream{}; };
     explicit Impl(std::function<void()> callback):ready(std::move(callback)){}
     ~Impl(){
+        cancel=true;
         {std::lock_guard<std::mutex> lock(mutex);quit=true;++generation;}
         wake.notify_all();
         if(worker.joinable())worker.join();
@@ -270,10 +273,19 @@ struct MomentsPlayer::Impl {
         if(!Latest(wanted,seen))return;
         if(!media)media=std::make_unique<MediaFoundation>();
         ComPtr<IMFAttributes> options;ComPtr<IMFSourceReader> reader;ComPtr<IMFMediaType> native,output;
+        ComPtr<IStream> input;
+        ComPtr<IMFByteStream> byteSource;
+        const auto open=[&]{
+            if(!wanted.stream)return SUCCEEDED(media->sourceReader(path.c_str(),options.Get(),reader.GetAddressOf()));
+            if(!media->byteStream||!media->streamReader)return false;
+            try {input.Attach(wanted.stream(cancel));} catch(...) {return false;}
+            return input&&!cancel&&SUCCEEDED(media->byteStream(input.Get(),&byteSource))&&
+                SUCCEEDED(media->streamReader(byteSource.Get(),options.Get(),reader.GetAddressOf()));
+        };
         UINT64 size=0;
         if(!media->Start()||FAILED(media->attributes(options.GetAddressOf(),1))||
            FAILED(options->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,TRUE))||
-           FAILED(media->sourceReader(path.c_str(),options.Get(),reader.GetAddressOf()))||
+           !open()||
            FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS),FALSE))||
            FAILED(reader->SetStreamSelection(kVideoStream,TRUE))||
            FAILED(reader->GetNativeMediaType(kVideoStream,0,native.GetAddressOf()))||
@@ -362,7 +374,7 @@ struct MomentsPlayer::Impl {
             if(wanted.path.empty()||!wanted.width||!wanted.height)continue;
             // Each returns once another file is wanted; the request that made
             // it return is newer than `seen`, so the wait above passes at once.
-            if(MomentsIsVideo(wanted.path))Video(wanted.path);else Photo(wanted.path);
+            if(wanted.stream||MomentsIsVideo(wanted.path))Video(wanted.path);else Photo(wanted.path);
         }
         wic.Reset();media.reset();
         if(apartment)CoUninitialize();
@@ -370,6 +382,7 @@ struct MomentsPlayer::Impl {
     std::function<void()> ready;
     mutable std::mutex mutex;std::condition_variable wake;
     Request request;std::uint64_t generation=0;bool quit=false;
+    std::atomic<bool> cancel{false};
     std::shared_ptr<const WidgetBitmap> frame;
     std::atomic<bool> failed{false};std::atomic<unsigned> plays{0};
     ComPtr<IWICImagingFactory> wic;std::unique_ptr<MediaFoundation> media;
@@ -378,6 +391,9 @@ struct MomentsPlayer::Impl {
 MomentsPlayer::MomentsPlayer(std::function<void()> ready):impl_(std::make_unique<Impl>(std::move(ready))){}
 MomentsPlayer::~MomentsPlayer()=default;
 void MomentsPlayer::Show(std::wstring path,unsigned width,unsigned height,float radius){impl_->Show({std::move(path),width,height,radius});}
+void MomentsPlayer::Preview(std::wstring path,unsigned width,unsigned height,OpenStream stream){
+    impl_->Show({std::move(path),width,height,0.f,std::move(stream)});
+}
 void MomentsPlayer::Stop(){impl_->Show({});}
 std::shared_ptr<const WidgetBitmap> MomentsPlayer::Frame()const{std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->frame;}
 bool MomentsPlayer::Failed()const{return impl_->failed;}

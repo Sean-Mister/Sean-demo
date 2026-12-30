@@ -123,6 +123,9 @@ std::optional<Snapshot> ParseMet(std::string_view body, const Location& location
             const auto temperature = Number(data.at("instant").at("details").at("air_temperature"), -100, 70);
             const auto state = MetCondition(data.at("next_1_hours").at("summary").at("symbol_code"));
             result.hourly.push_back({localTime(times[index + i]), temperature, state.code, state.label, state.day});
+            const auto& period=data.at("next_1_hours");
+            if(period.contains("details")&&period.at("details").contains("precipitation_amount"))
+                result.hourly.back().precipitationAmount=Number(period.at("details").at("precipitation_amount"),0,1000);
         }
         for (std::size_t i = index; i < series.size(); ++i) {
             const auto date = localTime(times[i]).substr(0, 10);
@@ -190,6 +193,7 @@ std::optional<std::string> EncodeCache(const Snapshot& value) {
             Json row{{"time", hour.time}, {"temperature", hour.temperature}, {"weatherCode", hour.weatherCode},
                 {"condition", hour.condition}};
             if (hour.isDay) row["isDay"] = *hour.isDay;
+            if (hour.precipitationAmount) row["precipitationAmount"] = *hour.precipitationAmount;
             snapshot["hourly"].push_back(row);
         }
         for (const auto& day : value.forecast)
@@ -250,6 +254,7 @@ std::optional<Snapshot> DecodeCache(std::string_view text, std::string_view city
             ForecastHour entry{Text(hour.at("time")), Number(hour.at("temperature"), -100, 70),
                 Code(hour.at("weatherCode")), Text(hour.at("condition")), {}};
             if (hour.contains("isDay")) entry.isDay = hour.at("isDay").get<bool>();
+            if (hour.contains("precipitationAmount")) entry.precipitationAmount=Number(hour.at("precipitationAmount"),0,1000);
             result.hourly.push_back(std::move(entry));
         }
         for (const auto& day : days)

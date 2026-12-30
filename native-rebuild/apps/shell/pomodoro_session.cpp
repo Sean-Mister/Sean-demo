@@ -5,6 +5,7 @@
 #include "platform/windows/pomodoro/pomodoro_view.h"
 #include "platform/windows/widget_ui/LumeWidgetColorPicker.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/widget_ui/resource.h"
 #include "vendor/nlohmann/json.hpp"
 #include <windowsx.h>
 #include <utility>
@@ -66,6 +67,7 @@ struct PomodoroSession::Impl{
     Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* files):
         shell(instance,std::move(path),std::move(notify),std::move(settings),files,Ports()),
         filePath(shell.Path().empty()?std::string{}:shell.Path()+".timer"),stored(Load(shell.Files(),filePath)),timer(stored.settings){
+        shell.StyleLoaded();
         if(stored.day!=Today()){stored.completed=0;stored.day=Today();}
         timer.SetCompleted(stored.completed);
     }
@@ -78,12 +80,18 @@ struct PomodoroSession::Impl{
         ports.scaleFirst=ui::PageCommand::PomodoroScaleFirst;ports.scaleLast=ui::PageCommand::PomodoroScaleLast;
         ports.draw=[this](WidgetCanvas& canvas,float w,float h){width=w;height=h;DrawPomodoro(canvas,w,h,timer.State(),stored.look,hover,pressed);};
         ports.menu=[this](HWND owner,POINT point,const widget::Preferences& prefs,bool canCreate){
-            // The timer is worked from the widget's buttons and the settings
-            // page; the menu has only what every widget's menu has.
-            return LumeWidgetMenu::ShowPanel(owner,point,{},L"番茄钟样式",kStyleNames,stored.look.style,prefs.frosted,prefs.locked,
+            const std::vector<LumeWidgetMenu::PanelEntry> colors{
+                {L"基础色",LumeWidgetMenu::PanelIcon::Color,IDM_LUME_WIDGET_COLOR,static_cast<unsigned>(stored.look.color)}
+            };
+            return LumeWidgetMenu::ShowPanel(owner,point,colors,L"番茄钟样式",kStyleNames,stored.look.style,prefs.frosted,prefs.locked,
                 canCreate?L"新建番茄钟":nullptr,prefs.transparent,true,prefs.acrylic);
         };
         ports.command=[this](UINT command){
+            if(command==IDM_LUME_WIDGET_COLOR){
+                const auto saved=ChooseColor(shell.Handle());
+                if(saved)shell.Notify_(!*saved);
+                return;
+            }
             if(command>=LumeWidgetMenu::PanelStyleCommand&&command<LumeWidgetMenu::PanelStyleCommand+kPomodoroStyles){
                 const bool ok=ApplyStyle(static_cast<int>(command-LumeWidgetMenu::PanelStyleCommand)+1);shell.Notify_(!ok);
             }
@@ -194,6 +202,11 @@ struct PomodoroSession::Impl{
     std::optional<std::wstring> HandlePage(ui::PageCommand command){
         using C=ui::PageCommand;
         if(shell.Busy())return {};
+        if(command==C::WidgetResetAppearance){
+            auto next=stored;next.look={};
+            return shell.State(true,shell.ResetAppearance(stored,next,[this](const Stored& value){return Store(value);}));
+        }
+        if(command==C::PomodoroResetDuration)return shell.State(true,ApplySettings(pomodoro::Settings{}));
         const auto in=[&](C first,C last){return command>=first&&command<=last;};
         const auto offset=[&](C first){return static_cast<int>(command)-static_cast<int>(first);};
         auto settings=stored.settings;
@@ -216,13 +229,17 @@ struct PomodoroSession::Impl{
         return shell.State(true,ApplySettings(settings));
     }
     std::wstring EditColor(HWND owner){
-        if(shell.Busy()||!owner||!IsWindow(owner))return shell.State();
+        const auto saved=ChooseColor(owner);
+        return saved?shell.State(true,*saved):shell.State();
+    }
+    std::optional<bool> ChooseColor(HWND owner){
+        if(shell.Busy()||!owner||!IsWindow(owner))return {};
         PickerGraphics graphics;
         LumeWidgetColor color{static_cast<BYTE>((stored.look.color>>16)&255),static_cast<BYTE>((stored.look.color>>8)&255),
                               static_cast<BYTE>(stored.look.color&255),static_cast<BYTE>(stored.look.alpha)};
-        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||shell.Busy())return shell.State();
+        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||shell.Busy())return {};
         auto next=stored;next.look.color=(color.red<<16)|(color.green<<8)|color.blue;next.look.alpha=color.alpha;
-        const bool saved=Store(next);shell.Paint();return shell.State(true,saved);
+        const bool saved=Store(next);shell.Paint();return saved;
     }
     std::function<std::int64_t()> now=[]{return static_cast<std::int64_t>(GetTickCount64());};
     std::function<void(pomodoro::Phase)> onCompletion;

@@ -8,8 +8,13 @@ struct Destination { RECT rect{}; LONG edge = 0; };
 constexpr LONG Capacity = 512;
 constexpr LONG CollectionWindow = 3, CollectionProgram = 4;
 constexpr LONG RunningArea = 1; // Slot.reserved in the animation table.
+constexpr unsigned OpeningHistory = 8;
 inline UINT ActivatedMessage() {
     static const UINT message = RegisterWindowMessageW(L"Lume.Dock.Activated.v1");
+    return message;
+}
+inline UINT GroupSiblingMessage() {
+    static const UINT message = RegisterWindowMessageW(L"Lume.Dock.GroupSibling.v1");
     return message;
 }
 struct Targets {
@@ -20,13 +25,84 @@ struct Targets {
     DWORD clickTime;
     ULONGLONG clickProgram, clickWindow;
     Destination clickDestination;
+    // The renderer can finish several incoming windows while the Dock is
+    // busy. Keep each HWND and its final-frame tick in one atomic value.
+    alignas(8) volatile LONG64 opened[OpeningHistory];
+    volatile LONG openingSerial;
 };
 inline std::wstring Mapping(HMONITOR monitor, DWORD owner) {
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(monitor, &info)) return {};
-    return L"Local\\Lume.Dock.Genie.v2." + std::to_wstring(owner) + L"." +
+    return L"Local\\Lume.Dock.Genie.v3." + std::to_wstring(owner) + L"." +
            std::to_wstring(dock_slots::ProgramKey(info.szDevice));
+}
+// A session projects either one Dock or one per display. Resolve the table
+// once for the whole operation, including click consumption and the final
+// restore stamp. Never bypass a local Dock whose icon is hidden or covered.
+inline HANDLE OpenTargets(HMONITOR& monitor, DWORD owner, DWORD access) noexcept {
+    if (!owner || !monitor) return nullptr;
+    struct Lookup {
+        HMONITOR monitor;
+        DWORD owner, access;
+        HANDLE mapping = nullptr;
+        bool missing = false;
+        HANDLE Open(HMONITOR display) noexcept {
+            try {
+                const auto name = Mapping(display, owner);
+                if (name.empty()) return nullptr;
+                HANDLE handle = OpenFileMappingW(access, FALSE, name.c_str());
+                missing = !handle && GetLastError() == ERROR_FILE_NOT_FOUND;
+                return handle;
+            } catch (...) { return nullptr; }
+        }
+    } lookup{monitor, owner, access};
+    if (HANDLE local = lookup.Open(monitor)) return local;
+    if (!lookup.missing || GetSystemMetrics(SM_CMONITORS) < 2) return nullptr;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR display, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto& state = *reinterpret_cast<Lookup*>(data);
+        if (display == state.monitor) return TRUE;
+        state.mapping = state.Open(display);
+        if (!state.mapping) return TRUE;
+        state.monitor = display;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&lookup));
+    monitor = lookup.monitor;
+    return lookup.mapping;
+}
+inline void RecordOpening(HWND source, DWORD owner, HMONITOR monitor) noexcept {
+    if (!source) return;
+    HANDLE mapping = OpenTargets(monitor, owner, FILE_MAP_WRITE);
+    if (!mapping) return;
+    auto* table = static_cast<Targets*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Targets)));
+    if (table) {
+        const auto index = static_cast<DWORD>(InterlockedIncrement(&table->openingSerial)) % OpeningHistory;
+        const auto stamp = (static_cast<ULONGLONG>(HandleToULong(source)) << 32) | GetTickCount();
+        InterlockedExchange64(&table->opened[index], static_cast<LONG64>(stamp));
+        UnmapViewOfFile(table);
+    }
+    CloseHandle(mapping);
+}
+inline bool OpenedSince(Targets& table, HWND window, DWORD pressedAt) {
+    if (!window) return false;
+    const DWORD now = GetTickCount();
+    for (auto& entry : table.opened) {
+        const auto stamp = static_cast<ULONGLONG>(InterlockedCompareExchange64(&entry, 0, 0));
+        if ((stamp >> 32) == HandleToULong(window) &&
+            now - static_cast<DWORD>(stamp) <= now - pressedAt) return true;
+    }
+    return false;
+}
+inline bool OpenedSince(HWND window, DWORD owner, DWORD pressedAt) {
+    if (!window) return false;
+    auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    HANDLE mapping = OpenTargets(monitor, owner, FILE_MAP_WRITE);
+    if (!mapping) return false;
+    auto* table = static_cast<Targets*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Targets)));
+    const bool opened = table && OpenedSince(*table, window, pressedAt);
+    if (table) UnmapViewOfFile(table);
+    CloseHandle(mapping);
+    return opened;
 }
 class Publisher {
 public:
@@ -69,6 +145,10 @@ public:
         table_->count = std::clamp(source.count, 0L, Capacity);
         std::copy_n(source.slots, table_->count, table_->slots);
         InterlockedIncrement(&table_->sequence);
+    }
+    bool OpenedSince(HWND window, DWORD pressedAt) const {
+        return (table_ && dock_animation::OpenedSince(*table_, window, pressedAt)) ||
+            dock_animation::OpenedSince(window, GetCurrentProcessId(), pressedAt);
     }
     bool RecordClick(ULONGLONG program, ULONGLONG window, RECT rect) {
         if (!table_) return false;
@@ -141,12 +221,11 @@ inline bool VisibleTarget(const Targets& table, HMONITOR monitor, DWORD owner,
     return false;
 }
 inline bool Find(HWND source, DWORD owner, Destination& result, bool consumeClick = false, bool clickOnly = false,
-                 bool minimizing = false) {
-    const auto monitor = MonitorFromWindow(source, MONITOR_DEFAULTTONULL);
-    const auto name = Mapping(monitor, owner);
-    if (name.empty()) return false;
+                 bool minimizing = false, bool* consumedClick = nullptr) {
+    if (consumedClick) *consumedClick = false;
+    auto monitor = MonitorFromWindow(source, MONITOR_DEFAULTTONULL);
     const DWORD access = consumeClick ? FILE_MAP_WRITE : FILE_MAP_READ;
-    HANDLE mapping = OpenFileMappingW(access, FALSE, name.c_str());
+    HANDLE mapping = OpenTargets(monitor, owner, access);
     if (!mapping) return false;
     auto* table = static_cast<Targets*>(MapViewOfFile(mapping, access, 0, 0, sizeof(Targets)));
     bool matched = false;
@@ -159,6 +238,7 @@ inline bool Find(HWND source, DWORD owner, Destination& result, bool consumeClic
             ((program && program == table->clickProgram) || hwnd == table->clickWindow)) {
             const Destination dest = table->clickDestination;
             if (InterlockedCompareExchange(&table->click, 0, click) == click) {
+                if (consumedClick) *consumedClick = true;
                 result = dest;
                 matched = true;
             }

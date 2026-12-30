@@ -24,6 +24,18 @@ void PushStudioSettings(HMODULE module) {
     for(const auto& entry:settings)set(entry.first,&entry.second);
 }
 }
+void WidgetMaterialRuntime::SetWallpaper(const RECT* monitor,const wchar_t* still,bool cover,DWORD fadeMs) {
+    // With no glass loaded the first lease will read the sign-in still from
+    // Windows. Do not load the graphics stack just to announce a wallpaper.
+    HMODULE module=nullptr;
+    if(!GetModuleHandleExW(0,L"LumeGlass.dll",&module))return;
+    const auto fade=fadeMs?Resolve<LumeMaterialFadeWallpaperFn>(module,"LumeMaterialFadeWallpaper"):nullptr;
+    if(!fade||!fade(monitor,still,cover?1:0,fadeMs)) {
+        if(const auto set=Resolve<LumeMaterialSetWallpaperFn>(module,"LumeMaterialSetWallpaper"))
+            set(monitor,still,cover?1:0);
+    }
+    FreeLibrary(module);
+}
 void WidgetMaterialRuntime::SetStudioSettings(uint32_t scope,const LumeStudioSettings* settings) {
     {std::lock_guard<std::mutex> lock(g_studioMutex);
      if(settings)g_studioSettings[scope]=*settings;else g_studioSettings.erase(scope);}

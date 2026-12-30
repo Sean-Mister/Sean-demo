@@ -1,5 +1,6 @@
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include "platform/windows/widget_ui/ui_font.h"
+#include "platform/windows/widget_ui/layered_surface.h"
 #include <windows.h>
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -38,11 +39,15 @@ std::shared_ptr<Factories> AcquireFactories(){
 D2D1_RECT_F Rect(WidgetRect r){return D2D1::RectF(r.x,r.y,r.x+r.width,r.y+r.height);}
 }
 struct WidgetCanvas::State {
+    std::wstring latinFamily;
     std::shared_ptr<Factories> factories;
     Com<IWICBitmap> bitmap;
     Com<ID2D1RenderTarget> target;
     Com<ID2D1SolidColorBrush> brush;
+    Com<ID2D1LinearGradientBrush> shade;
+    std::array<float,5> shadeOpacity{};
     Com<ID2D1StrokeStyle> dashedStroke;
+    Com<ID2D1StrokeStyle> roundStroke;
     Com<IDWriteRenderingParams> serifRendering;
     using Key=std::tuple<float,WidgetTextWeight,WidgetTextAlign,bool,bool>;
     using MetricKey=std::tuple<std::wstring,float,WidgetTextWeight,WidgetTextAlign,bool>;
@@ -85,7 +90,8 @@ struct WidgetCanvas::State {
             if(formats.size()>=48)formats.clear();
             auto format=std::make_unique<Com<IDWriteTextFormat>>();
             // Lining figures keep every day/count digit on the same baseline.
-            const auto face=serif?(chinese?L"SimSun":L"Times New Roman"):ui_font::Family(text);
+            const auto face=serif?(chinese?L"SimSun":L"Times New Roman"):
+                !chinese&&!latinFamily.empty()?latinFamily.c_str():ui_font::Family(text);
             if(FAILED(factories->write->CreateTextFormat(face,nullptr,static_cast<DWRITE_FONT_WEIGHT>(weight),
                 DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"zh-CN",format->Put())))return nullptr;
             (*format)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -118,6 +124,7 @@ struct WidgetCanvas::State {
     }
 };
 WidgetCanvas::WidgetCanvas():state_(std::make_unique<State>()){}
+WidgetCanvas::WidgetCanvas(std::wstring latinFamily):WidgetCanvas(){state_->latinFamily=std::move(latinFamily);}
 WidgetCanvas::~WidgetCanvas()=default;
 bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
     auto& s=*state_;
@@ -127,7 +134,7 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
     if(!s.factories){s.factories=AcquireFactories();if(!s.factories)return false;}
     const auto w=static_cast<unsigned>(pixelWidth),h=static_cast<unsigned>(pixelHeight);
     if(!s.target.value||s.width!=w||s.height!=h||s.dpi!=dpi){
-        s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.brush.Reset();s.target.Reset();s.bitmap.Reset();
+        s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.brush.Reset();s.shade.Reset();s.target.Reset();s.bitmap.Reset();
         auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),static_cast<float>(dpi),static_cast<float>(dpi));
         if(FAILED(s.factories->imaging->CreateBitmap(w,h,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,s.bitmap.Put()))||
@@ -144,15 +151,28 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
     s.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);s.drawing=true;
     return true;
 }
-bool WidgetCanvas::Finish(WidgetBitmap& out){
+bool WidgetCanvas::EndFrame(){
     auto& s=*state_;if(!s.drawing)return false;
     while(s.clips)PopClip();
     s.drawing=false;
-    if(FAILED(s.target->EndDraw())){s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.target.Reset();s.brush.Reset();return false;}
+    if(FAILED(s.target->EndDraw())){s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.shade.Reset();s.target.Reset();s.brush.Reset();return false;}
     s.preparedImages.erase(std::remove_if(s.preparedImages.begin(),s.preparedImages.end(),
         [](const auto& image){return !image.used;}),s.preparedImages.end());
     s.frameImages.erase(std::remove_if(s.frameImages.begin(),s.frameImages.end(),
         [](const auto& image){return !image.used;}),s.frameImages.end());
+    return true;
+}
+// Copy the WIC frame straight to the top-down premultiplied BGRA DIB used
+// by UpdateLayeredWindow. No staging vector is needed for these windows.
+bool WidgetCanvas::Finish(LayeredSurface& surface){
+    auto& s=*state_;
+    if(!EndFrame() || !surface.EnsureSize(s.width,s.height))return false;
+    return SUCCEEDED(s.bitmap->CopyPixels(nullptr,s.width*4,s.width*s.height*4,
+        reinterpret_cast<BYTE*>(surface.Pixels())));
+}
+bool WidgetCanvas::Finish(WidgetBitmap& out){
+    if(!EndFrame())return false;
+    auto& s=*state_;
     out.width = s.width;
     out.height = s.height;
     // CopyPixels overwrites the entire frame. Keep the existing storage on same-size draws.
@@ -173,6 +193,22 @@ void WidgetCanvas::Text(const std::wstring& text,WidgetRect r,float size,std::ui
     // provides enough contrast without a second offset glyph pass.
     s.Color(0,.12f*alpha);auto shadow=r;shadow.y+=1;draw(shadow);
     s.Color(rgb,alpha);draw(r);
+}
+void WidgetCanvas::GradientText(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,
+                               float topAlpha,float bottomAlpha,WidgetTextWeight weight,WidgetTextAlign align){
+    auto& s=*state_;
+    if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0||
+       !std::isfinite(topAlpha)||!std::isfinite(bottomAlpha))return;
+    const auto format=s.Format(size,weight,align,text);if(!format)return;
+    const D2D1_GRADIENT_STOP stops[]{
+        {0,D2D1::ColorF(rgb,std::clamp(topAlpha,0.f,1.f))},
+        {1,D2D1::ColorF(rgb,std::clamp(bottomAlpha,0.f,1.f))}};
+    Com<ID2D1GradientStopCollection> collection;Com<ID2D1LinearGradientBrush> gradient;
+    if(FAILED(s.target->CreateGradientStopCollection(stops,2,collection.Put()))||
+       FAILED(s.target->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+           D2D1::Point2F(r.x,r.y+r.height*.15f),D2D1::Point2F(r.x,r.y+r.height*.9f)),
+           collection.value,gradient.Put())))return;
+    s.target->DrawText(text.data(),static_cast<UINT32>(text.size()),format,Rect(r),gradient.value,D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 void WidgetCanvas::SerifText(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,float alpha,WidgetTextWeight weight,WidgetTextAlign align){
     auto& s=*state_;if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0)return;
@@ -271,6 +307,43 @@ void WidgetCanvas::Rounded(WidgetRect r,float radius,std::uint32_t rgb,float alp
     auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0)return;
     s.Color(rgb,alpha);s.target->FillRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.brush.value);
 }
+void WidgetCanvas::OutlineRounded(WidgetRect r,float radius,std::uint32_t rgb,float thickness,float alpha){
+    auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0||thickness<=0)return;
+    s.Color(rgb,alpha);s.target->DrawRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.brush.value,thickness);
+}
+void WidgetCanvas::VerticalShade(WidgetRect r,float radius,const std::array<float,5>& opacity){
+    auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0)return;
+    const auto start=D2D1::Point2F(r.x,r.y), end=D2D1::Point2F(r.x,r.y+r.height);
+    if(!s.shade.value||s.shadeOpacity!=opacity){
+        D2D1_GRADIENT_STOP stops[5]{};
+        for(unsigned i=0;i<5;++i)
+            stops[i]={i*.25f,D2D1::ColorF(0.f,0.f,0.f,std::clamp(opacity[i],0.f,1.f))};
+        Com<ID2D1GradientStopCollection> colors;
+        if(FAILED(s.target->CreateGradientStopCollection(stops,5,colors.Put()))||
+           FAILED(s.target->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(start,end),
+                                                       colors.value,s.shade.Put()))){
+            Rounded(r,radius,0,opacity[2]);
+            return;
+        }
+        s.shadeOpacity=opacity;
+    }else{
+        s.shade->SetStartPoint(start);
+        s.shade->SetEndPoint(end);
+    }
+    s.target->FillRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.shade.value);
+}
+void WidgetCanvas::ControlBackground(WidgetRect r,float radius,bool highlighted,float opacity){
+    auto& s=*state_;
+    if(!s.drawing||r.width<=0||r.height<=0||!std::isfinite(opacity)||opacity<=0)return;
+    opacity=std::min(opacity,1.f);
+    radius=std::clamp(radius,0.f,std::min(r.width,r.height)/2);
+    s.Color(0x0d1523,opacity*(highlighted?.23f:.16f));
+    s.target->FillRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.brush.value);
+    if(r.width<=1||r.height<=1)return;
+    r.x+=.5f;r.y+=.5f;r.width-=1;r.height-=1;
+    s.Color(highlighted?0xa9d8ff:0xffffff,opacity*(highlighted?.75f:.20f));
+    s.target->DrawRoundedRectangle(D2D1::RoundedRect(Rect(r),std::max(0.f,radius-.5f),std::max(0.f,radius-.5f)),s.brush.value,1);
+}
 void WidgetCanvas::DashedRounded(WidgetRect r,float radius,std::uint32_t rgb,float alpha,float thickness){
     auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0||thickness<=0)return;
     if(!s.dashedStroke.value){
@@ -348,13 +421,30 @@ void WidgetCanvas::Line(float x,float y,float endX,float endY,std::uint32_t rgb,
     auto& s=*state_;if(!s.drawing)return;
     s.Color(rgb,alpha);s.target->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(endX,endY),s.brush.value,thickness);
 }
+void WidgetCanvas::Polyline(const std::vector<float>& points,std::uint32_t rgb,float alpha,float thickness){
+    auto& s=*state_;
+    if(!s.drawing||points.size()<4||points.size()%2||!std::isfinite(alpha)||
+       !std::isfinite(thickness)||thickness<=0)return;
+    for(const float value:points)if(!std::isfinite(value))return;
+    if(!s.roundStroke.value&&FAILED(s.factories->draw->CreateStrokeStyle(
+        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,D2D1_LINE_JOIN_ROUND),nullptr,0,s.roundStroke.Put())))return;
+    Com<ID2D1PathGeometry> geometry;Com<ID2D1GeometrySink> sink;
+    if(FAILED(s.factories->draw->CreatePathGeometry(geometry.Put()))||FAILED(geometry->Open(sink.Put())))return;
+    sink->BeginFigure(D2D1::Point2F(points[0],points[1]),D2D1_FIGURE_BEGIN_HOLLOW);
+    for(std::size_t i=2;i<points.size();i+=2)sink->AddLine(D2D1::Point2F(points[i],points[i+1]));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if(FAILED(sink->Close()))return;
+    s.Color(rgb,alpha);
+    s.target->DrawGeometry(geometry.value,s.brush.value,thickness,s.roundStroke.value);
+}
 std::uint64_t WidgetCanvas::SurfaceGeneration() const{return state_->generation;}
 std::size_t WidgetCanvas::CachedImages() const{return state_->images.size();}
 std::size_t WidgetCanvas::CachedImageVariants() const{
     std::size_t count=0;for(const auto& entry:state_->images)count+=entry.second.variants.size();return count;
 }
 std::size_t WidgetCanvas::CachedBitmaps() const{return state_->preparedImages.size();}
-bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float opacity,float radius){
+bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float opacity,float radius,bool fill){
     auto& s=*state_;
     if(!s.drawing||!pixels||!pixels->width||!pixels->height||pixels->width>256||pixels->height>256||
        pixels->pixels.size()!=static_cast<std::size_t>(pixels->width)*pixels->height||
@@ -377,8 +467,10 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
         found=std::prev(s.preparedImages.end());
     }
     found->used=true;
+    const auto clipBounds=bounds;
     const auto size=found->bitmap->value->GetSize();
-    const float scale=std::min(bounds.width/size.width,bounds.height/size.height);
+    const float scale=fill?std::max(bounds.width/size.width,bounds.height/size.height):
+        std::min(bounds.width/size.width,bounds.height/size.height);
     const float width=size.width*scale,height=size.height*scale;
     bounds.x+=(bounds.width-width)/2;bounds.y+=(bounds.height-height)/2;
     bounds.width=width;bounds.height=height;
@@ -388,18 +480,29 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
         const auto brushProperties=D2D1::BrushProperties(alpha,
             D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(bounds.x,bounds.y));
         if(SUCCEEDED(s.target->CreateBitmapBrush(found->bitmap->value,D2D1::BitmapBrushProperties(),brushProperties,imageBrush.Put()))){
-            radius=std::min(radius,std::min(width,height)/2);
-            s.target->FillRoundedRectangle(D2D1::RoundedRect(destination,radius,radius),imageBrush.value);
+            const auto clip=fill?Rect(clipBounds):destination;
+            radius=std::min(radius,std::min(clip.right-clip.left,clip.bottom-clip.top)/2);
+            s.target->FillRoundedRectangle(D2D1::RoundedRect(clip,radius,radius),imageBrush.value);
             return true;
         }
     }
     // Icons are cached a little larger than drawn; high-quality cubic keeps
     // them sharp when scaled down. Older render targets fall back to linear.
+    if(fill)s.target->PushAxisAlignedClip(Rect(clipBounds),D2D1_ANTIALIAS_MODE_ALIASED);
     Com<ID2D1DeviceContext> context;
     if(SUCCEEDED(s.target->QueryInterface(__uuidof(ID2D1DeviceContext),reinterpret_cast<void**>(context.Put())))&&context.value)
         context->DrawBitmap(found->bitmap->value,&destination,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,nullptr,nullptr);
     else s.target->DrawBitmap(found->bitmap->value,destination,alpha,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    if(fill)s.target->PopAxisAlignedClip();
     return true;
+}
+bool WidgetCanvas::RotatedImage(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float degrees,float radius,float opacity){
+    auto& s=*state_;if(!s.drawing||!std::isfinite(degrees))return false;
+    D2D1_MATRIX_3X2_F previous;s.target->GetTransform(&previous);
+    s.target->SetTransform(D2D1::Matrix3x2F::Rotation(degrees,
+        D2D1::Point2F(bounds.x+bounds.width/2,bounds.y+bounds.height/2))*previous);
+    const bool result=ImageBitmap(std::move(pixels),bounds,opacity,radius,true);
+    s.target->SetTransform(previous);return result;
 }
 bool WidgetCanvas::ImageFrame(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float opacity,bool highQuality){
     auto& s=*state_;
@@ -432,11 +535,11 @@ bool WidgetCanvas::ImageFrame(std::shared_ptr<const WidgetBitmap> pixels,WidgetR
     s.target->DrawBitmap(found->bitmap->value,Rect(bounds),std::clamp(opacity,0.f,1.f),D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
 }
-bool WidgetCanvas::ImageResource(unsigned id,WidgetRect bounds){
+bool WidgetCanvas::ImageResource(unsigned id,WidgetRect bounds,float opacity){
     auto& s=*state_;
     if(!s.drawing||!id||id>65535||!std::isfinite(bounds.x)||!std::isfinite(bounds.y)||
         !std::isfinite(bounds.width)||!std::isfinite(bounds.height)||bounds.width<=0||bounds.height<=0||
-        !std::isfinite(bounds.x+bounds.width)||!std::isfinite(bounds.y+bounds.height))return false;
+        !std::isfinite(bounds.x+bounds.width)||!std::isfinite(bounds.y+bounds.height)||!std::isfinite(opacity))return false;
     auto found=s.images.find(id);
     if(found==s.images.end()&&s.images.size()>=16)return false;
     UINT sourceWidth=found==s.images.end()?0:found->second.width;
@@ -494,7 +597,7 @@ bool WidgetCanvas::ImageResource(unsigned id,WidgetRect bounds){
         image=bitmap->value;
         variants.push_back({rasterWidth,rasterHeight,std::move(bitmap)});
     }
-    s.target->DrawBitmap(image,Rect(destination),1,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    s.target->DrawBitmap(image,Rect(destination),std::clamp(opacity,0.f,1.f),D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
 }
 }

@@ -74,6 +74,10 @@ bool Service::Restore() {
     StartupEntry entry;
     bool startupOk = ReadStartup(entry);
     if (startupOk) ObserveStartup(entry);
+    // An opt-in shell has no saved intent on first run. A language change
+    // should preserve the observed registration, not the original app's default.
+    if (!restoreStartup_ && initializeAutostart_)
+        autostartIntent_ = startupOk && state_.preferences.autostart;
     if (!writable_) { Fail(storageError_.c_str()); return false; }
     if (cancellation_ && cancellation_->cancelled) { Fail("cancelled"); return false; }
     if (startupOk && restoreStartup_) {
@@ -233,6 +237,11 @@ bool Service::SetAutostart(bool enabled) {
     if (!Ready()) return false;
     return ApplyAutostart(enabled, false);
 }
+bool Service::ResetLanguageAndAutostart() {
+    if (!Ready()) return false;
+    // Commit both values together so a failed save rolls registration back too.
+    return ApplyAutostart(restoreStartup_ && Preferences{}.autostart, false, true);
+}
 bool Service::SetUpdateReminders(bool enabled) {
     if (!Ready()) return false;
     auto next = state_.preferences;
@@ -248,7 +257,7 @@ bool Service::SetWallpaperDirectory(const std::string& directory) {
     next.wallpaperDirectory = directory;
     return Save(next);
 }
-bool Service::ApplyAutostart(bool enabled, bool restoring) {
+bool Service::ApplyAutostart(bool enabled, bool restoring, bool resetLanguage) {
     StartupEntry previous;
     if (!ReadStartup(previous)) return false;
     ObserveStartup(previous);
@@ -278,6 +287,7 @@ bool Service::ApplyAutostart(bool enabled, bool restoring) {
     }
     auto next = state_.preferences;
     next.autostart = enabled;
+    if (resetLanguage) next.language = Preferences{}.language;
     if (Save(next, true, restoring)) return true;
     if (!RollbackStartup(previous, desired)) {
         startupRuntimeError_ = "autostart-rollback";

@@ -12,6 +12,15 @@ public:
         settings::IFileStore* files=nullptr,platform::windows::WeatherBackendFactory={},
         weather::Clock={});
     ~WeatherSession();
+    // Opt in before Restore. Keep the original shell's fourth style readable.
+    void ExcludeHourlyCurve();
+    // Opt in before Restore. Legacy "auto" means unconfigured in this mode.
+    void SetManualLocationOnly(std::function<void()> openLocation = {});
+    void SetLocationHint(std::wstring text);
+    // preferShared overrides a migrated secondary city only while General has
+    // a selection. Neither changing nor clearing it writes instance preferences.
+    bool SetFallbackCity(std::string city,bool preferShared=false);
+    bool NeedsLocation()const;
     bool Restore();
     void SetMaterialSelectionHandler(MaterialSelectionHandler);
     // Keep the same weather worker alive for another view, without showing the widget.

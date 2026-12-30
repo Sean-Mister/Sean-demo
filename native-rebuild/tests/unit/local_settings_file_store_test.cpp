@@ -44,6 +44,11 @@ struct IsolatedProfile {
                                &lumeKey, nullptr) == ERROR_SUCCESS, "prepare volatile path settings");
         RegCloseKey(lumeKey);
     }
+    void SetActiveData(const std::wstring& path) const {
+        const auto size = static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t));
+        Expect(RegSetKeyValueW(software, L"Lume", L"DataDirectory", REG_SZ, path.c_str(), size) == ERROR_SUCCESS,
+               "set the isolated original-shell data location");
+    }
     ~IsolatedProfile() {
         if (redirected) RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
         if (software) RegCloseKey(software);
@@ -75,19 +80,50 @@ void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files
     Expect(GetWallpaperRootPathFor(program.wstring()) == (program / "Wallpapers").u8string(),
            "new profile keeps a separate program-side wallpaper folder");
     const auto fresh = program / "Data";
+    // A previous install registered its default Data directory, then only
+    // the program was reinstalled. The volume and the new library are online.
+    fs::rename(fresh, root / "saved-default");
+    const auto discover = [&] { return GetLegacyProfileRoots(program.wstring()); };
+    auto roots = discover();
+    Expect(roots.settings == legacy.u8string() && roots.account == (legacy / "Account").u8string() &&
+           roots.customData.empty() && !fs::exists(fresh), "a stale automatic Data registration must not block wallpaper downloads");
+    write(fresh, "occupied");
+    Expect(discover().settings.empty(), "an inaccessible default directory is not a missing registration");
+    fs::remove(fresh);
+    fs::rename(root / "saved-default", fresh);
+    Expect(discover().settings == fresh.u8string(), "the existing default directory wins again without changing HKCU");
     write(fresh / "ui-preferences.json", "first user");
     Expect(start() && GetUserDataRootPath() == fresh.u8string(), "the first user retains the default profile");
     const auto account = GetAccountRootPath();
     const auto custom = root / "custom";
     write(custom / "Account" / "keep.txt", "unrelated");
-    Expect(choose(custom).empty() && start() && GetAccountRootPath() == account &&
+    Expect(choose(custom).empty(), "schedule a data move before the default directory disappears");
+    fs::rename(fresh, root / "pending-default");
+    roots = discover();
+    Expect(roots.settings.empty() && roots.customData.empty() && PendingDataDirectory() == custom.u8string(),
+           "a pending move must wait for its original source");
+    fs::rename(root / "pending-default", fresh);
+    Expect(start() && GetAccountRootPath() == account &&
            contains(custom / "Account" / "keep.txt", "unrelated"), "a move preserves the original login store");
     Expect(choose(fresh).empty(), "request a return to the default folder");
     fs::rename(custom, root / "offline");
+    roots = discover();
+    Expect(roots.settings.empty() && roots.customData == custom.u8string() &&
+           roots.account == account && roots.localData == legacy.u8string() &&
+           PendingDataDirectory() == fresh.u8string() && !fs::exists(custom),
+           "the settings shell neither falls back to another profile nor consumes the original pending move");
     Expect(!start() && error == "data-directory-unavailable" && PendingDataDirectory().empty() &&
            !fs::exists(custom) && !fs::exists(fresh / "ui-preferences.json"),
            "do not create or move an empty source while the configured drive is unavailable");
     fs::rename(root / "offline", custom);
+    roots = discover();
+    Expect(roots.settings == custom.u8string() && roots.customData == custom.u8string() && roots.account == account,
+           "original data and login roots are recovered separately when the drive returns");
+    fs::rename(fs::u8path(account), root / "offline-login");
+    roots = discover();
+    Expect(roots.settings == custom.u8string() && roots.account.empty() && !fs::exists(fs::u8path(account)),
+           "a missing login directory does not hide the existing libraries or choose a different login");
+    fs::rename(root / "offline-login", fs::u8path(account));
     Expect(start() && GetUserDataRootPath() == custom.u8string() && choose(fresh).empty() && start() &&
            contains(fresh / "ui-preferences.json", "first user"), "the original profile returns when its drive is back");
 
@@ -153,6 +189,33 @@ void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files
     Expect(!moved && !error.empty() && PendingDataDirectory().empty() && GetUserDataRootPath() == legacy.u8string() &&
            contains(locked, "todos") && contains(legacy / "application-settings.json", "{\"changed\":true}") &&
            !fs::exists(blocked / "application-settings.json"), "a locked source leaves the working profile intact");
+
+    profile.ResetChoice();
+    Expect(discover().customData.empty(), "no custom directory without a committed selection");
+    profile.SetActiveData(program.wstring() + L"\\dAtA\\");
+    Expect(discover().customData.empty(), "program-side default ignores case and a trailing separator");
+    profile.SetActiveData(legacy.parent_path().wstring() + L"/LUME/");
+    Expect(discover().customData.empty(), "local default ignores case and forward slashes");
+    profile.SetActiveData(target.wstring() + L"\\");
+    roots = discover();
+    Expect(roots.customData == target.u8string() && fs::equivalent(fs::u8path(roots.settings), target),
+           "a committed Unicode directory is returned as UTF-8 without a trailing separator");
+    profile.SetActiveData(L"relative\\user-data");
+    Expect(discover().customData.empty(), "a relative value is not a usable custom location");
+    profile.SetActiveData(root.root_path().wstring());
+    Expect(discover().customData.empty(), "a drive root cannot be a custom data directory");
+
+    const auto previous = root / L"原安装位置";
+    const auto previousData = previous / "Data";
+    write(previousData / "application-settings.json", "{}");
+    profile.SetActiveData(previousData.wstring());
+    write(previous / "LumeShell.exe", "fixture");
+    Expect(discover().customData == previousData.u8string(), "a hand-picked Data folder is not necessarily an installation");
+    write(previous / "LumeLauncher.exe", "fixture");
+    roots = discover();
+    Expect(roots.customData.empty() && roots.previousProgram == previous.u8string() &&
+           roots.settings == previousData.u8string() && contains(previousData / "application-settings.json", "{}"),
+           "after a manual relocation, read the original installation but keep new writes automatic");
 }
 
 void Run(const fs::path& root) {

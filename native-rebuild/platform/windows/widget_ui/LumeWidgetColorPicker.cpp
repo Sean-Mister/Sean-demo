@@ -31,6 +31,7 @@ constexpr COLORREF kPresetColors[] =
 
 // The first swatch is the default of whatever is being coloured, so it can be picked again.
 thread_local COLORREF firstPreset = RGB(44, 44, 46);
+thread_local LumeWidgetColorPicker::Presenter pickerPresenter = nullptr;
 COLORREF Preset(int i) { return i == 0 ? firstPreset : kPresetColors[i]; }
 
 struct PickerState
@@ -67,10 +68,12 @@ Gdiplus::Color ToGdiColor(const LumeWidgetColor& color, BYTE alpha = 255)
 	return Gdiplus::Color(alpha, color.red, color.green, color.blue);
 }
 
-LumeWidgetColor HsvToRgb(double hue, double saturation, double value, BYTE alpha)
+}
+
+LumeWidgetColor LumeWidgetColorPicker::FromHSB(double hue, double saturation, double brightness, BYTE alpha)
 {
 	hue -= floor(hue);
-	const double chroma = value * saturation;
+	const double chroma = brightness * saturation;
 	const double sector = hue * 6.0;
 	const double x = chroma * (1.0 - fabs(fmod(sector, 2.0) - 1.0));
 	double red = 0.0;
@@ -87,7 +90,7 @@ LumeWidgetColor HsvToRgb(double hue, double saturation, double value, BYTE alpha
 	default: red = chroma; blue = x; break;
 	}
 
-	const double match = value - chroma;
+	const double match = brightness - chroma;
 	return
 	{
 		(BYTE)std::lround((red + match) * 255.0),
@@ -97,11 +100,11 @@ LumeWidgetColor HsvToRgb(double hue, double saturation, double value, BYTE alpha
 	};
 }
 
-void SyncModelFromColor(PickerState* state)
+void LumeWidgetColorPicker::ToHSB(LumeWidgetColor color, double& hue, double& saturation, double& brightness)
 {
-	const double red = state->color.red / 255.0;
-	const double green = state->color.green / 255.0;
-	const double blue = state->color.blue / 255.0;
+	const double red = color.red / 255.0;
+	const double green = color.green / 255.0;
+	const double blue = color.blue / 255.0;
 	const double maximum = max(red, max(green, blue));
 	const double minimum = min(red, min(green, blue));
 	const double delta = maximum - minimum;
@@ -110,23 +113,32 @@ void SyncModelFromColor(PickerState* state)
 	{
 		if (maximum == red)
 		{
-			state->hue = fmod((green - blue) / delta, 6.0) / 6.0;
+			hue = fmod((green - blue) / delta, 6.0) / 6.0;
 		}
 		else if (maximum == green)
 		{
-			state->hue = ((blue - red) / delta + 2.0) / 6.0;
+			hue = ((blue - red) / delta + 2.0) / 6.0;
 		}
 		else
 		{
-			state->hue = ((red - green) / delta + 4.0) / 6.0;
+			hue = ((red - green) / delta + 4.0) / 6.0;
 		}
-		if (state->hue < 0.0) state->hue += 1.0;
+		if (hue < 0.0) hue += 1.0;
 	}
 
-	const double saturation = maximum <= 0.0001 ? 0.0 : delta / maximum;
-	state->tone = maximum > 0.995
+	saturation = maximum <= 0.0001 ? 0.0 : delta / maximum;
+	brightness = maximum;
+}
+
+namespace
+{
+void SyncModelFromColor(PickerState* state)
+{
+	double saturation, brightness;
+	LumeWidgetColorPicker::ToHSB(state->color, state->hue, saturation, brightness);
+	state->tone = brightness > 0.995
 		? saturation * 0.5
-		: 1.0 - maximum * 0.5;
+		: 1.0 - brightness * 0.5;
 	state->tone = min(1.0, max(0.0, state->tone));
 }
 
@@ -144,7 +156,7 @@ void SyncColorFromModel(PickerState* state)
 		saturation = 1.0;
 		value = (1.0 - state->tone) * 2.0;
 	}
-	state->color = HsvToRgb(state->hue, saturation, value, state->color.alpha);
+	state->color = LumeWidgetColorPicker::FromHSB(state->hue, saturation, value, state->color.alpha);
 }
 
 void SetEditText(HWND edit, const WCHAR* value)
@@ -275,7 +287,7 @@ void DrawHueRing(Gdiplus::Graphics& graphics, const PickerState* state)
 	for (int degree = 0; degree < 360; ++degree)
 	{
 		const double angle = (degree - 90) * 3.14159265358979323846 / 180.0;
-		const LumeWidgetColor hueColor = HsvToRgb(degree / 360.0, 1.0, 1.0, 255);
+		const LumeWidgetColor hueColor = LumeWidgetColorPicker::FromHSB(degree / 360.0, 1.0, 1.0, 255);
 		Gdiplus::Pen pen(ToGdiColor(hueColor), 2.2f);
 		graphics.DrawLine(&pen,
 			centerX + (float)cos(angle) * innerRadius,
@@ -320,7 +332,7 @@ void DrawValueSlider(Gdiplus::Graphics& graphics, const PickerState* state)
 			saturation = 1.0;
 			value = (1.0 - tone) * 2.0;
 		}
-		Gdiplus::Pen pen(ToGdiColor(HsvToRgb(state->hue, saturation, value, 255)));
+		Gdiplus::Pen pen(ToGdiColor(LumeWidgetColorPicker::FromHSB(state->hue, saturation, value, 255)));
 		graphics.DrawLine(&pen, x + pixel, y, x + pixel, y + height);
 	}
 	Gdiplus::Pen border(Gdiplus::Color(255, 200, 200, 200));
@@ -710,8 +722,20 @@ return window ? GetDpiForWindow(window) : 96;
 }
 }
 
+void LumeWidgetColorPicker::SetPresenter(Presenter presenter)
+{
+	pickerPresenter = presenter;
+}
+
 bool LumeWidgetColorPicker::Show(HWND owner, LumeWidgetColor& color, COLORREF defaultColor)
 {
+	if (pickerPresenter) {
+		auto candidate = color;
+		if (const auto accepted = pickerPresenter(owner, candidate, defaultColor)) {
+			if (*accepted) color = candidate;
+			return *accepted;
+		}
+	}
 	firstPreset = defaultColor;
 	if (!RegisterPickerClass()) return false;
 

@@ -48,17 +48,69 @@ bool Ready(const fs::path& marker) {
     }
     return false;
 }
+int HoldLibrary(const fs::path& library, const fs::path& marker) {
+    const auto module = LoadLibraryExW(library.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        std::ofstream(fs::path(marker.wstring() + L".error")) << GetLastError();
+        return 5;
+    }
+    { std::ofstream output(marker); output << GetCurrentProcessId(); }
+    const auto stop = fs::path(marker.wstring() + L".stop");
+    while (!fs::exists(stop)) Sleep(20);
+    const bool unloaded = FreeLibrary(module) != FALSE;
+    if (unloaded) std::ofstream(fs::path(marker.wstring() + L".clean")) << "clean";
+    return unloaded ? 0 : 6;
+}
+int HoldFile(const fs::path& file, const fs::path& marker) {
+    const auto handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        std::ofstream(fs::path(marker.wstring() + L".error")) << GetLastError();
+        return 5;
+    }
+    { std::ofstream output(marker); output << GetCurrentProcessId(); }
+    const auto stop = fs::path(marker.wstring() + L".stop");
+    while (!fs::exists(stop)) Sleep(20);
+    const bool closed = CloseHandle(handle) != FALSE;
+    if (closed) std::ofstream(fs::path(marker.wstring() + L".clean")) << "clean";
+    return closed ? 0 : 6;
+}
+LRESULT CALLBACK RemakeFixtureProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    if (message == WM_CLOSE) {
+        ShowWindow(window, SW_HIDE);
+        return 0;
+    }
+    if (message == WM_COMMAND && !lParam && LOWORD(wParam) == 0x7402) {
+        DestroyWindow(window);
+        return 0;
+    }
+    if (message == WM_DESTROY) {
+        const auto* marker = reinterpret_cast<const fs::path*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (marker) std::ofstream(fs::path(marker->wstring() + L".clean")) << "clean";
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
 int Fixture(const std::wstring& mode, const fs::path& marker) {
+    if (mode == L"exited") return 0;
     if (mode == L"stubborn") {
         std::ofstream(marker) << "ready";
         Sleep(INFINITE);
         return 9;
     }
-    WNDCLASSW klass{}; klass.lpfnWndProc = DefWindowProcW;
-    klass.hInstance = GetModuleHandleW(nullptr); klass.lpszClassName = L"LumeNativeApplicationTray";
+    const bool remake = mode == L"remake";
+    WNDCLASSW klass{}; klass.lpfnWndProc = remake ? RemakeFixtureProcedure : DefWindowProcW;
+    klass.hInstance = GetModuleHandleW(nullptr);
+    klass.lpszClassName = remake ? L"Lume.Remake.SettingsShell" : L"LumeNativeApplicationTray";
     if (!RegisterClassW(&klass)) return 3;
     const auto window = CreateWindowW(klass.lpszClassName, L"isolated", WS_POPUP, 0, 0, 0, 0,
-        nullptr, nullptr, klass.hInstance, nullptr);
+        nullptr, nullptr, klass.hInstance, remake ? const_cast<fs::path*>(&marker) : nullptr);
     if (!window) return 4;
     std::ofstream(marker) << "ready";
     // Older shells consume the first WM_QUIT in WebView and retain a native loop.
@@ -68,6 +120,9 @@ int Fixture(const std::wstring& mode, const fs::path& marker) {
             TranslateMessage(&message); DispatchMessageW(&message);
         }
     }
+    // The remake must receive its native exit command. A thread WM_QUIT skips
+    // WM_DESTROY cleanup and must not satisfy this fixture's graceful check.
+    if (remake) return IsWindow(window) ? 8 : 0;
     DestroyWindow(window);
     std::ofstream(fs::path(marker.wstring() + L".clean")) << "clean";
     return 0;
@@ -120,14 +175,29 @@ void Scenarios(const fs::path& self, const fs::path& helper, const fs::path& roo
     }
     const auto target = root / L"installed Lume";
     const auto foreign = root / L"installed Lume-other";
+    // Keep an exited remake's process object around for the remaining tests.
+    // A stale same-name record must not block installation in an empty
+    // directory or hide a live process from a later upgrade.
+    const auto retired = root / L"retired" / L"LumeRemake.exe";
+    CopyFixture(self, retired);
+    Child exitedRemake;
+    exitedRemake.Start(retired, L"--fixture exited " + Quoted(root / L"retired.ready"));
+    Check(WaitForSingleObject(exitedRemake.process, 3000) == WAIT_OBJECT_0,
+        "retired remake fixture has no running threads");
+    Check(RunInstallShutdownWorker(helper, root / L"new install") == InstallShutdownResult::Stopped,
+        "an exited same-name process does not block a fresh install");
     CopyFixture(self, target / L"LumeShell.exe");
+    CopyFixture(self, target / L"LumeRemake.exe");
     CopyFixture(self, target / L"wallpaper-runtime" / L"mpv.exe");
     CopyFixture(self, foreign / L"LumeShell.exe");
+    CopyFixture(self, foreign / L"LumeRemake.exe");
     CopyFixture(self, foreign / L"mpv.exe");
-    Child otherShell, otherPlayer;
+    Child otherShell, otherRemake, otherPlayer;
     otherShell.Start(foreign / L"LumeShell.exe", L"--fixture stubborn " + Quoted(root / L"foreign-shell.ready"));
+    otherRemake.Start(foreign / L"LumeRemake.exe", L"--fixture remake " + Quoted(root / L"foreign-remake.ready"));
     otherPlayer.Start(foreign / L"mpv.exe", L"--fixture stubborn " + Quoted(root / L"foreign-player.ready"));
-    Check(Ready(root / L"foreign-shell.ready") && Ready(root / L"foreign-player.ready"), "foreign fixtures ready");
+    Check(Ready(root / L"foreign-shell.ready") && Ready(root / L"foreign-remake.ready") &&
+        Ready(root / L"foreign-player.ready"), "foreign fixtures ready");
     for (const auto* mode : {L"normal", L"legacy"}) {
         const auto marker = root / (std::wstring(mode) + L".ready");
         Child shell;
@@ -138,7 +208,26 @@ void Scenarios(const fs::path& self, const fs::path& helper, const fs::path& roo
         Check(result == InstallShutdownResult::Stopped, "responsive and legacy loops exit without force");
         Check(!shell.Live() && fs::exists(marker.wstring() + L".clean"), "complete graceful fixture cleanup ran");
         Check(GetTickCount64() - started < 2600, "graceful operation is bounded");
-        Check(otherShell.Live() && otherPlayer.Live(), "same-name outside-directory processes stay alive");
+        Check(otherShell.Live() && otherRemake.Live() && otherPlayer.Live(),
+            "same-name outside-directory processes stay alive");
+    }
+    for (const auto* executable : {L"LumeShell.exe", L"LumeRemake.exe"}) {
+        for (const bool packaged : {false, true}) {
+            const auto marker = root / (std::wstring(executable) +
+                (packaged ? L"-native-worker.ready" : L"-native.ready"));
+            Child remake;
+            remake.Start(target / executable, L"--fixture remake " + Quoted(marker));
+            Check(Ready(marker), "owned native shell fixture ready");
+            const auto result = packaged ? RunInstallShutdownWorker(helper, target / L".") :
+                StopInstalledLume(target / L".", {1200, 1000});
+            Check(result == InstallShutdownResult::Stopped, "both native shell names exit gracefully");
+            Check(!remake.Live() && fs::exists(marker.wstring() + L".clean"),
+                "native shell exit command completes WM_DESTROY cleanup");
+            Check(otherShell.Live() && otherRemake.Live() && otherPlayer.Live(),
+                "native shell shutdown preserves same-name processes in other directories");
+            Check(!fs::exists(root / L"foreign-remake.ready.clean"),
+                "outside native shell does not receive an exit request");
+        }
     }
     {
         Child shell, player;
@@ -149,7 +238,8 @@ void Scenarios(const fs::path& self, const fs::path& helper, const fs::path& roo
         Check(StopInstalledLume(target, {300, 1000}) == InstallShutdownResult::Forced, "unresponsive owned processes receive bounded fallback");
         Check(!shell.Live() && !player.Live(), "shell and installed player release their image files");
         Check(GetTickCount64() - started < 1800, "fallback shares one deadline instead of waiting per process");
-        Check(otherShell.Live() && otherPlayer.Live(), "fallback does not terminate other Lume or mpv");
+        Check(otherShell.Live() && otherRemake.Live() && otherPlayer.Live(),
+            "fallback does not terminate other Lume, remake or mpv");
     }
     Check(StopInstalledLume(target) == InstallShutdownResult::Stopped, "repeat shutdown is idempotent");
     Check(StopInstalledLume(root / L"not-created") == InstallShutdownResult::Stopped, "first installation has no previous process");
@@ -176,7 +266,7 @@ void Scenarios(const fs::path& self, const fs::path& helper, const fs::path& roo
     Check(WaitForSingleObject(invalid.process, 3000) == WAIT_OBJECT_0, "invalid command does not hang");
     GetExitCodeProcess(invalid.process, &code);
     Check(code == 2, "unknown helper arguments are rejected");
-    Check(otherShell.Live() && otherPlayer.Live(), "all checks preserve unrelated fixtures");
+    Check(otherShell.Live() && otherRemake.Live() && otherPlayer.Live(), "all checks preserve unrelated fixtures");
 }
 }
 int main() {
@@ -185,6 +275,10 @@ int main() {
     if (!args) return 2;
     std::vector<std::wstring> values(args, args + count);
     LocalFree(args);
+    if (values.size() == 4 && values[1] == L"--hold-library")
+        return HoldLibrary(fs::absolute(values[2]), fs::absolute(values[3]));
+    if (values.size() == 4 && values[1] == L"--hold-file")
+        return HoldFile(fs::absolute(values[2]), fs::absolute(values[3]));
     if (values.size() == 3 && values[1] == L"--supervisor")
         return static_cast<int>(RunInstallShutdownWorker(fs::absolute(values[0]), values[2]));
     if (values.size() == 3 && values[1] == L"--worker") {
@@ -210,6 +304,6 @@ int main() {
     } catch (const std::exception& error) {
         Check(false, error.what());
     }
-    if (passed) std::cout << "PASS: isolated installer shutdown, legacy loops, timeout and path ownership\n";
+    if (passed) std::cout << "PASS: isolated installer shutdown, native remake exit, legacy loops, timeout and path ownership\n";
     return passed ? 0 : 1;
 }

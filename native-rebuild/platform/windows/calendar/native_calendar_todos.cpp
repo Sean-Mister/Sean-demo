@@ -1,4 +1,5 @@
 #include "platform/windows/calendar/native_calendar_window.h"
+#include "platform/windows/calendar/calendar_todo_ui.h"
 #include "core/todo/todo_time.h"
 #include <algorithm>
 #include <utility>
@@ -71,6 +72,28 @@ void NativeCalendarWindow::OpenTodo(std::optional<std::size_t> index){
     const auto now=nowProvider();if(!*alive)return;
     view_.now=now;
     picker_.Close();todo::Command command;command.scope=todos_.Snapshot().scope;
+    // Capture the displayed occurrence before converting to its stored series.
+    CalendarRect source=layout_.create;
+    if(index){
+        source={};
+        for(std::size_t i=0;i<agenda_.rows.size();++i){
+            const auto& row=agenda_.rows[i];
+            if(row.task!=*index||row.edit.width<=0||row.edit.height<=0||
+               row.edit.Bottom()<=agenda_.list.y||row.edit.y>=agenda_.list.Bottom())continue;
+            source=row.edit;
+            if(view_.agendaFocus>=0&&static_cast<std::size_t>(view_.agendaFocus/3)==i)break;
+        }
+    }
+    std::optional<RECT> trigger;
+    if(source.width>0&&source.height>0){
+        RECT client{},visible{};
+        const RECT rect{todo_ui::Px(source.x,dpi_),todo_ui::Px(source.y,dpi_),
+                        todo_ui::Px(source.Right(),dpi_),todo_ui::Px(source.Bottom(),dpi_)};
+        if(GetClientRect(window_,&client)&&IntersectRect(&visible,&rect,&client)){
+            MapWindowPoints(window_,nullptr,reinterpret_cast<POINT*>(&visible),2);
+            trigger=visible;
+        }
+    }
     std::optional<todo::TaskView> existing;
     if(index){index=todos_.Stored(*index);if(*index>=todos_.Snapshot().tasks.size())return;existing=todos_.Snapshot().tasks[*index];if(existing->deletedAt)return;command.type=todo::CommandType::Update;command.id=existing->id;}
     else {
@@ -87,7 +110,7 @@ void NativeCalendarWindow::OpenTodo(std::optional<std::size_t> index){
         },[this,alive,saved,returnFocus,returnAgendaFocus]{
             if(*alive&&!stopping_){view_.keyboardFocus=true;view_.agendaFocus=*saved?-1:returnAgendaFocus;
                 view_.focus=*saved?46:returnFocus;if(window_&&IsWindowEnabled(window_))SetFocus(window_);Paint();}
-        },todoPort_.now);
+        },todoPort_.now,TodoSheetWindow::Mode::Task,{},false,trigger);
     if(!ok){view_.todoStatus=L"日程编辑器打开失败，请重试";Paint();}
 }
 todo::CommandResult NativeCalendarWindow::SubmitTodo(const todo::Command& command){

@@ -55,9 +55,10 @@ public:
     const Session* operator->() const { return items_[0].get(); }
     // The kind's glass scope: added widgets get one of their own derived from
     // it. reset: called with the scope of a slot about to be reused, so the
-    // new widget starts with the default glass and corner too. changed: the
-    // settings page now shows another widget of the kind.
-    void SetGlassKind(uint32_t kind, std::function<void(uint32_t)> reset, std::function<void()> changed) {
+    // new widget starts with the default glass and corner too. A failed reset
+    // prevents the slot from being reused. changed: the settings page now
+    // shows another widget of the kind.
+    void SetGlassKind(uint32_t kind, std::function<bool(uint32_t)> reset, std::function<void()> changed) {
         glassKind_ = kind; resetScope_ = std::move(reset); changed_ = std::move(changed);
         for (std::size_t index = 0; index < Limit; ++index)
             if (items_[index]) items_[index]->SetGlassScope(platform::windows::glass_scope::ForInstance(kind, static_cast<uint32_t>(index)));
@@ -68,11 +69,30 @@ public:
     }
     // The window native pickers opened from the settings page appear over.
     void SetOwner(std::function<HWND()> owner) { owner_ = std::move(owner); }
+    // A native menu can request a new widget. Report when its old slot could
+    // not be cleared, so the owning settings surface can show the failure.
+    void SetCreateFailureHandler(std::function<void()> handler) { createFailed_ = std::move(handler); }
     // Every widget of the kind, the closed slots left out.
     template<class Visit> void ForEach(Visit&& visit) { for (auto& item : items_) if (item) visit(*item); }
     Session& Selected() { return *items_[Shown()]; }
     const Session& Selected() const { return *items_[Shown()]; }
     HWND Handle() const { return items_[0]->Handle(); }
+    std::size_t InstanceCount() const {
+        std::size_t count = 0;
+        for (std::size_t index = 0; index < Limit; ++index)
+            if (Active(index)) ++count;
+        return count;
+    }
+    std::size_t SelectedInstance() const {
+        const std::size_t shown = Shown();
+        std::size_t ordinal = 0;
+        for (std::size_t index = 0; index < Limit; ++index) {
+            if (!Active(index)) continue;
+            ++ordinal;
+            if (index == shown) return ordinal;
+        }
+        return 1;
+    }
 
     bool Restore() {
         const bool ok = items_[0]->Restore();
@@ -147,14 +167,44 @@ public:
         }
     }
 
+    // The gallery configures only a new, disabled slot before showing it.
+    // Existing and paused instances keep their preferences and selection.
+    bool Add(const std::function<bool(Session&)>& configure = {}) {
+        for (std::size_t index = 1; index < Limit; ++index) {
+            if (Active(index) || paused_[index]) continue;
+            if (!Forget(index)) return false;
+            items_[index].reset();
+            items_[index] = Created(index);
+            if (!items_[index]->Restore() || (configure && !configure(*items_[index]))) {
+                items_[index]->Shutdown();
+                items_[index].reset();
+                return false;
+            }
+            Page(*items_[index], enable_, nullptr, 0);
+            if (!enabled_(*items_[index]) || !items_[index]->Handle()) {
+                items_[index]->Shutdown();
+                items_[index].reset();
+                return false;
+            }
+            selected_ = index;
+            Announce();
+            if (notify_) notify_(State(), false);
+            return true;
+        }
+        return false;
+    }
+
     // 新建 in any widget's menu: the first free slot starts from the defaults.
     void Create() {
         for (std::size_t index = 1; index < Limit; ++index) {
             // A paused widget keeps its slot: it comes back with the kind.
             if (Active(index) || paused_[index]) continue;
             // Never the widget whose menu is open: that one is on the desktop.
+            if (!Forget(index)) {
+                if (createFailed_) createFailed_();
+                return;
+            }
             items_[index].reset();
-            Forget(index);
             items_[index] = Created(index);
             items_[index]->Restore();
             Page(*items_[index], enable_, nullptr, 0);
@@ -174,16 +224,24 @@ private:
     // A reused slot starts from the defaults: its preferences go, and with
     // them everything stored beside them under the same name (the backup the
     // store would otherwise recover from, a style file, a cache).
-    void Forget(std::size_t index) const {
-        if (!index || path_.empty()) return;
+    bool Forget(std::size_t index) const {
+        if (!index || path_.empty()) return true;
         std::error_code error;
         const auto file = std::filesystem::u8path(Path(index));
-        if (resetScope_ && glassKind_) resetScope_(platform::windows::glass_scope::ForInstance(glassKind_, static_cast<uint32_t>(index)));
+        if (resetScope_ && glassKind_ &&
+            !resetScope_(platform::windows::glass_scope::ForInstance(glassKind_, static_cast<uint32_t>(index)))) return false;
         const auto name = file.filename().wstring();
         std::vector<std::filesystem::path> stale;
         for (std::filesystem::directory_iterator entry(file.parent_path(), error), end; !error && entry != end; entry.increment(error))
             if (entry->path().filename().wstring().rfind(name, 0) == 0) stale.push_back(entry->path());
-        for (const auto& path : stale) std::filesystem::remove_all(path, error);
+        if (error) return false;
+        bool removed = true;
+        for (const auto& path : stale) {
+            error.clear();
+            std::filesystem::remove_all(path, error);
+            if (error) removed = false;
+        }
+        return removed;
     }
     std::string Path(std::size_t index) const {
         return index ? path_ + ".instance-" + std::to_string(index) + ".json" : path_;
@@ -293,8 +351,9 @@ private:
     MaterialSelectionHandler material_;
     std::function<HWND()> owner_;
     uint32_t glassKind_ = 0;
-    std::function<void(uint32_t)> resetScope_;
+    std::function<bool(uint32_t)> resetScope_;
     std::function<void()> changed_;
+    std::function<void()> createFailed_;
     std::size_t announced_ = 0;
     std::array<std::unique_ptr<Session>, Limit> items_;
     std::array<bool, Limit> paused_{};

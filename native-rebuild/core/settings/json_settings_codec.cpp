@@ -32,6 +32,23 @@ bool Appearance(Reader& reader, clock::Appearance& appearance) {
         else if (key == "legacySize") { flag = 256; if (!reader.Boolean(appearance.legacySize)) return false; }
         else if (key == "width") { flag = 512; if (!reader.Integer(appearance.width)) return false; }
         else if (key == "height") { flag = 1024; if (!reader.Integer(appearance.height)) return false; }
+        else if (key == "showDate") { flag = 4096; if (!reader.Boolean(appearance.showDate)) return false; }
+        else if (key == "twelveHour") { flag = 8192; if (!reader.Boolean(appearance.twelveHour)) return false; }
+        else if (key == "animateFlip") { flag = 16384; if (!reader.Boolean(appearance.animateFlip)) return false; }
+        else if (key == "grid") { flag = 32768; if (!reader.Boolean(appearance.grid)) return false; }
+        else if (key == "accent") { flag = 65536; if (!reader.Integer(appearance.accent)) return false; }
+        else if (key == "accentAlpha") { flag = 131072; if (!reader.Integer(appearance.accentAlpha)) return false; }
+        else if (key == "panelColor") { flag = 262144; if (!reader.Integer(appearance.panelColor)) return false; }
+        else if (key == "panelAlpha") { flag = 524288; if (!reader.Integer(appearance.panelAlpha)) return false; }
+        else if (key == "positionMode") {
+            flag = 2048;
+            std::string mode;
+            if (!reader.String(mode)) return false;
+            if (mode == "center") appearance.positionMode = clock::PositionMode::Center;
+            else if (mode == "horizontal") appearance.positionMode = clock::PositionMode::Horizontal;
+            else if (mode == "custom") appearance.positionMode = clock::PositionMode::Custom;
+            else return false;
+        }
         else return false;
         if (seen & flag) return false;
         seen |= flag;
@@ -39,6 +56,8 @@ bool Appearance(Reader& reader, clock::Appearance& appearance) {
     // Profiles saved through 1.1.5 used a 152-DIP card and a 320x152-DIP strip.
     if (!(seen & 256u)) appearance.legacySize = true;
     // "material" arrived later: files written before it keep the profile's default.
+    // Value 3 was the retired acrylic clock material; use the current default.
+    if (appearance.material == 3) appearance.material = clock::kMaterialLiquid;
     const bool hasWidth = (seen & 512u) != 0;
     const bool hasHeight = (seen & 1024u) != 0;
     return reader.Take('}') && (seen & 127u) == 127u && hasWidth == hasHeight &&
@@ -127,7 +146,7 @@ bool JsonSettingsCodec::Decode(const std::string& text, SettingsSnapshot& out) c
 
 bool JsonSettingsCodec::Encode(const SettingsSnapshot& value, std::string& out) const {
     if (!value.widgets.empty() || value.schemaVersion != kCurrentSchemaVersion || !ValidClock(value.clock)) return false;
-    out = "{\"schemaVersion\":3,\"clock\":{\"enabled\":";
+    out = "{\"schemaVersion\":4,\"clock\":{\"enabled\":";
     out += value.clock.enabled ? "true" : "false";
     out += ",\"style\":\"" + value.clock.style + "\",\"profiles\":{";
     for (std::size_t i = 0; i < value.clock.profiles.size(); ++i) {
@@ -140,7 +159,18 @@ bool JsonSettingsCodec::Encode(const SettingsSnapshot& value, std::string& out) 
         out += std::string(",\"locked\":") + (p.locked ? "true" : "false");
         out += ",\"material\":" + std::to_string(p.material);
         out += std::string(",\"legacySize\":") + (p.legacySize ? "true" : "false");
+        if(p.panelColor!=0x2c2c2e||p.panelAlpha!=255)
+            out+=",\"panelColor\":"+std::to_string(p.panelColor)+",\"panelAlpha\":"+std::to_string(p.panelAlpha);
         if (p.width) out += ",\"width\":" + std::to_string(p.width) + ",\"height\":" + std::to_string(p.height);
+        if (p.positionMode == clock::PositionMode::Center) out += ",\"positionMode\":\"center\"";
+        if (p.positionMode == clock::PositionMode::Horizontal) out += ",\"positionMode\":\"horizontal\"";
+        if (i == clock::Index(clock::Style::Flip) || i >= clock::Index(clock::Style::Gradient)) {
+            out += std::string(",\"showDate\":") + (p.showDate ? "true" : "false");
+            out += std::string(",\"twelveHour\":") + (p.twelveHour ? "true" : "false");
+            out += std::string(",\"animateFlip\":") + (p.animateFlip ? "true" : "false");
+            out += std::string(",\"grid\":") + (p.grid ? "true" : "false");
+            out += ",\"accent\":" + std::to_string(p.accent) + ",\"accentAlpha\":" + std::to_string(p.accentAlpha);
+        }
         out += '}';
     }
     out += "}},\"widgets\":[]}";

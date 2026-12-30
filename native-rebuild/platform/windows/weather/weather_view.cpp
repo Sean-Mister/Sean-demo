@@ -152,4 +152,15 @@ void DrawWeatherIcon(WidgetCanvas& canvas,unsigned resource,WidgetRect area){
 void DrawWeather(WidgetCanvas& canvas,float w,float h,const WeatherReading& reading,std::string_view city,int style){
     DrawWeatherStyle(canvas,w,h,reading,city,WeatherStyleValid(style)?style:1);
 }
+void DrawWeatherLocationHint(WidgetCanvas& canvas,float w,float h,const std::wstring& text){
+    const float scale=std::min(w/320.f,h/152.f);
+    const float icon=42*scale;
+    const float inset=10*scale,width=w-2*inset;
+    const auto weight=WidgetTextWeight::Medium;
+    float size=13*scale;
+    const float measured=canvas.MeasureText(text,size,weight);
+    if(measured>width)size*=width/measured;
+    DrawWeatherIcon(canvas,6203,{(w-icon)/2,h*.5f-icon+3*scale,icon,icon});
+    canvas.Text(text,{inset,h*.5f+12*scale,width,22*scale},size,0xffffff,.96f,weight,WidgetTextAlign::Center);
+}
 }

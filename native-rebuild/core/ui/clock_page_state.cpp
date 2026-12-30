@@ -16,11 +16,27 @@ std::optional<clock::Action> ClockActionForPage(PageCommand command) {
     case PageCommand::ClockAnalogMinimal: return clock::Action{A::SelectStyle,9};
     case PageCommand::ClockAnalogSquare: return clock::Action{A::SelectStyle,10};
     case PageCommand::ClockCityCard: return clock::Action{A::SelectStyle,11};
+    case PageCommand::ClockFlip: return clock::Action{A::SelectStyle,static_cast<int>(clock::Style::Flip)};
+    case PageCommand::ClockGradient: return clock::Action{A::SelectStyle,static_cast<int>(clock::Style::Gradient)};
+    case PageCommand::ClockDayProgress: return clock::Action{A::SelectStyle,static_cast<int>(clock::Style::DayProgress)};
+    case PageCommand::ClockStacked: return clock::Action{A::SelectStyle,static_cast<int>(clock::Style::Stacked)};
+    case PageCommand::ClockOrbit: return clock::Action{A::SelectStyle,static_cast<int>(clock::Style::Orbit)};
+    case PageCommand::ClockWeatherDial: return clock::Action{A::SelectStyle,static_cast<int>(clock::Style::WeatherDial)};
+    case PageCommand::ClockDateOn: case PageCommand::ClockDateOff:
+        return clock::Action{A::ShowDate,command==PageCommand::ClockDateOn};
+    case PageCommand::Clock12Hour: case PageCommand::Clock24Hour:
+        return clock::Action{A::TwelveHour,command==PageCommand::Clock12Hour};
+    case PageCommand::ClockFlipOn: case PageCommand::ClockFlipOff:
+        return clock::Action{A::AnimateFlip,command==PageCommand::ClockFlipOn};
+    case PageCommand::ClockGridOn: case PageCommand::ClockGridOff:
+        return clock::Action{A::Grid,command==PageCommand::ClockGridOn};
     case PageCommand::ClockMaterialNone: return clock::Action{A::Material,clock::kMaterialNone};
     case PageCommand::ClockMaterialLiquid: return clock::Action{A::Material,clock::kMaterialLiquid};
-    case PageCommand::ClockMaterialAcrylic: return clock::Action{A::Material,clock::kMaterialAcrylic};
     case PageCommand::ClockMaterialFrosted: return clock::Action{A::Material,clock::kMaterialFrosted};
+    case PageCommand::ClockMaterialSolid: return clock::Action{A::Material,clock::kMaterialSolid};
     case PageCommand::ClockReset: return clock::Action{A::Reset};
+    case PageCommand::ClockResetAppearance: return clock::Action{A::ResetAppearance};
+    case PageCommand::ClockResetPosition: return clock::Action{A::ResetPosition};
     case PageCommand::ClockCenter: return clock::Action{A::Center};
     case PageCommand::ClockCenterHorizontal: return clock::Action{A::CenterHorizontal};
     default:
@@ -45,7 +61,8 @@ std::wstring ClockPageState(const clock::ClockController& controller) {
         L",\"x\":" + std::to_wstring(p.x) + L",\"y\":" + std::to_wstring(p.y) + L",\"scale\":" + std::to_wstring(clock::CurrentScalePercent(p, clock::ParseStyle(clock.style))) +
         cardSize + L",\"color\":" + std::to_wstring(p.color) + L",\"alpha\":" + std::to_wstring(p.alpha) +
         L",\"customColor\":" + boolean(p.customColor) + L",\"locked\":" + boolean(p.locked) +
-        L",\"material\":\"" + (p.material == clock::kMaterialLiquid ? L"liquid-glass" : p.material == clock::kMaterialFrosted ? L"frosted-glass" : p.material == clock::kMaterialAcrylic ? L"acrylic" : L"none") + L"\"},\"saved\":" + boolean(error.empty()) +
+        L",\"panelColor\":"+std::to_wstring(p.panelColor)+L",\"panelAlpha\":"+std::to_wstring(p.panelAlpha)+
+        L",\"material\":\"" + (p.material == clock::kMaterialSolid ? L"solid" : p.material == clock::kMaterialLiquid ? L"liquid-glass" : p.material == clock::kMaterialFrosted ? L"frosted-glass" : L"none") + L"\"},\"saved\":" + boolean(error.empty()) +
         L",\"error\":\"" + std::wstring(error.begin(), error.end()) + L"\"}";
 }
 }

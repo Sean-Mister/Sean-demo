@@ -27,6 +27,7 @@ bool SavesPreferences(const Job& job) {
         job.command.action == ApplicationSettingsAction::ChooseGame || job.command.action == ApplicationSettingsAction::RemoveGame ||
         job.command.action == ApplicationSettingsAction::InterfaceScale ||
         job.command.action == ApplicationSettingsAction::Autostart ||
+        job.command.action == ApplicationSettingsAction::ResetLanguageAndAutostart ||
         job.command.action == ApplicationSettingsAction::UpdateReminders ||
         job.command.action == ApplicationSettingsAction::ChooseDataDirectory ||
         job.command.action == ApplicationSettingsAction::SetWallpaperDirectory);
@@ -150,8 +151,13 @@ struct ApplicationSettingsSession::Impl {
         setDataDirectory = std::move(options.setDataDirectory);
         file = options.testPorts.preferencesFile ? std::move(options.testPorts.preferencesFile)
             : windows::CreateApplicationSettingsFile(std::move(options.preferencesPath));
+        const auto startupValueName = options.startupValueName.empty() ? std::wstring(L"Lume")
+                                                                        : options.startupValueName;
+        const auto startupProductName = options.startupProductName.empty() ? std::wstring(L"Lume")
+                                                                            : options.startupProductName;
         startup = options.testPorts.startup ? std::move(options.testPorts.startup)
-            : windows::CreateApplicationStartupRegistration(options.verification, windows::SystemStartupTaskHooks());
+            : windows::CreateApplicationStartupRegistration(options.verification,
+                windows::SystemStartupTaskHooks(startupProductName), startupValueName, startupProductName);
         updates = options.testPorts.updates ? std::move(options.testPorts.updates)
             : windows::CreateApplicationUpdateTransport(options.verification);
         installer = options.testPorts.installer ? std::move(options.testPorts.installer)
@@ -160,7 +166,7 @@ struct ApplicationSettingsSession::Impl {
             : std::move(options.testPorts.executablePath);
         installDirectory = std::filesystem::path(executable).parent_path().wstring();
         service = std::make_unique<application_settings::Service>(*file, *startup, std::move(executable),
-                                                                  std::move(apply), &preferenceCancellation, !options.verification);
+            std::move(apply), &preferenceCancellation, !options.verification && options.restoreStartup);
         service->LoadPreferences();
         snapshot = service->State();
         RefreshPaths();
@@ -325,6 +331,7 @@ struct ApplicationSettingsSession::Impl {
         case ApplicationSettingsAction::PerformanceSettings:
             service->SetPerformanceSettings(job.command.performanceSettings); break;
         case ApplicationSettingsAction::Autostart: service->SetAutostart(job.command.flag); break;
+        case ApplicationSettingsAction::ResetLanguageAndAutostart: service->ResetLanguageAndAutostart(); break;
         case ApplicationSettingsAction::UpdateReminders: service->SetUpdateReminders(job.command.flag); break;
         case ApplicationSettingsAction::SetWallpaperDirectory:
             service->SetWallpaperDirectory(job.command.directory); break;
@@ -523,6 +530,7 @@ std::optional<std::wstring> ApplicationSettingsSession::HandlePage(const ui::App
     case ApplicationSettingsAction::InterfaceScale:
     case ApplicationSettingsAction::PerformanceSettings:
     case ApplicationSettingsAction::Autostart:
+    case ApplicationSettingsAction::ResetLanguageAndAutostart:
     case ApplicationSettingsAction::UpdateReminders:
     case ApplicationSettingsAction::CheckUpdate:
     case ApplicationSettingsAction::DownloadUpdate:

@@ -161,14 +161,14 @@ void LegacySquareMinimumMigrates() {
     const std::string text = R"({"version":1,"enabled":true,"theme":"split","material":"solid","textColor":"#aabbcc","highlightColor":"#0a84ff","locked":false,"profiles":{"spacious":{"x":0,"y":0,"width":320,"height":320,"hasPosition":true},"split":{"x":0,"y":0,"width":640,"height":320,"hasPosition":true}}})";
     files.files["p"] = text;
     const auto loaded=store.Load("p");
-    Expect(loaded.status==LoadStatus::Loaded&&loaded.value.profiles[0].height==240&&
-        loaded.value.profiles[1].height==320&&loaded.value.profiles[3].height==320,
-        "only the positioned legacy minimum square migrates to the new rectangle");
+    Expect(loaded.status==LoadStatus::Loaded&&loaded.value.profiles[0].height==190&&
+        loaded.value.profiles[1].height==190&&loaded.value.profiles[3].height==500,
+        "legacy sizes migrate to each calendar theme's own baseline");
     Expect(files.files.at("p") == text && !files.Exists("p.bak"),"legacy load is read-only");
     Expect(store.Save("p",loaded.value) && files.files.at("p.bak") == text &&
-        files.files.at("p").find("\"version\":6") != std::string::npos &&
+        files.files.at("p").find("\"version\":7") != std::string::npos &&
         store.Load("p").value.appearances[3].textColor.rgb == 0xaabbcc,
-        "explicit legacy save writes v4 and retains exact backup bytes");
+        "explicit legacy save writes v7 and retains exact backup bytes");
 }
 }
 int main() { FreshAndSuccess(); RecoveryAndIsolation(); FailurePointsPreserveMain(); UnreadableAndIsolationFailures(); MissingOrBadMainNeverDestroysBackup(); LegacySquareMinimumMigrates();

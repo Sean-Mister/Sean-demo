@@ -10,14 +10,24 @@
 
 namespace lume::platform::windows {
 
+// External players can expose a read-only clock or only some transport buttons.
+// Older hosts pass no capabilities and retain their existing three buttons.
+struct MusicDesktopCapabilities {
+    bool positionKnown = false, canSeek = false;
+    bool canToggle = true, canPrevious = true, canNext = true;
+    bool percentage = false;  // 0..100 instead of seconds.
+};
+
 // A bounded projection, not a second queue/library or playback owner.
 struct MusicDesktopState {
     std::uint64_t session = 0;
     std::string trackId;
-    std::wstring title, artist, album;
+    std::wstring title, artist, album, lyric;
     music::PlaybackStatus status = music::PlaybackStatus::Empty;
     double position = 0, duration = 0;
-    bool playing = false, canToggle = false, canSkip = false, canSeek = false;
+    bool hasTrack = false, playing = false, positionKnown = false;
+    bool canToggle = false, canPrevious = false, canNext = false, canSeek = false;
+    bool percentage = false;
 };
 
 MusicDesktopState ProjectMusicDesktopState(const music::MusicSnapshot&);
@@ -46,7 +56,9 @@ public:
     using WidgetHandler = std::function<void(WidgetAction, const widget::Preferences&)>;
     using MaterialHandler = std::function<void(WidgetAction, HWND source)>;
     using WakeHandler = std::function<void()>;
-    static constexpr widget::Limits Limits{320, 152, 320, 152, 720, 720};
+    static constexpr auto Limits = widget::DesktopWidgetLimits({400, 190, 152, 152, 720, 720, false, false, 3});
+    static constexpr int StyleWidth(int style) { return style == 2 ? 190 : 400; }
+    static constexpr int StyleHeight(int) { return 190; }
 
     // All public calls and destruction belong to the constructing UI thread.
     // The parent initializes COM, owns persistence and keeps callbacks short.
@@ -57,17 +69,17 @@ public:
     MusicDesktopControls(const MusicDesktopControls&) = delete;
     MusicDesktopControls& operator=(const MusicDesktopControls&) = delete;
 
-    void Update(const music::MusicSnapshot&);
+    void Update(const music::MusicSnapshot&, std::wstring lyric = {});
     // The snapshots that follow are of another program's playback, shown here
     // but not Lume's own: they are never published to the system media
-    // controls (the system would hand them straight back as "now playing"),
-    // and they cannot be seeked.
-    void SetExternal(bool external);
+    // controls (the system would hand them straight back as "now playing").
+    void SetExternal(bool external, MusicDesktopCapabilities capabilities = {});
     bool Configure(const widget::Preferences&);
     void SetGlassScope(std::uint32_t);
     // Explicit native material choices are intents before local application.
     // Clearing the handler restores standalone/isolated controls behavior.
     void SetMaterialSelectionHandler(MaterialHandler);
+    void SetStyleSelectionHandler(std::function<void(int)>);
     bool Show();
     void Hide(); // Releases widget/material/decoded cover, not playback or SMTC.
     bool Visible() const;

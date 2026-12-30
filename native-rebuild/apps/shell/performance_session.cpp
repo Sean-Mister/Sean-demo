@@ -17,21 +17,16 @@ using namespace platform::windows;
 namespace {
 // The strip every rectangular widget starts with (weather, almanac, music).
 // The minimum stays small enough for saved square and strip layouts.
-constexpr widget::Limits Limits{400,190,kPerformanceMinimumSquare,152,720,720};
+constexpr auto Limits=widget::DesktopWidgetLimits({400,190,kPerformanceMinimumSquare,152,720,720});
 // Give a new shape enough room without changing restored or edited bounds.
 widget::Preferences Fitted(widget::Preferences value,int style){
     if(PerformanceIsSquare(style)){value.width=kPerformanceSquare;value.height=kPerformanceSquare;}
     else if(value.width<Limits.defaultWidth){value.width=Limits.defaultWidth;value.height=Limits.defaultHeight;}
     return value;
 }
-// Preserve the result of the 1.1.5 migration for the older default size.
-widget::LoadedPreferences Unified(widget::LoadedPreferences loaded){
-    if(loaded.value.width==340&&loaded.value.height==216){loaded.value.width=320;loaded.value.height=152;}
-    return loaded;
-}
 // The style and its colour live beside the window preferences, in their own
 // small file: the shared widget format has no room for them.
-PerformanceLook LoadLook(settings::IFileStore& files,const std::string& path){
+PerformanceLook LoadLook(settings::IFileStore& files,const std::string& path,bool& retiredDetailStyle){
     PerformanceLook look;std::string text;
     if(path.empty()||!files.ReadBounded(path,4096,text))return look;
     const auto json=nlohmann::json::parse(text,nullptr,false);
@@ -40,7 +35,11 @@ PerformanceLook LoadLook(settings::IFileStore& files,const std::string& path){
         const auto found=json.find(key);
         if(found!=json.end()&&found->is_number_integer()&&*found>=low&&*found<=high)out=found->get<int>();
     };
-    number("style",1,kPerformanceStyles,look.style);number("color",0,0xffffff,look.color);number("alpha",0,255,look.alpha);
+    const auto storedStyle=json.find("style");
+    if(storedStyle!=json.end()&&storedStyle->is_number_integer()&&*storedStyle>=4&&*storedStyle<=6)
+        retiredDetailStyle=true;
+    else number("style",1,kPerformanceStyles,look.style);
+    number("color",0,0xffffff,look.color);number("alpha",0,255,look.alpha);
     return look;
 }
 bool SaveLook(settings::IFileStore& files,const std::string& path,const PerformanceLook& look){
@@ -54,12 +53,18 @@ bool SaveLook(settings::IFileStore& files,const std::string& path,const Performa
 struct PerformanceSession::Impl{
     Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* files):
         path(std::move(path)),notify(std::move(notify)),openSettings(std::move(settings)),
-        store(files?*files:localFiles,Limits),loaded(Unified(store.Load(this->path))),prefs(loaded.value),
-        lookFiles(files?*files:localFiles),lookPath(this->path.empty()?std::string{}:this->path+".look"),look(LoadLook(lookFiles,lookPath)),
+        store(files?*files:localFiles,Limits),loaded(store.Load(this->path)),prefs(loaded.value),
+        lookFiles(files?*files:localFiles),lookPath(this->path.empty()?std::string{}:this->path+".look"),
+        look(LoadLook(lookFiles,lookPath,retiredDetailStyle)),
         window(instance,L"Lume 性能",Limits,Ports()),monitor([this]{
             const auto hwnd=target.load();
             if(hwnd&&!pending.exchange(true)&&!PostMessageW(hwnd,NativeWidgetWindow::UpdateMessage,0,0))pending=false;
-        }){}
+        }) {
+        retiredDetailInstance=retiredDetailStyle&&this->path.find(".instance-")!=std::string::npos;
+        if(retiredDetailInstance)prefs.enabled=false;
+        else if(retiredDetailStyle&&prefs.width==400&&prefs.height==220)prefs.height=190;
+        else if(loaded.NeedsStyleSize())prefs=Fitted(prefs,look.style);
+    }
     WidgetWindowPorts Ports(){
         WidgetWindowPorts ports{
             [this](WidgetCanvas& c,float w,float h){DrawPerformance(c,w,h,sample,sampleFailed,1.f,look);},
@@ -70,7 +75,8 @@ struct PerformanceSession::Impl{
         ports.contentVisibilityChanged=[this](bool visible){monitor.SetActive(visible);};
         ports.glassScope=lume::platform::windows::glass_scope::Performance;
         ports.menu=[this](HWND owner,POINT point,const widget::Preferences& appearance){
-            return LumeWidgetMenu::ShowPerformance(owner,point,look.style,appearance.frosted,appearance.locked,create?L"新建性能":nullptr,appearance.transparent,true,appearance.acrylic);
+            return LumeWidgetMenu::ShowPerformance(owner,point,look.style,appearance.frosted,appearance.locked,
+                create?L"新建性能":nullptr,appearance.transparent,true,appearance.acrylic,static_cast<unsigned>(look.color));
         };
         ports.command=[this](UINT command,const widget::Preferences&){MenuCommand(command);};
         return ports;
@@ -87,14 +93,18 @@ struct PerformanceSession::Impl{
         if(!SaveLook(lookFiles,lookPath,next)){error=L"save";return false;}
         look=next;error.clear();if(window.Handle())window.Paint();return true;
     }
-    std::wstring EditColor(HWND owner){
-        if(stopped||applying||!owner||!IsWindow(owner))return State();
+    std::optional<bool> ChooseColor(HWND owner){
+        if(stopped||applying||!owner||!IsWindow(owner))return {};
         PickerGraphics graphics;
         LumeWidgetColor color{static_cast<BYTE>((look.color>>16)&255),static_cast<BYTE>((look.color>>8)&255),
                               static_cast<BYTE>(look.color&255),static_cast<BYTE>(look.alpha)};
-        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||stopped)return State();
+        if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||stopped||!IsWindow(owner))return {};
         auto next=look;next.color=(color.red<<16)|(color.green<<8)|color.blue;next.alpha=color.alpha;
-        const bool saved=ApplyLook(next);return State(true,saved);
+        return ApplyLook(next);
+    }
+    std::wstring EditColor(HWND owner){
+        const auto saved=ChooseColor(owner);
+        return State(saved.has_value(),saved.value_or(false));
     }
     bool Running()const{return window.Handle()!=nullptr&&monitor.Running();}
     void StopRuntime(){
@@ -128,6 +138,7 @@ struct PerformanceSession::Impl{
     }
     std::optional<std::wstring> HandlePage(ui::PageCommand command){
         if(stopped||applying)return {};
+        if(retiredDetailInstance&&command==ui::PageCommand::PerformanceEnable)return State(true,false);
         if(command==ui::PageCommand::Ready)return State();
         if(command==ui::PageCommand::PerformanceStyle1||command==ui::PageCommand::PerformanceStyle2||command==ui::PageCommand::PerformanceStyle3){
             const bool saved=ApplyStyle(command==ui::PageCommand::PerformanceStyle1?1:command==ui::PageCommand::PerformanceStyle2?2:3);
@@ -136,7 +147,8 @@ struct PerformanceSession::Impl{
         if(command>=ui::PageCommand::PerformanceScaleFirst&&command<=ui::PageCommand::PerformanceScaleLast){
             const int percent=widget::MinScalePercent+static_cast<int>(command)-static_cast<int>(ui::PageCommand::PerformanceScaleFirst);
             const int defaultWidth=PerformanceIsSquare(look.style)?190:Limits.defaultWidth;
-            const auto next=widget::Scaled(prefs,percent,defaultWidth,Limits);
+            const int defaultHeight=PerformanceIsSquare(look.style)?190:Limits.defaultHeight;
+            const auto next=widget::Scaled(prefs,percent,defaultWidth,defaultHeight,Limits);
             const bool saved=Apply(next);return State(true,saved);
         }
         auto next=prefs;
@@ -147,6 +159,16 @@ struct PerformanceSession::Impl{
             case ui::PageCommand::PerformanceFrostedGlass:next.acrylic=false;next.frosted=true;next.transparent=false;break;
             case ui::PageCommand::PerformanceAcrylic:next.acrylic=true;next.frosted=false;next.transparent=false;break;
             case ui::PageCommand::PerformanceMaterialNone:next.acrylic=false;next.frosted=false;next.transparent=true;break;
+            case ui::PageCommand::WidgetResetAppearance:{
+                const auto previous=look;
+                if(!ApplyLook(PerformanceLook{}))return State(true,false);
+                const bool saved=Apply(Fitted(widget::DefaultAppearance(prefs,Limits),look.style));
+                if(!saved){
+                    const auto failure=error;
+                    error=ApplyLook(previous)?failure:L"rollback";
+                }
+                return State(true,saved);
+            }
             case ui::PageCommand::PerformanceReset:next=Fitted(widget::Defaults(Limits),look.style);next.enabled=prefs.enabled;break;
             default:return {};
         }
@@ -176,9 +198,13 @@ struct PerformanceSession::Impl{
         if(!ApplyLook(next))return false;
         return !changesShape||Apply(Fitted(prefs,style));
     }
-    // 性能样式 from the right-click menu; the colour is on the settings page.
     void MenuCommand(UINT command){
         if(stopped||applying)return;
+        if(command==IDM_LUME_WIDGET_COLOR&&(look.style==2||look.style==3)){
+            const auto saved=ChooseColor(window.Handle());
+            if(saved&&notify)notify(State(),!*saved);
+            return;
+        }
         if(command<LumeWidgetMenu::PerformanceStyleCommand||command>=LumeWidgetMenu::PerformanceStyleCommand+kPerformanceStyles)return;
         const bool ok=ApplyStyle(static_cast<int>(command-LumeWidgetMenu::PerformanceStyleCommand)+1);if(notify)notify(State(),!ok);
     }
@@ -192,7 +218,9 @@ struct PerformanceSession::Impl{
     std::string path;Notify notify;std::function<void()> openSettings;MaterialSelectionHandler materialSelection;
     std::function<void()> create;
     LocalSettingsFileStore localFiles;widget::PreferencesStore store;widget::LoadedPreferences loaded;widget::Preferences prefs;
-    settings::IFileStore& lookFiles;std::string lookPath;PerformanceLook look;
+    settings::IFileStore& lookFiles;std::string lookPath;
+    bool retiredDetailStyle=false,retiredDetailInstance=false;
+    PerformanceLook look;
     std::optional<performance::Snapshot> sample;bool sampleFailed=false,stopped=false,applying=false;std::wstring error;
     std::atomic<HWND> target{nullptr};std::atomic<bool> pending{false};
     NativeWidgetWindow window;PerformanceMonitor monitor;

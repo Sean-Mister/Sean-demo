@@ -1,5 +1,7 @@
 #pragma once
 #include "platform/windows/widget_ui/widget_canvas.h"
+#include <atomic>
+#include <objidl.h>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,6 +33,9 @@ public:
     MomentsPlayer& operator=(const MomentsPlayer&)=delete;
     // The same path with another size or radius keeps a video where it is.
     void Show(std::wstring path,unsigned width,unsigned height,float radius);
+    // A dedicated preview instance opens a seekable source on its decode thread.
+    using OpenStream = std::function<IStream*(const std::atomic<bool>&)>;
+    void Preview(std::wstring path,unsigned width,unsigned height,OpenStream stream);
     // Nothing is shown or decoded any more; Frame() is empty.
     void Stop();
     std::shared_ptr<const WidgetBitmap> Frame()const;

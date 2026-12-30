@@ -5,7 +5,7 @@
 #include <string>
 
 namespace lume::platform::windows::minimize_detail {
-constexpr LONG ProtocolVersion = 1;
+constexpr LONG ProtocolVersion = 2;
 constexpr DWORD HostDrainTimeoutMs = 2000;
 template<class Function> Function Procedure(HMODULE module,const char* name) noexcept {
     const FARPROC address=GetProcAddress(module,name);
@@ -20,7 +20,7 @@ constexpr unsigned NativeBits = 64;
 constexpr unsigned NativeBits = 32;
 #endif
 inline std::wstring ObjectName(unsigned bits, const wchar_t* suffix) {
-    return L"Local\\Lume.MinimizeAnimation.v1."+std::to_wstring(bits)+L"."+suffix;
+    return L"Local\\Lume.MinimizeAnimation.v2."+std::to_wstring(bits)+L"."+suffix;
 }
 // Cross-bitness wire format. No pointers, size_t, bool, or compiler STL types.
 // Single settings writer (Shell); readers use the Interlocked sequence.
@@ -49,7 +49,7 @@ struct SharedControl {
     volatile LONG unhideTaskbar;
     volatile LONG unhideDurationMs;
     volatile LONG classic;
-    volatile LONG dockOnly, close, rendererWindow;
+    volatile LONG dockOnly, close, rendererWindow, rendererPid;
     volatile LONG dockFrames, dockCompleted, dockClosed, dockZoomed;
     volatile LONG hostPid;
     volatile LONG startupError;
@@ -77,6 +77,12 @@ inline LONG ActiveWorkers(SharedControl& s) noexcept {
 }
 static_assert(sizeof(LONG) == 4);
 inline LONG Read(volatile LONG& value) noexcept { return InterlockedCompareExchange(&value,0,0); }
+inline HWND RendererWindow(SharedControl& state) noexcept {
+    const HWND window=static_cast<HWND>(LongToHandle(Read(state.rendererWindow)));
+    DWORD pid=0;
+    return window && GetWindowThreadProcessId(window,&pid) &&
+        pid==static_cast<DWORD>(Read(state.rendererPid)) ? window : nullptr;
+}
 inline void ReapExitedTargets(SharedControl& state) {
     // Query only processes already registered by hook callbacks. A crashed
     // target cannot decrement its own counters; PID reuse must not keep a lease.

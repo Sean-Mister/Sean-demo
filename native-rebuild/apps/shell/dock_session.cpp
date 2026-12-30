@@ -1,11 +1,16 @@
 #include <winsock2.h>
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
+#include "apps/shell/dock_tray_requests.h"
 #include "platform/windows/control_center/control_center_window.h"
+#include "platform/windows/control_center/status_strip.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/dock/dock_target_repair.h"
 #include "platform/windows/dock/dock_summon_edge.h"
+#include "platform/windows/dock/dock_menu_anchor.h"
+#include "platform/windows/dock/dock_text.h"
 #include "platform/windows/shell_location.h"
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/launchpad_window.h"
@@ -14,6 +19,7 @@
 #include "platform/windows/organizer/organizer_icons.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
+#include "platform/windows/organizer/item_rename_dialog.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "vendor/nlohmann/json.hpp"
 #include <shlobj.h>
@@ -38,19 +44,30 @@
 #include <future>
 #include <map>
 #include <set>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace lume::shell {
 using namespace platform::windows;
 namespace {
-std::atomic_bool openingNotificationArea = false;
+thread_local bool renameMenuKey = false;
+LRESULT CALLBACK RenameMenuFilter(int code, WPARAM w, LPARAM l) {
+    if (code == MSGF_MENU) {
+        const auto* message = reinterpret_cast<const MSG*>(l);
+        if (message->message == WM_KEYDOWN && message->wParam == VK_F2) {
+            renameMenuKey = true;
+            EndMenu();
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
 constexpr UINT IconsUpdated = WM_APP + 0x7b1, RecycleDropped = WM_APP + 0x7b5, SummonedDockDismissed = WM_APP + 0x7b6;
 constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7;
 constexpr UINT_PTR SettleTimer = 0x7b2, PollTimer = 0x7b3, PrepareTimer = 0x7b4;
 constexpr UINT_PTR EdgeSummonTimer = 0x7b8;
 constexpr UINT_PTR MotionTimer = 0x7b9;
+constexpr ULONGLONG MotionHealthMs = 10000, MotionBackoffMs = 30000;
 constexpr UINT EdgeSummonDwellMs = 150;
 constexpr int SummonHotkeyId = 0x7b6;
 // LumeWidgetMenu command codes for the Dock menus.
@@ -113,7 +130,9 @@ std::vector<std::string> Choose(HWND owner, bool folders) {
     dialog->GetOptions(&options);
     options |= FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_PATHMUSTEXIST | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST);
     dialog->SetOptions(options);
-    dialog->SetTitle(folders ? L"添加文件夹到启动台" : L"添加文件到启动台");
+    dialog->SetTitle(folders ?
+        dock_ui::Text(L"添加文件夹到启动台", L"加入資料夾至啟動台", L"Add folders to the launchpad") :
+        dock_ui::Text(L"添加文件到启动台", L"加入檔案至啟動台", L"Add files to the launchpad"));
     IShellItemArray* results = nullptr;
     if (SUCCEEDED(dialog->Show(owner)) && SUCCEEDED(dialog->GetResults(&results))) {
         DWORD count = 0;
@@ -135,7 +154,7 @@ std::vector<std::string> Choose(HWND owner, bool folders) {
 bool SameItems(const std::vector<dock::Item>& a, const std::vector<dock::Item>& b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto& x, const auto& y) {
         return x.kind == y.kind && x.path == y.path && x.name == y.name && x.running == y.running &&
-               x.target == y.target && x.runningProgram == y.runningProgram &&
+               x.target == y.target && x.runningProgram == y.runningProgram && x.appId == y.appId &&
                x.orderIndex == y.orderIndex && x.previewPaths == y.previewPaths && x.window == y.window &&
                x.animationWindows == y.animationWindows && x.collectionPrograms == y.collectionPrograms;
     });
@@ -181,11 +200,14 @@ struct DockSession::Impl {
     std::function<void()> openManager, openSettings;
     std::function<bool()> managerVisible;
     MaterialSelectionHandler materialSelection;
+    std::function<bool(const std::string&, const std::string&)> itemRenamed;
     LocalSettingsFileStore local;
     settings::IFileStore& files;
     dock::TextKey pathKey = dock_sources::PathKey, searchKey = dock_sources::SearchKey;
     dock::Preferences prefs;
     std::vector<std::string> targets;
+    std::vector<std::string> pinIds;
+    dock_sources::DockShortcutCache shortcutCache;
     std::map<std::string, std::vector<std::string>> collectionTargets;
     std::vector<dock::Item> items;
     std::string load = "fresh", error;
@@ -199,6 +221,10 @@ struct DockSession::Impl {
         POINT point;
         dock::Item item;
         DockShellMenuOptions options;
+        std::string collection;
+        bool FromLaunchpad() const {
+            return (options.actions & DockShellMenuBit(DockShellMenuAction::RemoveFromLaunchpad)) != 0;
+        }
     };
     std::optional<PendingMenu> pendingMenu;
     static inline thread_local UINT_PTR nextMenuToken = 0;
@@ -207,8 +233,11 @@ struct DockSession::Impl {
     static inline thread_local std::map<UINT_PTR, Impl*> restoreTimers;
     UINT_PTR restoreTimer = 0;
     unsigned restoreAttempts = 0, motionAttempts = 0;
+    ULONGLONG motionCheckAt = 0;
     std::future<bool> motionStart;
     std::vector<std::string> launchpadDesktop;
+    using DesktopStamp = std::array<std::uint64_t,3>;
+    std::map<std::string,DesktopStamp> launchpadDesktopStamps;
     HWND helper = nullptr;
     HWINEVENTHOOK hook = nullptr, minimizeHook = nullptr;
     HHOOK summonMouseHook = nullptr;
@@ -220,6 +249,9 @@ struct DockSession::Impl {
     std::optional<NowPlaying> playing;
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
+    DockTrayRequests trayRequests;
+    using Strip = control_center::StatusStrip;
+    std::vector<std::unique_ptr<Strip>> statusStrips;
     lume::platform::windows::ControlCenterWindow controlCenter;
     lume::platform::windows::ControlCenterWindow::Material ControlCenterLook() const {
         using M = lume::platform::windows::ControlCenterWindow::Material;
@@ -227,7 +259,8 @@ struct DockSession::Impl {
     }
     unsigned iconPixels = 0;
     OrganizerIconCache icons;
-    enum class Artwork { Launchpad, RecycleBin, ControlCenter, SystemTray, Count };
+    std::vector<std::wstring> requestedIconPaths;
+    enum class Artwork { RecycleBin, Count };
     struct ArtworkSlot { std::shared_ptr<const WidgetBitmap> bitmap; bool attempted = false; };
     std::array<ArtworkSlot, static_cast<std::size_t>(Artwork::Count)> artwork;
     std::filesystem::path artworkDirectory;
@@ -236,10 +269,14 @@ struct DockSession::Impl {
     std::vector<DisplayMonitor> screens, projected;
     ULONGLONG checkedScreens = 0;
     std::size_t activeSlot = 0, summonedSlot = 0;
+    std::optional<std::size_t> launchpadSlot;
     DockWindow& ActiveDock() const { return *docks[activeSlot]; }
     DockWindowPorts Ports(std::size_t slot) {
         return DockWindowPorts{[this](const dock::Item& item) { return Icon(item); },
-            [this,slot](std::size_t index) { activeSlot=slot; Activate(ResolveDockItem(index)); },
+            [this,slot](std::size_t index, HWND candidate) {
+                activeSlot=slot;
+                Activate(ResolveDockItem(index), {candidate, GetForegroundWindow()});
+            },
             [this,slot](std::size_t index, POINT point) { activeSlot=slot; DockMenu(ResolveDockItem(index), point); },
             [this,slot](std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
                 activeSlot=slot; Place(ResolveDockItem(index), pinnedSlot, lumePosition);
@@ -268,7 +305,8 @@ struct DockSession::Impl {
                         result.push_back({target, "Lume", reinterpret_cast<std::uint64_t>(window), IsIconic(window) != FALSE});
                     return result;
                 }
-                return dock_sources::ProgramWindowsFor(target);
+                return dock_sources::ProgramWindowsFor(target, item.appId, item.kind == dock::Kind::Running ?
+                    dock_sources::MatchScope::Running : dock_sources::MatchScope::Pin);
             },
             [this](std::uint64_t handle) {
                 EndSummon();
@@ -311,7 +349,11 @@ struct DockSession::Impl {
         return result;
     }
     void StopDocks() {
+        trayRequests.Cancel();
         EndSummon();
+        launchpadSlot.reset();
+        controlCenter.Close();
+        statusStrips.clear();
         for (auto& window : docks) window->Stop();
         projected.clear();
         activeSlot = 0;
@@ -340,7 +382,33 @@ struct DockSession::Impl {
                           return dock::CollectionItems(*collection, pathKey);
                       return std::vector<dock::Entry>{};
                   }
-                  launchpadDesktop = dock_sources::DesktopPaths();
+                  auto desktop = dock_sources::DesktopPaths();
+                  std::map<std::string,DesktopStamp> stamps;
+                  std::vector<std::wstring> modified;
+                  for (const auto& path : desktop) {
+                      const auto key = pathKey(path);
+                      if (key.empty() || stamps.count(key)) continue;
+                      WIN32_FILE_ATTRIBUTE_DATA info{};
+                      if (!GetFileAttributesExW(OrganizerWide(path).c_str(), GetFileExInfoStandard, &info)) continue;
+                      const DesktopStamp stamp{
+                          (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+                          (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                              info.ftLastWriteTime.dwLowDateTime,
+                          info.dwFileAttributes};
+                      stamps.emplace(key,stamp);
+                      const auto previous = launchpadDesktopStamps.find(key);
+                      if (previous != launchpadDesktopStamps.end() && previous->second != stamp)
+                          modified.push_back(OrganizerWide(path));
+                  }
+                  launchpadDesktopStamps = std::move(stamps);
+                  if (desktop != launchpadDesktop || !modified.empty()) {
+                      launchpadDesktop = std::move(desktop);
+                      icons.Invalidate(modified);
+                      // Shell changes refresh the open grid without another
+                      // visibility callback. Include new paths in the async
+                      // icon request before painting the refreshed entries.
+                      UpdateIcons();
+                  }
                   return dock::LaunchpadItems(launchpadDesktop, prefs.added, prefs.order, pathKey,
                                               searchKey, prefs.collections, prefs.removed);
               },
@@ -349,7 +417,11 @@ struct DockSession::Impl {
               [this](const dock::Entry& entry) { OpenEntry(entry); },
               [this](const dock::Entry& entry, POINT point) { EntryMenu(entry, point); },
               [this](POINT point) { AddMenu(point); },
-              [this] { UpdateIcons(); },
+              [this] {
+                  if (!launchpad.Visible() && pendingMenu && pendingMenu->FromLaunchpad()) pendingMenu.reset();
+                  SyncLaunchpadDock();
+                  UpdateIcons();
+              },
               [this] { BackCollection(); },
               [this](const std::string& id, const std::string& title) { RenameCollectionEntry(id, title); },
               [this](const std::vector<std::string>& paths, const std::string& id) { return DropIntoCollection(paths, id); },
@@ -367,9 +439,34 @@ struct DockSession::Impl {
               [this] { ActiveDock().DragLeave(); },
               {},
               [this](bool maximized) {
+                  // The window already started its transition. Reapplying the
+                  // whole desktop here would relayout every Dock mid-frame.
+                  if (stopped || applying || !ready) {
+                      launchpad.SetMaximized(prefs.launchpadMaximized);
+                      return;
+                  }
                   auto next = prefs;
                   next.launchpadMaximized = maximized;
-                  Update(next);
+                  const bool saved = Save(next);
+                  if (saved) {
+                      prefs.launchpadMaximized = maximized;
+                      load = "loaded";
+                      error.clear();
+                  } else {
+                      error = launchpad.SetMaximized(prefs.launchpadMaximized) ? "save" : "rollback";
+                  }
+                  Changed(saved);
+              },
+              [this] {
+                  // An explicit Shell image-cache change can affect targets
+                  // whose shortcut file itself was not rewritten.
+                  icons.Invalidate(requestedIconPaths);
+              },
+              [this] { UpdateIcons(); },
+              [this] { return pendingMenu && pendingMenu->FromLaunchpad(); },
+              [this](BYTE opacity) {
+                  if (launchpadSlot && *launchpadSlot < projected.size() && ready && !stopped && prefs.enabled)
+                      docks[*launchpadSlot]->SetLaunchpadReturnOpacity(opacity);
               }}),
           collectionPopup(i, PopupPorts(), LaunchpadWindow::Presentation::CollectionPopup) {
         std::wstring module(32768, L'\0');
@@ -486,13 +583,15 @@ struct DockSession::Impl {
     ~Impl() { Shutdown(); }
     // Preferences: backup-protected atomic replacement, as the radial menu does.
     void Load() {
+        prefs.animation = options.defaultAnimation;
         if (options.preferencesPath.empty()) { load = "failed"; return; }
         std::string text;
         for (const auto& path : {options.preferencesPath, options.preferencesPath + ".bak"}) {
             if (!files.Exists(path)) continue;
-            if (files.ReadBounded(path, dock::MaxPreferencesBytes, text) && dock::Decode(text, prefs, pathKey)) {
+            if (files.ReadBounded(path, dock::MaxPreferencesBytes, text) &&
+                dock::Decode(text, prefs, pathKey, options.defaultAnimation)) {
                 load = path == options.preferencesPath ? "loaded" : "recovered";
-                if (prefs.summonMode == dock::SummonMode::Edge) {
+                if (!options.preserveEdgeSummon && prefs.summonMode == dock::SummonMode::Edge) {
                     prefs.summonMode = dock::SummonMode::Shortcut;
                     Save(prefs);
                 }
@@ -544,12 +643,12 @@ struct DockSession::Impl {
         look.iconSpacing = value.iconSpacing;
         return look;
     }
-    static void ResetLook(dock::Preferences& value) {
+    void ResetLook(dock::Preferences& value) const {
         value.frosted = value.transparent = value.acrylic = value.reflection = false;
         value.reflectionRatio = dock::DefaultReflectionRatio;
         value.reflectionTransparency = dock::DefaultReflectionTransparency;
         value.showRunning = true;
-        value.animation = false;
+        value.animation = options.defaultAnimation;
         value.animateRestore = value.animateLaunch = value.animateClose = true;
         value.animationDuration = dock::DefaultAnimationDurationMs;
         value.showStartMenu = true;
@@ -608,7 +707,7 @@ struct DockSession::Impl {
         return OrganizerWide(text);
     }
     std::shared_ptr<const WidgetBitmap> DockArtwork(Artwork id) {
-        static constexpr std::array names{L"launchpad.png", L"recycle-bin.png", L"control-center.png", L"system-tray.png"};
+        static constexpr std::array names{L"recycle-bin.png"};
         const auto index = static_cast<std::size_t>(id);
         auto& cached = artwork[index];
         if (!cached.attempted && !artworkDirectory.empty()) {
@@ -619,9 +718,10 @@ struct DockSession::Impl {
     }
     std::shared_ptr<const WidgetBitmap> Icon(const dock::Item& item) {
         switch (item.kind) {
-        case dock::Kind::Launchpad: return DockArtwork(Artwork::Launchpad);
-        case dock::Kind::SystemTray: return DockArtwork(Artwork::ControlCenter);
-        case dock::Kind::NotificationArea: return DockArtwork(Artwork::SystemTray);
+        case dock::Kind::Launchpad:
+        case dock::Kind::SystemTray:
+        case dock::Kind::NotificationArea:
+            return {};
         case dock::Kind::Running:
         case dock::Kind::Window:
             // Explorer locations arrive as canonical shell targets, not shortcuts.
@@ -647,6 +747,14 @@ struct DockSession::Impl {
                 if (!path.empty()) paths.push_back(OrganizerWide(path));
             }
         }
+        // Keep the visible page ahead of background inventory so every page
+        // can load its real icons while the cache remains bounded.
+        if (launchpad.Visible())
+            for (const auto& entry : launchpad.IconEntries()) {
+                if (entry.collection) {
+                    for (const auto& member : entry.previewPaths) paths.push_back(OrganizerWide(member));
+                } else paths.push_back(OrganizerWide(entry.path));
+            }
         if (!lumePath.empty()) paths.push_back(OrganizerWide(lumePath));
         // Keep collection previews warm before the rest of a large launchpad.
         for (const auto& collection : prefs.collections) {
@@ -662,10 +770,13 @@ struct DockSession::Impl {
         unsigned dpi = 96;
         for (std::size_t slot = 0; slot < projected.size(); ++slot)
             dpi = std::max(dpi, GetDpiForWindow(docks[slot]->Handle()));
+        if (launchpad.Visible()) dpi = std::max(dpi, GetDpiForWindow(launchpad.Handle()));
         if (!dpi) dpi = 96;
         // Large enough for a fully magnified icon, so hovering never enlarges a small bitmap.
         iconPixels = std::min(256u, static_cast<unsigned>(std::ceil(DockWindow::IconSize * DockWindow::MaxScale * dpi / 96 * prefs.iconScale / 100)));
-        iconPixels=std::max(iconPixels,std::min(256u,static_cast<unsigned>(std::ceil(52.f*dpi/96*prefs.launchpadIconScale/100))));
+        const float launchpadIconSide=LaunchpadWindow::FullScreenOnly||
+            (LaunchpadWindow::MaximizeAvailable&&prefs.launchpadMaximized)?88.f:52.f;
+        iconPixels=std::max(iconPixels,std::min(256u,static_cast<unsigned>(std::ceil(launchpadIconSide*dpi/96*prefs.launchpadIconScale/100))));
         // Keep the Dock's own icons first when the launchpad pushes the unique
         // path count past the cache bound. The cache validates before mutating,
         // so a rejected update still retains the previous visible icons.
@@ -682,10 +793,18 @@ struct DockSession::Impl {
                 if(!pending->exchange(true)&&!PostMessageW(target,IconsUpdated,0,0))pending->store(false);
             }, iconPixels))
             OutputDebugStringW(L"Lume Dock icon cache update rejected\n");
+        else requestedIconPaths = std::move(unique);
     }
     void ResolveTargets() {
         targets.clear();
-        for (const auto& path : prefs.pinned) targets.push_back(dock_sources::ShortcutTarget(path));
+        pinIds.clear();
+        shortcutCache.Refresh(prefs.pinned);
+        for (const auto& path : prefs.pinned) {
+            std::string id;
+            const auto original = dock_sources::ShortcutTarget(path, &id);
+            targets.push_back(dock_sources::RepairDockTarget(original));
+            pinIds.push_back(std::move(id));
+        }
         collectionTargets.clear();
         if (!prefs.animation) return;
         for (const auto& id : prefs.dockCollections) {
@@ -713,6 +832,7 @@ struct DockSession::Impl {
         if (gameIdle && !force && !summoned) return true;
         bool inventoryChanged = false;
         const auto now = GetTickCount64();
+        if (!force && motionCheckAt && now >= motionCheckAt) PollMotion();
         if (force || now - checkedScreens >= 1000) {
             checkedScreens = now;
             auto inventory = ReadScreens();
@@ -725,13 +845,15 @@ struct DockSession::Impl {
         auto desired = Targets();
         if (desired.empty()) { diag::Log("dock", "restore: no display available"); return false; }
         const bool moved = desired != projected;
+        if (!force && !moved)
+            for (const auto& strip : statusStrips) strip->Refresh();
         auto running = dock_sources::RunningApps();
         // The right side represents open apps independently of pinned shortcuts
         // and collections on the left.
         const bool managerOpen = managerVisible && managerVisible();
         if (managerOpen && options.managerWindow && !lumePath.empty())
             running.push_back({lumePath, "Lume", false, reinterpret_cast<std::uint64_t>(options.managerWindow())});
-        auto next = dock::DockItemsFor(prefs, targets, running, pathKey, lumePath, managerOpen, collectionTargets);
+        auto next = dock::DockItemsFor(prefs, targets, running, pathKey, lumePath, managerOpen, collectionTargets, pinIds);
         for (auto& item : next)
             if (item.kind == dock::Kind::Lume) item.running = managerOpen;
         // Explorer can hide one of the two layered Dock windows while
@@ -739,11 +861,18 @@ struct DockSession::Impl {
         // Dock re-shows and restacks instead of waiting for a process restart.
         if (!force && !moved && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
                 [](const auto& window) { return window->LayersVisible(); })) {
+            for (std::size_t slot = 0; slot < projected.size(); ++slot) docks[slot]->RefreshPreview();
             if (inventoryChanged && notify) notify(State(), false);
             return true;
         }
         items = std::move(next);
         if (moved) {
+            // Temporarily revealing an auto-hidden taskbar can change rcWork
+            // during the request without changing the destination display.
+            if (desired.size() != projected.size() ||
+                !std::equal(desired.begin(), desired.end(), projected.begin(), [](const auto& a, const auto& b) {
+                    return a.device == b.device && a.identity == b.identity && EqualRect(&a.bounds, &b.bounds);
+                })) trayRequests.Cancel();
             EndSummon();
             controlCenter.Close(); collectionPopup.Hide(); launchpad.Hide();
             activeSlot = 0;
@@ -761,7 +890,28 @@ struct DockSession::Impl {
             }
         }
         UpdateIcons();
-        if (prefs.controlCenter) controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
+        SyncLaunchpadDock();
+        if (!prefs.statusIcons || gameIdle) statusStrips.clear();
+        else if (force || moved || statusStrips.size()!=projected.size()) {
+            statusStrips.resize(projected.size());
+            for (std::size_t slot=0; slot<projected.size(); ++slot) {
+                auto& strip=statusStrips[slot];
+                if (!strip) strip=std::make_unique<Strip>();
+                auto work=projected[slot].work;
+                const auto bar=docks[slot]->ScreenBounds();
+                if (prefs.edge==dock::Edge::Top) work.top=std::max(work.top,bar.bottom);
+                if (prefs.edge==dock::Edge::Right) work.right=std::min(work.right,bar.left);
+                if (!strip->Show(instance,work,[this,slot](Strip::Icon icon,RECT anchor,bool right) {
+                    ActivateStatus(slot,icon,anchor,right);
+                })) {
+                    diag::Log("dock","status icons unavailable");
+                    statusStrips.clear();
+                    return false;
+                }
+            }
+        }
+        if (prefs.controlCenter && !controlCenter.IsOpen())
+            controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
         if (inventoryChanged && !applying && notify) notify(State(), false);
         return true;
     }
@@ -816,6 +966,17 @@ struct DockSession::Impl {
         summoned = false;
         if (!WantsEdgeSummon()) ReleaseSummonMouseHook();
         if (wasSummoned) docks[summonedSlot]->RestoreDesktopLayer();
+    }
+    void SyncLaunchpadDock() {
+        if (!launchpadSlot) return;
+        const auto slot = *launchpadSlot;
+        // Keep the originating Dock under launchpad control through the fade.
+        // A drag can change activeSlot without moving the launchpad.
+        const bool open = launchpad.Visible();
+        const bool coversScreen = launchpad.CoversScreen();
+        if (!open && !coversScreen) launchpadSlot.reset();
+        if (slot < projected.size() && ready && !stopped && prefs.enabled)
+            docks[slot]->SetLaunchpadCover(coversScreen, coversScreen && !open);
     }
     void RaiseDock(std::size_t slot, bool allowFullscreen) {
         if (slot >= projected.size() || !docks[slot]->SummonTemporarily(allowFullscreen)) return;
@@ -930,12 +1091,15 @@ struct DockSession::Impl {
         if (keepIcons) icons.Suspend();
         else icons.Stop();
         launchpadDesktop.clear();
+        launchpadDesktopStamps.clear();
+        requestedIconPaths.clear();
         iconNotificationPending=std::make_shared<std::atomic_bool>(false);
         if (helper) { DestroyWindow(helper); helper = nullptr; }
         if (current == this) current = nullptr;
     }
-    static void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
+    static void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD time) {
         if (!current || current->gameIdle || !current->helper || object != OBJID_WINDOW || child != CHILDID_SELF || !window) return;
+        if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY) current->trayRequests.Hidden(window, time);
         if (GetAncestor(window, GA_PARENT) != GetDesktopWindow()) return;
         const bool minimize = event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND;
         SetTimer(current->helper, SettleTimer, minimize ? 40 : 250, nullptr);
@@ -971,7 +1135,7 @@ struct DockSession::Impl {
         if (self && message == WM_TIMER && w == EdgeSummonTimer) { self->BeginEdgeSummon(true); return 0; }
         if (self && message == SummonedDockDismissed) { self->EndSummon(); return 0; }
         if (self && message == DockShellMenuResultMessage) {
-            if (l >= 0 && l <= static_cast<LPARAM>(DockShellMenuAction::Reveal))
+            if (l >= 0 && l <= static_cast<LPARAM>(DockShellMenuAction::Last))
                 self->FinishDockShellMenu(w, static_cast<DockShellMenuAction>(l));
             return 0;
         }
@@ -1007,6 +1171,7 @@ struct DockSession::Impl {
     }
     bool Runtime(const dock::Preferences& value, bool restoring = false) {
         FinishMotionStart();
+        if (!value.enabled || !value.animation || gameIdle) motionCheckAt = 0;
         if (!value.enabled) {
             ready = false;
             launchpad.Stop();
@@ -1029,17 +1194,30 @@ struct DockSession::Impl {
                 diag::Log("dock", "launchpad appearance failed");
                 return false;
             }
-            launchpad.SetMaximized(value.launchpadMaximized);
+            if (!launchpad.SetMaximized(value.launchpadMaximized)) return false;
         } else {
             launchpad.Stop();
         }
+        SyncLaunchpadDock();
         if (!ActiveDock().Visible()) return false;
-        if (restoring && value.animation && !gameIdle) {
+        // An unavailable optional animation host must not prevent a visible
+        // Dock from opening or saving changes. Reuse the sign-in retry path.
+        if (value.animation && !gameIdle &&
+            (restoring || (options.deferAnimationStartup && !animation.Snapshot().running))) {
+            // A change to the bar's appearance should not bypass a busy
+            // owner's backoff. The next attempt reads the latest settings.
+            if (!restoring && motionAttempts && motionCheckAt > GetTickCount64()) return true;
             motionAttempts = 0;
             BeginMotionStart();
             return true;
         }
-        return animation.Configure(MotionSettings(value));
+        const auto motion = MotionSettings(value);
+        const bool configured = animation.Configure(motion);
+        if (configured && motion.enabled) {
+            motionAttempts = 0;
+            motionCheckAt = GetTickCount64() + MotionHealthMs;
+        }
+        return configured;
     }
     minimize_animation::Preferences MotionSettings(const dock::Preferences& value) const {
         minimize_animation::Preferences motion;
@@ -1057,6 +1235,7 @@ struct DockSession::Impl {
     // Only the worker touches animation until its future has been collected.
     void BeginMotionStart() {
         if (!Running() || !prefs.animation || gameIdle || stopped || !helper || motionStart.valid()) return;
+        motionCheckAt = 0;
         ++motionAttempts;
         try {
             motionStart = std::async(std::launch::async, [this, motion = MotionSettings(prefs)] {
@@ -1064,9 +1243,10 @@ struct DockSession::Impl {
             });
         } catch (...) {
             diag::Log("dock", "animation worker unavailable");
+            motionCheckAt = GetTickCount64() + MotionBackoffMs;
             return;
         }
-        SetTimer(helper, MotionTimer, 150, nullptr);
+        if (!SetTimer(helper, MotionTimer, 150, nullptr)) motionCheckAt = GetTickCount64() + 150;
     }
     bool FinishMotionStart() {
         if (helper) KillTimer(helper, MotionTimer);
@@ -1075,29 +1255,49 @@ struct DockSession::Impl {
         catch (...) { diag::Log("dock", "animation startup exception"); return false; }
     }
     void PollMotion() {
-        if (applying || stopped || !helper) return;
+        if (applying || stopped || !helper || gameIdle || !prefs.animation || !Running()) return;
         if (!motionStart.valid()) {
             KillTimer(helper, MotionTimer);
+            const auto now = GetTickCount64();
+            if (!motionCheckAt || now < motionCheckAt) return;
+            // Reuse the normal Dock refresh after sign-in. Only the runtime
+            // can decide whether the previous owner has released both hosts.
+            if (animation.Snapshot().running) {
+                motionCheckAt = now + MotionHealthMs;
+                return;
+            }
             BeginMotionStart();
             return;
         }
         if (motionStart.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
-        if (FinishMotionStart()) return;
+        if (FinishMotionStart()) {
+            motionAttempts = 0;
+            motionCheckAt = GetTickCount64() + MotionHealthMs;
+            return;
+        }
         const auto state = animation.Snapshot();
         diag::Log("dock", std::string("animation unavailable: ") + MinimizeAnimationErrorName(state.error) +
                   " win32=" + std::to_string(state.systemError) + " attempt=" + std::to_string(motionAttempts));
-        if (motionAttempts < 3 && state.error != MinimizeAnimationError::UnsupportedArchitecture &&
-            state.error != MinimizeAnimationError::MissingHost && state.error != MinimizeAnimationError::InvalidSettings)
-            SetTimer(helper, MotionTimer, motionAttempts == 1 ? 3000 : 10000, nullptr);
+        motionCheckAt = 0;
+        if (state.error == MinimizeAnimationError::UnsupportedArchitecture ||
+            state.error == MinimizeAnimationError::MissingHost || state.error == MinimizeAnimationError::InvalidSettings)
+            return;
+        const UINT delay = motionAttempts == 1 ? 3000 : 10000;
+        motionCheckAt = GetTickCount64() + (motionAttempts <= 3 ? delay : MotionBackoffMs);
+        if (motionAttempts < 3) SetTimer(helper, MotionTimer, delay, nullptr);
     }
     void SetGameIdle(bool idle) {
         if (gameIdle==idle) return;
         gameIdle=idle;
+        if (idle) trayRequests.Cancel();
         if (!idle && !ready && prefs.enabled && !stopped && restoreAttempts && !restoreTimer) ScheduleRestore();
         if (!helper || !ready || stopped) return;
         FinishMotionStart();
+        motionCheckAt = 0;
         for (std::size_t i=0;i<projected.size();++i) docks[i]->RefreshDesktopLayer();
         if (idle) {
+            statusStrips.clear();
+            controlCenter.Close();
             if (prefs.summonMode == dock::SummonMode::Edge) EndSummon();
             KillTimer(helper,PollTimer);
             KillTimer(helper,SettleTimer);
@@ -1159,11 +1359,13 @@ struct DockSession::Impl {
         applying = false;
         return ok;
     }
-    bool Apply(dock::Preferences next) {
+    bool Apply(dock::Preferences next, const std::function<bool()>& afterSave = {}) {
         if (stopped || applying || !dock::Valid(next, pathKey)) return false;
         applying = true;
         const auto previous = prefs;
-        if (next.edge != prefs.edge) {
+        if (next.edge != prefs.edge || next.statusIcons != prefs.statusIcons ||
+            next.showNotificationArea != prefs.showNotificationArea) trayRequests.Cancel();
+        if (next.edge != prefs.edge || next.statusIcons != prefs.statusIcons || next.controlCenter != prefs.controlCenter) {
             collectionPopup.Hide();
             launchpad.Hide();
             controlCenter.Close();
@@ -1171,14 +1373,17 @@ struct DockSession::Impl {
         prefs = next;
         ResolveTargets();
         const bool ok = Runtime(next);
-        if (!ok || !Save(prefs)) {
+        const bool saved = ok && Save(prefs);
+        const bool synchronized = saved && (!afterSave || afterSave());
+        if (!synchronized) {
             prefs = previous;
+            const bool restored = !saved || Save(previous);
             ResolveTargets();
             const bool rollback = Runtime(previous, true);
             if (rollback) CancelRestore();
             else if (previous.enabled) ScheduleRestore();
             UpdateSummonTriggers(true);
-            error = rollback ? (ok ? "save" : "runtime") : "rollback";
+            error = rollback && restored ? (ok ? "save" : "runtime") : "rollback";
             applying = false;
             return false;
         }
@@ -1196,28 +1401,89 @@ struct DockSession::Impl {
     }
     void Changed(bool saved) { if (notify) notify(State(saved, saved), !saved); }
     void Update(dock::Preferences next) { const bool saved = Apply(std::move(next)); Changed(saved); }
+    bool AddPath(const std::string& path, bool toLaunchpad) {
+        if(stopped||applying)return false;
+        auto next=prefs;
+        const auto change=toLaunchpad?dock::Add(next,{path},pathKey):dock::Pin(next,path,pathKey);
+        if(change==dock::Change::Unchanged)return true;
+        if(change!=dock::Change::Changed){
+            error=change==dock::Change::Limit?"limit":"invalid";Changed(false);return false;
+        }
+        const bool saved=Apply(std::move(next));
+        Changed(saved);
+        return saved;
+    }
+    bool RemapItemPaths(const std::string& from, const std::string& to, bool moveFile = false) {
+        if (stopped || applying) return false;
+        auto next = prefs;
+        const auto change = dock::RenameItemPaths(next, from, to, pathKey);
+        if (change != dock::Change::Changed && change != dock::Change::Unchanged) { error = "invalid"; return false; }
+        if (change == dock::Change::Unchanged && !moveFile) return true;
+        const auto original = OrganizerWide(from), target = OrganizerWide(to);
+        if (moveFile && !RenameFileNoReplace(original, target)) { error = "target"; return false; }
+        const bool saved = Apply(std::move(next), [&] { return !moveFile || !itemRenamed || itemRenamed(from, to); });
+        if (!saved && moveFile && !RenameFileNoReplace(target, original)) error = "rollback";
+        // A rollback must refresh after the file has regained its original name.
+        ResolveTargets();
+        Refresh(true);
+        Changed(saved);
+        return saved;
+    }
     bool ToggleLaunchpad() {
-        if (!prefs.launchpadEnabled || !ActiveDock().Visible()) return false;
-        collectionPopup.Hide();
         if (launchpad.Visible()) { launchpad.Hide(); return true; }
-        if (launchpad.Show(ActiveDock().ScreenBounds(), prefs.frosted, prefs.edge, prefs.transparent, prefs.acrylic)) return true;
+        return OpenLaunchpad(nullptr);
+    }
+    bool OpenLaunchpad(HMONITOR monitor) {
+        if (!prefs.launchpadEnabled || !Running() || stopped) return false;
+        std::optional<std::size_t> slot = activeSlot;
+        RECT anchor = ActiveDock().ScreenBounds();
+        if (monitor) {
+            MONITORINFO info{sizeof(info)};
+            if (!GetMonitorInfoW(monitor, &info)) return false;
+            anchor = info.rcMonitor;
+            // A menu bar may be present on more displays than the Dock.
+            // A launchpad on such a display must not hide another screen's Dock.
+            slot.reset();
+            for (std::size_t i = 0; i < projected.size(); ++i) {
+                if (MonitorFromRect(&projected[i].bounds, MONITOR_DEFAULTTONULL) != monitor) continue;
+                slot = i;
+                break;
+            }
+        }
+        collectionPopup.Hide();
+        if (launchpad.Visible()) {
+            if (!monitor || MonitorFromWindow(launchpad.Handle(), MONITOR_DEFAULTTONULL) == monitor) return true;
+            launchpad.Hide();
+        }
+        // Never resume the previous display's timeline, DPI or backing surface
+        // on a different monitor. Release its coverage before assigning a slot.
+        if (launchpad.CoversScreen() && MonitorFromWindow(launchpad.Handle(), MONITOR_DEFAULTTONULL) !=
+            MonitorFromRect(&anchor, MONITOR_DEFAULTTOPRIMARY)) launchpad.Stop();
+        // Reopening on another display can interrupt the previous close.
+        if (launchpadSlot && launchpadSlot != slot && *launchpadSlot < projected.size())
+            docks[*launchpadSlot]->SetLaunchpadCover(false);
+        if (slot) activeSlot = *slot;
+        launchpadSlot = slot;
+        if (launchpad.Show(anchor, prefs.frosted, prefs.edge, prefs.transparent, prefs.acrylic)) return true;
+        SyncLaunchpadDock();
         error = "launchpad"; Changed(false);
         return false;
     }
-    void OpenWindowsStart(bool quickLinks) {
+    void OpenWindowsStart(bool quickLinks) { OpenWindowsShortcut(quickLinks ? 'X' : 0); }
+    void OpenWindowsShortcut(WORD key) {
         launchpad.Hide();
         controlCenter.Close();
         EndSummon();
         if (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0 ||
             GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_MENU) < 0 ||
-            GetAsyncKeyState(VK_SHIFT) < 0 || (quickLinks && GetAsyncKeyState('X') < 0)) return;
-        // Explorer owns both Start (Win) and the Start button context menu (Win+X).
+            GetAsyncKeyState(VK_SHIFT) < 0 || (key && GetAsyncKeyState(key) < 0)) return;
+        // Use Explorer's own Start, search and notification surfaces.
         INPUT input[4]{};
-        const UINT count = quickLinks ? 4u : 2u;
+        const UINT count = key ? 4u : 2u;
         for (UINT i = 0; i < count; ++i) {
             const bool win = i == 0 || i == count - 1;
             input[i].type = INPUT_KEYBOARD;
-            input[i].ki.wVk = win ? VK_LWIN : 'X';
+            input[i].ki.wVk = win ? VK_LWIN : key;
             input[i].ki.dwFlags = (win ? KEYEVENTF_EXTENDEDKEY : 0) | (i >= count / 2 ? KEYEVENTF_KEYUP : 0);
         }
         const auto send = [&](UINT n, INPUT* keys) {
@@ -1226,9 +1492,53 @@ struct DockSession::Impl {
         const UINT sent = send(count, input);
         if (sent && sent < count) {
             // A short write must only release keys that this request pressed.
-            const UINT releases = quickLinks && sent == 2 ? 2u : 1u;
+            const UINT releases = key && sent == 2 ? 2u : 1u;
             send(releases, input + count - releases);
         }
+    }
+    void ActivateStatus(std::size_t slot,Strip::Icon icon,RECT anchor,bool right) {
+        if (!ready || stopped || slot>=statusStrips.size() || slot>=projected.size()) return;
+        using Icon=Strip::Icon;
+        using Page=ControlCenterWindow::Page;
+        const HWND owner=docks[slot]->Handle();
+        if (icon != Icon::Tray) trayRequests.Cancel();
+        collectionPopup.Hide();
+        launchpad.Hide();
+        const auto settings=[&](const wchar_t* uri) {
+            controlCenter.Close();
+            if (!options.verification && reinterpret_cast<INT_PTR>(
+                ShellExecuteW(owner,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                ShellExecuteW(owner,L"open",L"ms-settings:",nullptr,nullptr,SW_SHOWNORMAL);
+        };
+        Page page=Page::Home;
+        switch (icon) {
+        case Icon::Center: break;
+        case Icon::Focus: page=Page::Focus; break;
+        case Icon::Wifi:
+            if (right) return settings(L"ms-settings:network-status");
+            page=Page::Wifi; break;
+        case Icon::Bluetooth:
+            if (right) return settings(L"ms-settings:bluetooth");
+            page=Page::Bluetooth; break;
+        case Icon::Sound: page=Page::Sound; break;
+        case Icon::Battery:
+            if (right) return settings(L"ms-settings:powersleep");
+            page=Page::Battery; break;
+        case Icon::Tray:
+            controlCenter.Close();
+            return OpenTrayAt(owner, true, anchor,
+                {(anchor.left+anchor.right)/2,anchor.bottom+MulDiv(6,GetDpiForWindow(owner),96)},
+                control_center::TrayPlacement::Below);
+        case Icon::Input:
+            controlCenter.Close();
+            return Strip::InputMenu(owner,anchor);
+        case Icon::Search: case Icon::Clock:
+            controlCenter.Close();
+            if (icon==Icon::Clock && right) return Strip::ClockMenu(owner,anchor);
+            if (!options.verification || options.sendStartInput) OpenWindowsShortcut(icon==Icon::Search?'S':'N');
+            return;
+        }
+        controlCenter.Toggle(instance,owner,anchor,ControlCenterLook(),dock::Edge::Top,page);
     }
     void OpenNotificationArea(std::size_t index) {
         launchpad.Hide();
@@ -1246,26 +1556,19 @@ struct DockSession::Impl {
         case dock::Edge::Left: anchor.x = bounds.right + gap; placement = Placement::Right; break;
         case dock::Edge::Right: anchor.x = bounds.left - gap; placement = Placement::Left; break;
         }
+        OpenTrayAt(ActiveDock().Handle(), false, icon, anchor, placement);
+    }
+    void OpenTrayAt(HWND owner, bool strip, RECT icon, POINT anchor, control_center::TrayPlacement placement) {
         if (options.verification) {
             if (options.openNotificationAreaForTest) options.openNotificationAreaForTest(anchor);
             return;
         }
-        if (openingNotificationArea.exchange(true)) return;
-        try {
-            // Explorer may take time to create the overflow. Keep the Dock's UI thread free.
-            std::thread([anchor, placement] {
-                try { control_center::OpenTrayOverflow(anchor, placement); }
-                catch (...) { diag::Log("dock-notification-area", "Explorer request failed"); }
-                openingNotificationArea = false;
-            }).detach();
-        } catch (...) {
-            openingNotificationArea = false;
-            diag::Log("dock-notification-area", "Unable to start Explorer request");
-        }
+        trayRequests.Toggle(owner, strip, icon, anchor, placement, options.beforeNotificationArea);
     }
-    void Activate(std::size_t index) {
+    void Activate(std::size_t index, dock_sources::Activation click) {
         if (index >= items.size()) return;
         const auto item = items[index];
+        if (item.kind != dock::Kind::NotificationArea) trayRequests.Cancel();
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
@@ -1288,12 +1591,19 @@ struct DockSession::Impl {
             return;
         case dock::Kind::Pinned: {
             launchpad.Hide();
+            const auto resolved = item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
+            const auto launch = dock_sources::RepairDockTarget(item.path);
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
-                item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
+                launch != item.path ? launch : resolved;
             ActiveDock().RecordAppClick(index, target);
-            if (!dock_sources::ActivateProgram(target,prefs.animation)) {
-                if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
-                else OpenDesktopApplication(OrganizerWide(item.path));
+            if (dock_sources::ActivateProgram(target, prefs.animation, click, item.appId)) {
+                // Only persist a repaired executable after seeing its actual window.
+                if (launch != item.path && pathKey(launch) == pathKey(target)) RemapItemPaths(item.path, launch);
+            } else if (dock_sources::IsWindowsSettings(target)) {
+                OpenOrganizerTarget(L"ms-settings:");
+            } else {
+                const auto dispatch = shortcutCache.LaunchPath(launch);
+                if (!dispatch.empty()) OpenDesktopApplication(OrganizerWide(dispatch));
             }
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
@@ -1304,13 +1614,13 @@ struct DockSession::Impl {
             // A running entry only switches windows. A stale entry or a focus
             // refusal must never start another instance.
             if (IsLumePath(item.path)) { if (openManager) openManager(); }
-            else dock_sources::ActivateProgram(item.path,prefs.animation);
+            else dock_sources::ActivateProgram(item.path, prefs.animation, click, item.appId, dock_sources::MatchScope::Running);
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Window:
             launchpad.Hide();
             ActiveDock().RecordAppClick(index, item.path);
-            dock_sources::ActivateWindow(item.window,prefs.animation);
+            dock_sources::ActivateWindow(item.window, prefs.animation, click);
             SetTimer(helper, SettleTimer, 40, nullptr);
             return;
         case dock::Kind::Separator: return;
@@ -1325,7 +1635,7 @@ struct DockSession::Impl {
         else if (item.kind == dock::Kind::Pinned && !item.path.empty() &&
                  dock::Unpin(next, item.path, pathKey) == dock::Change::Changed) Update(next);
         else if (item.kind == dock::Kind::Running && !item.path.empty() && !IsLumePath(item.path))
-            dock_sources::CloseProgram(item.path);
+            dock_sources::CloseProgram(item.path, item.appId);
     }
     // Answered on every drag movement, so the shortcut lookup is cached per path.
     bool RecycleBinItem(const std::string& path) {
@@ -1438,6 +1748,8 @@ struct DockSession::Impl {
         using K = dock::Kind;
         using A = MenuAction;
         DockShellMenuOptions menu;
+        menu.english = dock_ui::English();
+        menu.traditional = dock_ui::Language() == "zh-TW";
         const auto add = [&](A action) { menu.actions |= DockShellMenuBit(action); };
         if (item.kind == K::Collection) {
             add(A::Open); add(A::RenameCollection); add(A::DeleteCollection);
@@ -1449,6 +1761,10 @@ struct DockSession::Impl {
         add(A::Settings); add(A::NewCollection); add(A::CloseDock);
         if (!prefs.showStartMenu) add(A::AddStartMenu);
         if (!shellItem) add(A::Open);
+        const auto renamePath = ContextPath(item);
+        if (!renamePath.empty() && organizer::NormalizeLocalPath(OrganizerUtf8(renamePath)) &&
+            GetFileAttributesW(renamePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+            add(A::RenameItem);
         const bool pinned = item.kind == K::Pinned || item.kind == K::Lume;
         if (pinned) add(A::Unpin);
         else if (item.kind == K::Running && !item.path.empty()) {
@@ -1458,6 +1774,7 @@ struct DockSession::Impl {
         return menu;
     }
     bool UseMenuOwner(HWND owner) {
+        if (owner && owner == launchpad.Handle()) return launchpad.Visible();
         const auto found = std::find_if(docks.begin(), docks.begin() + projected.size(), [&](const auto& dock) {
             return dock->Handle() == owner && dock->Visible();
         });
@@ -1469,10 +1786,38 @@ struct DockSession::Impl {
         using A = MenuAction;
         if (stopped || !ready || !(menu.options.actions & DockShellMenuBit(action)) || !UseMenuOwner(menu.owner)) return;
         const auto& item = menu.item;
+        if (menu.FromLaunchpad() && action != A::RenameItem) {
+            if (action == A::Open) {
+                launchpad.Hide();
+                OpenOrganizerTarget(OrganizerWide(item.path));
+                return;
+            }
+            const UINT command = action == A::Pin ? Pin : action == A::Unpin ? Unpin :
+                action == A::RemoveFromLaunchpad ? RemoveAdded :
+                action == A::RemoveFromCollection ? RemoveFromCollectionCommand : Reveal;
+            ApplyEntryMenu(command, item.path, menu.collection);
+            return;
+        }
         if (action == A::Open) {
             const auto key = dock::MotionKey(item);
             const auto found = std::find_if(items.begin(), items.end(), [&](const auto& entry) { return dock::MotionKey(entry) == key; });
-            if (found != items.end()) Activate(static_cast<std::size_t>(found - items.begin()));
+            if (found != items.end())
+                Activate(static_cast<std::size_t>(found - items.begin()), {nullptr, GetForegroundWindow()});
+            return;
+        }
+        if (action == A::RenameItem) {
+            const auto source = ContextPath(item);
+            if (source.empty() || !organizer::NormalizeLocalPath(OrganizerUtf8(source))) return;
+            ItemRenameDialog::Show(menu.owner, source, dock_ui::English(), [this, source](const std::wstring& edited) {
+                if (stopped || !ready) return false;
+                const auto attributes = GetFileAttributesW(source.c_str());
+                const bool shortcut = attributes != INVALID_FILE_ATTRIBUTES &&
+                    !(attributes & FILE_ATTRIBUTE_DIRECTORY) && LnkPath(std::filesystem::path(source));
+                const auto target = ItemRenameTarget(source, edited, shortcut);
+                if (!target) { error = "invalid"; return false; }
+                return *target == source || RemapItemPaths(OrganizerUtf8(source), OrganizerUtf8(*target), true);
+            }, dock_ui::Language() == "zh-TW");
+            if (menu.FromLaunchpad()) launchpad.Refresh();
             return;
         }
         if (item.kind == dock::Kind::Collection && dock::IsCollectionKey(item.path)) {
@@ -1502,7 +1847,7 @@ struct DockSession::Impl {
         case A::Reveal: RevealPath(item.path); return;
         default: return;
         }
-        ApplyDockMenuCommand(command, item);
+        ApplyDockMenuCommand(command, item, menu.point);
     }
     void LocalIconMenu(PendingMenu menu) {
         if (stopped || !ready || !UseMenuOwner(menu.owner)) return;
@@ -1510,13 +1855,20 @@ struct DockSession::Impl {
         if (!root) return;
         constexpr UINT base = 0x8100;
         UINT command = 0;
+        const bool rename = (menu.options.actions & DockShellMenuBit(MenuAction::RenameItem)) != 0;
+        if (rename) AppendMenuW(root, MF_STRING, base + static_cast<UINT>(MenuAction::RenameItem),
+                              dock_ui::Text(L"重命名\tF2", L"重新命名\tF2", L"Rename\tF2"));
         if (AppendDockShellMenu(root, menu.options, base)) {
             SetForegroundWindow(menu.owner);
+            renameMenuKey = false;
+            const auto filter = rename ? SetWindowsHookExW(WH_MSGFILTER, RenameMenuFilter, nullptr, GetCurrentThreadId()) : nullptr;
             command = TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu.point.x, menu.point.y, menu.owner, nullptr);
+            if (filter) UnhookWindowsHookEx(filter);
+            if (renameMenuKey && rename) command = base + static_cast<UINT>(MenuAction::RenameItem);
             if (IsWindow(menu.owner)) PostMessageW(menu.owner, WM_NULL, 0, 0);
         }
         DestroyMenu(root);
-        if (command >= base && command <= base + static_cast<UINT>(MenuAction::Reveal))
+        if (command >= base && command <= base + static_cast<UINT>(MenuAction::Last))
             ExecuteIconMenu(menu, static_cast<MenuAction>(command - base));
     }
     void FinishDockShellMenu(UINT_PTR token, MenuAction action) {
@@ -1530,8 +1882,23 @@ struct DockSession::Impl {
             ExecuteIconMenu(menu, action);
         }
     }
+    void SubmitIconMenu(HWND owner, POINT point, const std::wstring& path, const dock::Item& item,
+                        DockShellMenuOptions commands, const std::string& collection = {}) {
+        if (++nextMenuToken == 0) ++nextMenuToken;
+        PendingMenu menu{nextMenuToken, owner, point, item, commands, collection};
+        if (!path.empty() && helper) {
+            pendingMenu = menu;
+            const auto submit = options.shellContextMenu ? options.shellContextMenu : ShowDockShellContextMenu;
+            if (submit(owner, point, path, menu.options, helper, menu.token)) return;
+            FinishDockShellMenu(menu.token, MenuAction::Unavailable);
+        } else {
+            LocalIconMenu(std::move(menu));
+        }
+    }
     void DockMenu(std::size_t index, POINT point) {
+        trayRequests.Cancel();
         if (stopped || !ready) return;
+        const DockMenuAnchorScope anchor(ActiveDock().Handle(), ActiveDock().ScreenBounds(), prefs.edge);
         // The modal menu pumps timers/settings updates, which may replace items.
         // Keep the clicked item's value alive until its command is handled.
         const auto item = index < items.size() ? std::optional<dock::Item>{items[index]} : std::nullopt;
@@ -1548,22 +1915,13 @@ struct DockSession::Impl {
                 return LumeWidgetMenu::ShowDock(ActiveDock().Handle(), point, prefs.frosted, prefs.transparent,
                                                 prefs.showStartMenu, true, prefs.acrylic);
             });
-            ApplyDockMenuCommand(command, std::nullopt);
+            ApplyDockMenuCommand(command, std::nullopt, point);
             return;
         }
         if (!options.verification || options.shellContextMenu) {
             const auto owner = ActiveDock().Handle();
             const auto path = ContextPath(*item);
-            if (++nextMenuToken == 0) ++nextMenuToken;
-            PendingMenu menu{nextMenuToken, owner, point, *item, IconMenuOptions(*item, !path.empty())};
-            if (!path.empty() && helper) {
-                pendingMenu = menu;
-                const auto submit = options.shellContextMenu ? options.shellContextMenu : ShowDockShellContextMenu;
-                if (submit(owner, point, path, menu.options, helper, menu.token)) return;
-                FinishDockShellMenu(menu.token, MenuAction::Unavailable);
-            } else {
-                LocalIconMenu(std::move(menu));
-            }
+            SubmitIconMenu(owner, point, path, *item, IconMenuOptions(*item, !path.empty()));
             return;
         }
         if (item->kind == dock::Kind::Collection) { CollectionMenu(item->path.substr(11), ActiveDock().Handle(), point); return; }
@@ -1574,10 +1932,18 @@ struct DockSession::Impl {
                                                 item->kind == dock::Kind::Running && !IsLumePath(item->path),
                                                 prefs.showStartMenu, true, prefs.acrylic);
         });
-        ApplyDockMenuCommand(command, item);
+        ApplyDockMenuCommand(command, item, point);
     }
-    void ApplyDockMenuCommand(UINT command, const std::optional<dock::Item>& item) {
+    void ApplyDockMenuCommand(UINT command, const std::optional<dock::Item>& item, POINT point) {
         if (stopped || !ready) return;
+        const DockMenuAnchorScope anchor(ActiveDock().Handle(), ActiveDock().ScreenBounds(), prefs.edge);
+        if (command == LumeWidgetMenu::DockAppearanceCommand || command == LumeWidgetMenu::DockAnimationCommand) {
+            const auto section = command == LumeWidgetMenu::DockAppearanceCommand ?
+                DockSettingsSection::Appearance : DockSettingsSection::Animation;
+            if (options.openSectionSettings) options.openSectionSettings(section, ActiveDock().Handle(), point);
+            else if (openSettings) openSettings();
+            return;
+        }
         if (RequestMenuMaterial(command)) return;
         auto next = prefs;
         switch (command) {
@@ -1602,7 +1968,8 @@ struct DockSession::Impl {
             }
             break;
         case CloseWindow:
-            if (item && item->kind == dock::Kind::Running && !IsLumePath(item->path)) dock_sources::CloseProgram(item->path);
+            if (item && item->kind == dock::Kind::Running && !IsLumePath(item->path))
+                dock_sources::CloseProgram(item->path, item->appId);
             SetTimer(helper, SettleTimer, 600, nullptr);
             break;
         case Liquid: next.acrylic = false; next.frosted = false; next.transparent = false; Update(next); break;
@@ -1615,6 +1982,7 @@ struct DockSession::Impl {
         }
     }
     void EntryMenu(const dock::Entry& entry, POINT point) {
+        if (stopped || !ready || !launchpad.Visible() || (pendingMenu && pendingMenu->FromLaunchpad())) return;
         if (entry.collection) {
             const UINT command = Menu([&] { return LumeWidgetMenu::ShowLaunchpadCollection(launchpad.Handle(), point, true, OnDock(entry.collectionId)); });
             if (command == 44) { auto next = prefs; if (dock::PinCollection(next, entry.collectionId, pathKey) == dock::Change::Changed) Update(next); }
@@ -1631,21 +1999,47 @@ struct DockSession::Impl {
             return;
         }
         const bool pinned = dock::IsPinned(prefs, entry.path, pathKey);
-        const bool inCollection = !collectionId.empty();
+        const auto group = collectionId;
+        const bool inCollection = !group.empty();
+        if (!options.verification || options.shellContextMenu) {
+            // Resolve real shortcuts and managed namespace links exactly as
+            // the Dock does, but offer only actions belonging to this grid.
+            const dock::Item item{dock::Kind::Pinned, entry.path, entry.name};
+            const auto path = ContextPath(item);
+            if (!path.empty()) {
+                using A = MenuAction;
+                DockShellMenuOptions commands;
+                commands.english = dock_ui::English();
+                commands.traditional = dock_ui::Language() == "zh-TW";
+                commands.actions = DockShellMenuBit(pinned ? A::Unpin : A::Pin) | DockShellMenuBit(A::RemoveFromLaunchpad);
+                if (inCollection) commands.actions |= DockShellMenuBit(A::RemoveFromCollection);
+                if (!IsManagedShellLocationShortcut(entry.path)) {
+                    commands.actions |= DockShellMenuBit(A::Reveal);
+                    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+                        commands.actions |= DockShellMenuBit(A::RenameItem);
+                }
+                SubmitIconMenu(launchpad.Handle(), point, path, item, commands, group);
+                return;
+            }
+        }
         const UINT command = Menu([&] {
             // Every launchpad item can be removed: added items leave the list,
             // desktop items are hidden from the launchpad (the file stays).
             return LumeWidgetMenu::ShowDockItem(launchpad.Handle(), point, pinned, true, inCollection,
                 false, false, false, false, true, false, false, !IsManagedShellLocationShortcut(entry.path));
         });
+        ApplyEntryMenu(command, entry.path, group);
+    }
+    void ApplyEntryMenu(UINT command, const std::string& path, const std::string& group) {
+        if (stopped || !ready || !launchpad.Visible()) return;
         auto next = prefs;
-        const auto change = command == Pin ? dock::Pin(next, entry.path, pathKey)
-                          : command == Unpin ? dock::Unpin(next, entry.path, pathKey)
-                          : command == RemoveAdded ? dock::RemoveFromLaunchpad(next, entry.path, dock_sources::DesktopPaths(), pathKey)
+        const auto change = command == Pin ? dock::Pin(next, path, pathKey)
+                          : command == Unpin ? dock::Unpin(next, path, pathKey)
+                          : command == RemoveAdded ? dock::RemoveFromLaunchpad(next, path, dock_sources::DesktopPaths(), pathKey)
                           : command == RemoveFromCollectionCommand
-                              ? dock::RemoveFromCollection(next, collectionId, entry.path, pathKey)
+                              ? dock::RemoveFromCollection(next, group, path, pathKey)
                           : dock::Change::Unchanged;
-        if (command == Reveal) { launchpad.Hide(); RevealPath(entry.path); return; }
+        if (command == Reveal) { launchpad.Hide(); RevealPath(path); return; }
         if (change == dock::Change::Limit) { error = "limit"; Changed(false); return; }
         if (change != dock::Change::Changed) return;
         Update(next);
@@ -1670,7 +2064,8 @@ struct DockSession::Impl {
         static unsigned sequence = 0;
         const std::string id = "c" + std::to_string(GetTickCount64()) + "_" + std::to_string(++sequence);
         auto next = prefs;
-        const auto change = dock::CreateCollection(next, id, "新建收纳");
+        const auto change = dock::CreateCollection(next, id,
+            OrganizerUtf8(dock_ui::Text(L"新建收纳", L"新增收納", L"New collection")));
         if (change != dock::Change::Changed) { error = "limit"; Changed(false); return; }
         // A new collection is the user's current organizing target; put it at
         // the front instead of sorting its title after every existing item.
@@ -1798,7 +2193,9 @@ struct DockSession::Impl {
         if (items[index].kind == dock::Kind::Running) {
             const auto program = pathKey(path);
             const auto existing = std::find_if(items.begin(), items.end(), [&](const auto& item) {
-                return item.kind == dock::Kind::Pinned && (pathKey(item.path) == program ||
+                if (item.kind != dock::Kind::Pinned) return false;
+                if (!item.appId.empty()) return item.appId == items[index].appId;
+                return (pathKey(item.path) == program ||
                     (!item.target.empty() && pathKey(item.target) == program) ||
                     (!item.runningProgram.empty() && pathKey(item.runningProgram) == program));
             });
@@ -1840,10 +2237,10 @@ struct DockSession::Impl {
         if (dock::Arrange(next, std::move(order), pathKey) == dock::Change::Changed) Update(next);
     }
     void AddMenu(POINT point) {
-        UINT command = Menu([&] { return LumeWidgetMenu::ShowLaunchpadAdd(launchpad.Handle(), point); });
+        UINT command = LumeWidgetMenu::ShowLaunchpadAdd(launchpad.Handle(), point);
         if (command == NewCollectionCommand) { CreateNewCollection(); return; }
         if (command != AddFiles) return;
-        command = Menu([&] { return LumeWidgetMenu::ShowLaunchpadAddKind(launchpad.Handle(), point); });
+        command = LumeWidgetMenu::ShowLaunchpadAddKind(launchpad.Handle(), point);
         if (command != AddFiles && command != AddFolders) return;
         const auto paths = Choose(launchpad.Handle(), command == AddFolders);
         if (paths.empty()) return;
@@ -1988,6 +2385,7 @@ struct DockSession::Impl {
     void Shutdown() {
         if (stopped) return;
         stopped = true;
+        trayRequests.Cancel();
         CancelRestore();
         FinishMotionStart();
         animation.Stop();
@@ -2005,14 +2403,42 @@ DockSession::DockSession(HINSTANCE instance, DockSessionOptions options, Notify 
                                    std::move(openSettings), std::move(managerVisible), files)) {}
 DockSession::~DockSession() = default;
 bool DockSession::Restore() { return impl_->Restore(); }
+bool DockSession::Apply(const dock::Preferences& preferences) { return impl_->Apply(preferences); }
+bool DockSession::ResetAppearance() {
+    auto next = impl_->prefs;
+    impl_->ResetLook(next);
+    return impl_->Apply(std::move(next));
+}
+void DockSession::SetSummonCapturing(bool capturing) {
+    impl_->summonCapturing = capturing;
+    if (capturing && impl_->prefs.summonMode == dock::SummonMode::Edge) impl_->EndSummon();
+    impl_->UpdateSummonTriggers(true);
+}
+bool DockSession::SummonHotkeyRegistered() const { return impl_->summonHotkeyRegistered; }
+const std::string& DockSession::Error() const { return impl_->error; }
+const std::vector<DisplayMonitor>& DockSession::Monitors() const { return impl_->screens; }
 void DockSession::SetMaterialSelectionHandler(MaterialSelectionHandler handler) { impl_->materialSelection=std::move(handler); }
+bool DockSession::RemapItemPaths(const std::string& from, const std::string& to) { return impl_->RemapItemPaths(from, to); }
+bool DockSession::AddPath(const std::string& path, bool launchpad) { return impl_->AddPath(path, launchpad); }
+void DockSession::SetItemRenamedHandler(std::function<bool(const std::string&, const std::string&)> handler) {
+    impl_->itemRenamed = std::move(handler);
+}
 std::optional<std::wstring> DockSession::HandlePage(ui::PageCommand command) { return impl_->HandlePage(command); }
 std::wstring DockSession::State() const { return impl_->State(); }
 bool DockSession::Running() const { return impl_->Running(); }
 HWND DockSession::Handle() const { return impl_->ActiveDock().Handle(); }
 void DockSession::SetGameIdle(bool idle) { impl_->SetGameIdle(idle); }
 void DockSession::Refresh() { impl_->Refresh(); }
+void DockSession::RefreshLanguage() {
+    ItemRenameDialog::RefreshLanguage(dock_ui::English(), dock_ui::Language() == "zh-TW");
+    for (std::size_t slot = 0; slot < impl_->projected.size(); ++slot) impl_->docks[slot]->RefreshLanguage();
+    impl_->launchpad.RefreshLanguage();
+    impl_->collectionPopup.RefreshLanguage();
+    impl_->controlCenter.RefreshLanguage();
+    for (const auto& strip : impl_->statusStrips) strip->Refresh();
+}
 bool DockSession::ToggleLaunchpad() { return impl_->ToggleLaunchpad(); }
+bool DockSession::OpenLaunchpad(HMONITOR monitor) { return impl_->OpenLaunchpad(monitor); }
 const dock::Preferences& DockSession::Snapshot() const { return impl_->prefs; }
 void DockSession::Shutdown() { impl_->Shutdown(); }
 }  // namespace lume::shell

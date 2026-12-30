@@ -17,12 +17,28 @@ int main(){
     Expect(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"COM");
     {
         WidgetCanvas canvas;WidgetBitmap bitmap;
-        Expect(canvas.Begin(340,216,96),"canvas");s.cpu=50;s.gpu=25;s.download=1024;s.upload=0;
+        s.cpu=50;s.gpu=25;s.download=1024;s.upload=0;
+        Expect(canvas.Begin(340,216,96),"canvas");
         DrawPerformance(canvas,340,216,s,false);
         Expect(canvas.Finish(bitmap),"performance foreground");
         unsigned visible=0;for(auto pixel:bitmap.pixels)if(pixel>>24)++visible;
         Expect(visible>2000&&visible<18000,"content present without opaque glass replacement");
         Expect(bitmap.pixels[0]==0,"outer corner remains transparent");
+        for(int style : {2,3}){
+            const unsigned width=style==2?400u:190u;
+            Expect(canvas.Begin(static_cast<float>(width),190.f,96),"begin custom performance view");
+            DrawPerformance(canvas,static_cast<float>(width),190.f,s,false,1.f,{style,0xff0000,255});
+            Expect(canvas.Finish(bitmap),"draw custom performance view");
+            unsigned ringPixels=0,textPixels=0;
+            for(unsigned i=0;i<bitmap.pixels.size();++i){
+                const auto pixel=bitmap.pixels[i];
+                if((pixel>>24)<32)continue;
+                Expect((pixel&0xffff)==0,"base color also tints readings and labels");
+                if(i/width>=150)++textPixels;
+                if(i/width<54)++ringPixels;
+            }
+            Expect(ringPixels>50&&textPixels>20,"both rings and readings remain visible");
+        }
     }
     CoUninitialize();std::cout<<"performance source formatting and render passed\n";
 }

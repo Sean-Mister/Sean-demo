@@ -12,6 +12,12 @@ public:
     virtual Error Acquire(bool transparency, Mode&) = 0;
     virtual void Release() = 0;
     virtual Error ReadAutoHide(bool&) = 0;
+    // Bind observations to Explorer's taskbar instance, so a shell restart is
+    // distinguished from an explicit setting change in the same instance.
+    virtual Error ReadAutoHide(bool& value, Appearance& owner) {
+        owner = {};
+        return ReadAutoHide(value);
+    }
     virtual Error SetAutoHide(bool) = 0;
     virtual Error ReadVisibility(std::vector<Visibility>&) { return Error::Unsupported; }
     virtual Error Hide(const Visibility&) { return Error::Unsupported; }
@@ -75,6 +81,7 @@ private:
     bool initialCoreRecovery_ = false;
     bool hideApplied_ = false;
     bool observingAutoHide_ = false, yieldedAutoHide_ = false;
+    std::optional<Appearance> autoHideOwner_;
     bool autoHideDemand_ = false;
     bool trayReveal_ = false;
     bool orphansRepaired_ = false;

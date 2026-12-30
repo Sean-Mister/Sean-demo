@@ -11,6 +11,7 @@ if(!$sdkVersion){throw 'Windows SDK with C++/WinRT capture headers is required.'
 $output=[IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Force $output | Out-Null
 $savedInclude=$env:INCLUDE;$savedLib=$env:LIB;$savedPath=$env:PATH
+Push-Location -LiteralPath $PSScriptRoot
 try {
   $env:INCLUDE="$msvc/include;$sdk/Include/$sdkVersion/ucrt;$sdk/Include/$sdkVersion/shared;$sdk/Include/$sdkVersion/um;$sdk/Include/$sdkVersion/winrt;$sdk/Include/$sdkVersion/cppwinrt"
   $env:LIB="$msvc/lib/x64;$sdk/Lib/$sdkVersion/ucrt/x64;$sdk/Lib/$sdkVersion/um/x64"
@@ -19,7 +20,7 @@ try {
   if($LASTEXITCODE){throw "MSVC material shader compiler build failed ($LASTEXITCODE)."}
   & "$output/compile-material-shaders.exe" "$output/material-shader-bytecode.h"
   if($LASTEXITCODE){throw "Material shader compilation failed ($LASTEXITCODE)."}
-  & "$msvc/bin/Hostx64/x64/cl.exe" /nologo /LD /MT /O2 /std:c++20 /EHsc /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Zc:__cplusplus /utf-8 "/I$output" "/Fo$output/material_engine.obj" "/Fe$output/LumeGlass.dll" "$PSScriptRoot/material_engine.cpp" /link user32.lib gdi32.lib comctl32.lib dwmapi.lib windowsapp.lib runtimeobject.lib "/IMPLIB:$output/LumeGlass.lib"
+  & "$msvc/bin/Hostx64/x64/cl.exe" /nologo /LD /MT /O2 /std:c++20 /EHsc /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Zc:__cplusplus /utf-8 "/I$output" "/Fo$output/material_engine.obj" "/Fe$output/LumeGlass.dll" "material_engine.cpp" /link user32.lib gdi32.lib comctl32.lib dwmapi.lib windowsapp.lib runtimeobject.lib ole32.lib uuid.lib windowscodecs.lib "/IMPLIB:$output/LumeGlass.lib"
   if($LASTEXITCODE){throw "MSVC material build failed ($LASTEXITCODE)."}
   Copy-Item -LiteralPath "$PSScriptRoot/LumeGlass.NOTICE" -Destination "$output/LumeGlass.NOTICE"
-} finally {$env:INCLUDE=$savedInclude;$env:LIB=$savedLib;$env:PATH=$savedPath}
+} finally {Pop-Location;$env:INCLUDE=$savedInclude;$env:LIB=$savedLib;$env:PATH=$savedPath}

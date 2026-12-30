@@ -134,7 +134,7 @@ struct MomentsSession::Impl{
         }),
         shell(instance,std::move(path),std::move(notify),std::move(settings),files,Ports()),
         filePath(shell.Path().empty()?std::string{}:shell.Path()+".media"),stored(Load(shell.Files(),filePath)),
-        random(static_cast<unsigned>(GetTickCount64())),cover(CoverPath()){}
+        random(static_cast<unsigned>(GetTickCount64())),cover(CoverPath()){shell.StyleLoaded();}
     WidgetShellPorts Ports(){
         WidgetShellPorts ports;
         ports.type="moments";ports.windowTitle=L"Lume 时光";
@@ -165,10 +165,7 @@ struct MomentsSession::Impl{
             if(on){elapsed=0;Present();}else Rest();
         };
         ports.extra=[this]{return Extra();};
-        ports.resetOwn=[this]{
-            auto next=stored;next.interval=kDefaultInterval;next.shuffle=false;
-            return Store(next);
-        };
+        ports.resetOwn=[this]{return ResetSlideshow();};
         return ports;
     }
     // The button of an empty widget, in the middle.
@@ -285,6 +282,10 @@ struct MomentsSession::Impl{
         if(!Save(shell.Files(),filePath,next)){shell.SetError(L"save");return false;}
         stored=next;shell.SetError({});return true;
     }
+    bool ResetSlideshow(){
+        auto next=stored;next.interval=kDefaultInterval;next.shuffle=false;
+        return Store(next);
+    }
     bool ApplyStyle(int style){
         if(style==stored.style)return true;
         const bool shape=IsSquare(style)!=IsSquare(stored.style);
@@ -325,6 +326,11 @@ struct MomentsSession::Impl{
     std::optional<std::wstring> HandlePage(ui::PageCommand command,HWND owner){
         using C=ui::PageCommand;
         if(shell.Busy())return {};
+        if(command==C::WidgetResetAppearance){
+            auto next=stored;next.style=Stored{}.style;
+            return shell.State(true,shell.ResetAppearance(stored,next,[this](const Stored& value){return Store(value);}));
+        }
+        if(command==C::MomentsResetSlideshow)return shell.State(true,ResetSlideshow());
         const auto in=[&](C first,C last){return command>=first&&command<=last;};
         const auto offset=[&](C first){return static_cast<int>(command)-static_cast<int>(first);};
         if(in(C::MomentsStyleFirst,C::MomentsStyleLast))return shell.State(true,ApplyStyle(offset(C::MomentsStyleFirst)+1));

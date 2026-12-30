@@ -29,19 +29,30 @@ public:
 class Port final : public ITaskbarPort {
 public:
     Files* files = nullptr;
-    int touches = 0, starts = 0, stops = 0, writes = 0, releases = 0, resetFailures = 0;
+    int touches = 0, starts = 0, stops = 0, writes = 0, releases = 0, resetFailures = 0, hides = 0;
     bool autoHide = false, core = false, failRestore = false, failStart = false;
     bool fullyHidden = false, failHide = false;
     std::vector<Visibility> visibility;
     Mode mode = Mode::Classic;
     Error acquireError = Error::None, transparencyAcquireError = Error::None;
+    Error autoHideReadError = Error::None;
+    Appearance autoHideOwner{101, 20, 30};
     std::vector<Appearance> windows{{10, 20, 30, 3, 4, 5, 6}, {11, 20, 30, 1, 8, 9, 10}};
     Error Acquire(bool transparency, Mode& out) override {
         ++touches; out = mode;
         return transparency && transparencyAcquireError != Error::None ? transparencyAcquireError : acquireError;
     }
     void Release() override { ++releases; }
-    Error ReadAutoHide(bool& v) override { ++touches; v = autoHide; return Error::None; }
+    Error ReadAutoHide(bool& v) override {
+        ++touches;
+        if (autoHideReadError != Error::None) return autoHideReadError;
+        v = autoHide; return Error::None;
+    }
+    Error ReadAutoHide(bool& v, Appearance& owner) override {
+        const auto error = ReadAutoHide(v);
+        owner = error == Error::None ? autoHideOwner : Appearance{};
+        return error;
+    }
     Error SetAutoHide(bool v) override {
         Record before; Check(files && Decode(files->data.at("taskbar.json"), before) && before.ownsAutoHide,
                              "durable auto-hide recovery precedes system mutation");
@@ -57,7 +68,7 @@ public:
         for (const auto& item : before.hiddenTaskbars) if (SameTarget(item, value)) found = true;
         Check(found, "visibility is durable before hiding any taskbar");
         if (failHide) return Error::ApplyVisibility;
-        fullyHidden = true; return Error::None;
+        ++hides; fullyHidden = true; return Error::None;
     }
     RestoreResult RestoreVisibility(const Visibility&) override {
         if (failRestore) return RestoreResult::Failed;
@@ -93,8 +104,157 @@ public:
         core = false; return Error::None;
     }
 };
+void SetTaskbarWindows(Port& port) {
+    Visibility primary;
+    static_cast<Appearance&>(primary) = port.autoHideOwner;
+    auto secondary = primary; ++secondary.window;
+    port.visibility = {primary, secondary};
+}
+void ExplorerHidingRegression() {
+    for (const auto behavior : {HideBehavior::AutoHide, HideBehavior::FullyHidden}) {
+        for (int changedField = 0; changedField < 3; ++changedField) {
+            Files files; RecordStore store(files);
+            Port port; port.files = &files; port.mode = Mode::Windows11X64;
+            SetTaskbarWindows(port);
+            Controller controller(store, "taskbar.json", port);
+            Preferences p; p.enabled = p.autoHideTaskbar = true; p.transparentTaskbar = false;
+            p.hideBehavior = behavior;
+            Check(controller.Apply(p) && controller.Snapshot().effectiveAutoHide,
+                  "Explorer replacement fixture starts with confirmed hiding");
+            if (changedField == 0) port.autoHideOwner.window += 10;
+            else if (changedField == 1) ++port.autoHideOwner.process;
+            else ++port.autoHideOwner.processCreated;
+            SetTaskbarWindows(port);
+            port.autoHide = port.fullyHidden = false;
+            Check(controller.Tick() && port.autoHide && controller.Snapshot().effectiveAutoHide &&
+                  controller.Snapshot().hideApplied && controller.Journal().preferences == p &&
+                  (behavior != HideBehavior::FullyHidden ||
+                   (port.fullyHidden && controller.Journal().hiddenTaskbars.size() == 2 &&
+                    SameTarget(controller.Journal().hiddenTaskbars.front(), port.autoHideOwner))),
+                  "new Explorer HWND, PID or creation time reapplies requested hiding after auto-hide resets");
+            Check(controller.Tick() && controller.MaintainHiding() && port.autoHide &&
+                  controller.Snapshot().effectiveAutoHide,
+                  "replacement hiding remains active on later maintenance");
+            const auto afterReplacement = port.writes;
+            port.autoHide = false;
+            Check(controller.Tick() && !port.autoHide && !port.fullyHidden &&
+                  !controller.Snapshot().effectiveAutoHide && port.writes == afterReplacement &&
+                  controller.Journal().preferences == p,
+                  "a user disabling auto-hide within the same Explorer still takes precedence");
+            Check(controller.Tick() && !port.autoHide && port.writes == afterReplacement,
+                  "same-Explorer override remains respected on later maintenance");
+            ++port.autoHideOwner.processCreated;
+            SetTaskbarWindows(port);
+            Check(controller.Tick() && port.autoHide && controller.Snapshot().effectiveAutoHide &&
+                  (behavior != HideBehavior::FullyHidden || port.fullyHidden),
+                  "another Explorer generation restores the saved preference after an earlier override");
+            Check(controller.Shutdown() && !port.autoHide && !port.fullyHidden &&
+                  !controller.Snapshot().pendingRecovery,
+                  "replacement hiding restores the latest Explorer on shutdown");
+        }
+        for (const auto readError : {Error::Discover, Error::ReadAutoHide}) {
+            Files files; RecordStore store(files);
+            Port port; port.files = &files;
+            SetTaskbarWindows(port);
+            Controller controller(store, "taskbar.json", port);
+            Preferences p; p.enabled = p.autoHideTaskbar = true; p.transparentTaskbar = false;
+            p.hideBehavior = behavior;
+            Check(controller.Apply(p), "missing Explorer fixture starts with hiding active");
+            const auto journal = files.data;
+            const auto writes = port.writes, hides = port.hides;
+            port.autoHideReadError = readError;
+            Check(!controller.Tick() && controller.Snapshot().error == readError &&
+                  files.data == journal && port.writes == writes && port.hides == hides,
+                  "a missing Explorer does not discard ownership or write to the system");
+            port.autoHideReadError = Error::None;
+            ++port.autoHideOwner.processCreated;
+            SetTaskbarWindows(port);
+            port.autoHide = port.fullyHidden = false;
+            Check(controller.Tick() && port.autoHide && controller.Snapshot().effectiveAutoHide &&
+                  (behavior != HideBehavior::FullyHidden || port.fullyHidden),
+                  "Explorer returning after a discovery gap can reapply hiding");
+            Check(controller.Shutdown() && !port.autoHide, "discovery-gap fixture restores cleanly");
+        }
+        {
+            Files files; RecordStore store(files);
+            Port port; port.files = &files;
+            SetTaskbarWindows(port);
+            Controller controller(store, "taskbar.json", port);
+            Preferences p; p.enabled = p.autoHideTaskbar = true; p.transparentTaskbar = false;
+            p.hideBehavior = behavior;
+            Check(controller.Apply(p), "replacement save-failure fixture starts with hiding active");
+            port.autoHide = false;
+            Check(controller.Tick() && !controller.Snapshot().effectiveAutoHide,
+                  "replacement save-failure fixture yields to a same-Explorer override");
+            ++port.autoHideOwner.processCreated;
+            SetTaskbarWindows(port);
+            const auto journal = files.data;
+            const auto writes = port.writes, hides = port.hides;
+            files.failWrite = true;
+            Check(!controller.Tick() && controller.Snapshot().error == Error::Save &&
+                  !port.autoHide && !port.fullyHidden && port.writes == writes && port.hides == hides &&
+                  files.data == journal,
+                  "failed replacement recovery journal prevents all new system hiding writes");
+            files.failWrite = false;
+            Check(controller.Tick() && port.autoHide && controller.Snapshot().effectiveAutoHide &&
+                  (behavior != HideBehavior::FullyHidden || port.fullyHidden),
+                  "replacement hiding retries successfully after journal storage recovers");
+            Check(controller.Shutdown() && !port.autoHide, "save-failure fixture restores cleanly");
+        }
+        {
+            Files files; RecordStore store(files);
+            Port port; port.files = &files;
+            SetTaskbarWindows(port);
+            port.autoHideOwner = {};
+            Controller controller(store, "taskbar.json", port);
+            Preferences p; p.enabled = p.autoHideTaskbar = true; p.transparentTaskbar = false;
+            p.hideBehavior = behavior;
+            Check(controller.Apply(p) && port.autoHide, "ports without shell identity can still apply hiding");
+            port.autoHide = false;
+            Check(controller.Tick() && controller.MaintainHiding() && !port.autoHide &&
+                  !controller.Snapshot().effectiveAutoHide && controller.Journal().preferences == p,
+                  "ports without shell identity retain the existing native override behavior");
+            Check(controller.Shutdown(), "legacy identity fixture restores cleanly");
+        }
+    }
+}
 }
 int main() {
+    ExplorerHidingRegression();
+    for (const auto mode : {Mode::Windows11X64, Mode::Windows11Arm64}) {
+        Files files; RecordStore store(files);
+        Port port; port.files = &files; port.mode = mode;
+        Visibility first; first.window = 101; first.process = 20; first.processCreated = 30;
+        Visibility second = first; second.window = 102;
+        port.visibility = {first, second};
+        Controller controller(store, "taskbar.json", port);
+        Preferences p; p.enabled = p.transparentTaskbar = p.autoHideTaskbar = true;
+        p.hideBehavior = HideBehavior::FullyHidden;
+        Check(controller.Apply(p) && controller.Tick() && port.starts == 0 && port.stops == 0 &&
+              controller.Snapshot().running && controller.Snapshot().hideApplied &&
+              controller.Journal().preferences == p && controller.Journal().hiddenTaskbars.size() == 2 &&
+              !controller.Journal().ownsCore, "no transparency process for fully hidden taskbars");
+        controller.SetTrayReveal(true);
+        Check(controller.Tick() && port.fullyHidden && !port.core, "overflow does not need a visible taskbar");
+        controller.SetTrayReveal(false);
+        p.hideBehavior = HideBehavior::AutoHide;
+        Check(controller.Apply(p) && !port.fullyHidden && port.core && port.starts == 1 &&
+              controller.Journal().ownsCore, "edge reveal resumes transparency");
+        p.hideBehavior = HideBehavior::FullyHidden;
+        port.failHide = true;
+        Check(!controller.Apply(p) && port.core && port.stops == 0, "do not suspend before hiding succeeds");
+        port.failHide = false;
+        port.failRestore = true;
+        Check(!controller.Tick() && port.fullyHidden && controller.Journal().ownsCore &&
+              controller.Snapshot().error == Error::CoreStop, "keep recovery if stopping the renderer fails");
+        port.failRestore = false;
+        Check(controller.Tick() && controller.Tick() && !port.core && port.stops == 2 &&
+              !controller.Journal().ownsCore, "retry the failed stop once, then remain dormant");
+        port.autoHide = false;
+        Check(controller.Tick() && !port.fullyHidden && port.starts == 2 && port.core &&
+              !controller.Snapshot().fullyHidden, "resume transparency when Windows overrides hiding");
+        Check(controller.Shutdown() && !port.core && !port.autoHide, "restore after external override");
+    }
     {
         Files hiddenFiles; RecordStore hiddenStore(hiddenFiles);
         Port hidden; hidden.files = &hiddenFiles; hidden.mode = Mode::Windows11X64;
@@ -106,13 +266,16 @@ int main() {
         p.hideBehavior = HideBehavior::FullyHidden;
         Check(c.Apply(p) && hidden.fullyHidden && hidden.autoHide && c.Journal().hiddenTaskbars.size() == 2,
               "full hiding applies to primary and secondary taskbars without transparency");
+        const auto originalJournal = hiddenFiles.data;
+        const auto writes = hidden.writes;
         c.SetTrayReveal(true);
-        Check(c.Tick()&&!hidden.fullyHidden&&!hidden.autoHide&&c.Journal().preferences==p&&
-              c.Journal().hiddenTaskbars.empty()&&hidden.starts==0,
-              "tray access restores full hiding and auto-hide without changing preferences or starting transparency");
+        Check(c.Tick() && c.MaintainHiding() && hidden.fullyHidden && hidden.autoHide &&
+              c.Snapshot().fullyHidden && c.Snapshot().hideApplied && hiddenFiles.data == originalJournal &&
+              hidden.writes == writes && hidden.starts == 0,
+              "tray access keeps both taskbars fully hidden and their original recovery journal intact");
         c.SetTrayReveal(false);
-        Check(c.Tick()&&hidden.fullyHidden&&hidden.autoHide&&c.Journal().hiddenTaskbars.size()==2,
-              "ending tray access restores hiding with durable original window state");
+        Check(c.Tick() && hidden.fullyHidden && hidden.autoHide && hiddenFiles.data == originalJournal,
+              "ending tray access needs no visibility or auto-hide transition");
         hidden.fullyHidden = false;
         Check(c.Tick() && hidden.fullyHidden && c.Journal().hiddenTaskbars[0].visible,
               "Explorer reveal is suppressed without overwriting original visibility");

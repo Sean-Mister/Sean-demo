@@ -18,11 +18,72 @@ void ConfirmHide(Policy& policy, Observation& o) {
     policy.Confirm(change, o);
     Check(policy.AutoHidden(), "confirmed hide owns restore");
 }
+
+void CheckFullHiding() {
+    auto normal = Enabled();
+    auto full = normal;
+    full.fullyHidden = true;
+    Policy policy(full);
+    Observation o;
+    o.fullscreen = true; o.inputKnown = false;
+    Check(policy.Attached(o) == Change::HideFully && policy.Tick(o) == Change::HideFully &&
+          policy.ManualToggle(o) == Change::None, "full hiding ignores idle and fullscreen guards");
+    policy.Confirm(Change::HideFully, o);
+    Check(!policy.FullyHidden() && policy.NextWake(o) == 1000u && policy.Tick(o) == Change::HideFully,
+          "failed full hide retries without claiming the target");
+    o.visible = false; policy.Confirm(Change::HideFully, o);
+    o.inputKnown = true; o.now = o.lastInput = 5000; o.mouseX = 123;
+    Check(policy.FullyHidden() && !policy.AutoHidden() && !policy.Settings().manuallyHidden &&
+          policy.ManualToggle(o) == Change::None && policy.DesktopInput(o, true) == Change::None &&
+          policy.Tick(o) == Change::None && !policy.NextWake(o) && policy.Stop(o) == Change::RestoreOnStop,
+          "fully hidden icons ignore keyboard, mouse and double clicks without polling");
+    o.visible = true;
+    Check(policy.Tick(o) == Change::HideFully && !policy.FullyHidden(), "re-hide immediately after an external show");
+    o.visible = false; policy.Confirm(Change::HideFully, o);
+    Check(policy.Configure(normal) && policy.Tick(o) == Change::RestoreFully,
+          "leaving full mode releases only its own icons");
+    policy.Confirm(Change::RestoreFully, o);
+    Check(policy.FullyHidden() && policy.NextWake(o) == 1000u && policy.Tick(o) == Change::RestoreFully,
+          "failed full-mode restore remains retryable");
+    o.visible = true; o.fullscreen = false; policy.Confirm(Change::RestoreFully, o);
+    Check(!policy.FullyHidden() && policy.NextWake(o) == 5000u &&
+          policy.ManualToggle(o) == Change::HideManually, "restore resumes the original idle and input policy");
+
+    o.visible = false;
+    Policy external(full);
+    Check(external.Attached(o) == Change::None && external.Tick(o) == Change::None && !external.NextWake(o) &&
+          external.Configure(normal) && external.Tick(o) == Change::None && external.Stop(o) == Change::None,
+          "icons already hidden by another owner are never restored");
+
+    full.manuallyHidden = normal.manuallyHidden = true;
+    Policy manual(full);
+    o.visible = true;
+    const auto attach = manual.Attached(o);
+    o.visible = false; manual.Confirm(attach, o);
+    Check(manual.Configure(normal) && manual.Tick(o) == Change::None && !manual.NextWake(o) &&
+          manual.ManualToggle(o) == Change::ShowManually, "restored manual preference survives leaving full mode");
+    Check(manual.Configure(full) && manual.Configure(normal) && manual.Tick(o) == Change::None,
+          "mode switching does not take ownership away from a manual hide");
+
+    full.manuallyHidden = normal.manuallyHidden = false;
+    full.showIconsOnAnyInput = normal.showIconsOnAnyInput = false;
+    Policy idle(normal);
+    o.visible = true; o.now += 5000;
+    ConfirmHide(idle, o);
+    Check(idle.Configure(full) && !idle.AutoHidden() && idle.FullyHidden() &&
+          idle.Tick(o) == Change::None && !idle.NextWake(o), "full mode inherits idle ownership without flashing");
+    Check(idle.Configure(normal) && idle.Tick(o) == Change::RestoreFully && !idle.Settings().showIconsOnAnyInput,
+          "leaving full mode restores inherited icons without changing idle preferences");
+    idle.Detached();
+    Check(idle.Tick(o) == Change::None && !idle.NextWake(o), "a new target never inherits pending restoration");
+}
 }
 int main() {
+    CheckFullHiding();
     const Preferences defaults;
     Check(!defaults.enabled && !defaults.enableAutoHide && defaults.autoHideDelay == 5 &&
-          defaults.showIconsOnAnyInput && !defaults.manuallyHidden, "automatic hiding defaults to off");
+          defaults.showIconsOnAnyInput && !defaults.manuallyHidden && !defaults.fullyHidden,
+          "automatic and full hiding default to off");
     auto invalid = defaults;
     invalid.autoHideDelay = 2;
     Check(!Valid(invalid), "reject below source range");
@@ -95,6 +156,13 @@ int main() {
     Check(!policy.NextWake(o) && policy.Tick(o) == Change::None &&
           policy.DesktopInput(o, true) == Change::None, "disabled restore has no polling");
     Check(policy.Stop(o) == Change::RestoreOnStop, "unload restores hidden icons");
+    Check(policy.Configure(manualOnly) && policy.Tick(o) == Change::RestoreAutomatically,
+          "turning off idle hiding restores icons even with restore-on-input disabled");
+    Check(policy.NextWake(o).has_value(), "an unconfirmed restoration can retry");
+    auto visibleAgain = o; visibleAgain.visible = true;
+    policy.Confirm(Change::RestoreAutomatically, visibleAgain);
+    Check(!policy.AutoHidden() && !policy.NextWake(visibleAgain), "no polling after restoration");
+    Check(defaultEnabled.Tick(o) == Change::None, "manual hiding survives an idle setting edit");
 
     Policy external(Enabled());
     Check(external.Tick(o) == Change::None && !external.NextWake(o),
@@ -131,7 +199,8 @@ int main() {
           "invalid update does not mutate settings");
     Check(MakesVisible(Change::RestoreAutomatically) && MakesVisible(Change::ShowManually) &&
           MakesVisible(Change::RestoreOnStop) && !MakesVisible(Change::HideManually) &&
-          !MakesVisible(Change::HideAutomatically), "visibility actions are explicit");
+          !MakesVisible(Change::HideAutomatically) && !MakesVisible(Change::HideFully) &&
+          MakesVisible(Change::RestoreFully), "visibility actions are explicit");
     DoubleClick clicks;
     Check(!clicks.Press(1, true, -100, 0, 0, 500, 2, 2) &&
           clicks.Press(1, true, -98, 2, 500, 500, 2, 2), "double-click includes rectangle/time boundary");

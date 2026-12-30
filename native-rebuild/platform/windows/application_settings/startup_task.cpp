@@ -35,15 +35,17 @@ bool Connect(ComPtr<ITaskService>& service, ComPtr<ITaskFolder>& root) {
 }
 }
 
-std::wstring StartupTaskName() {
+std::wstring StartupTaskName(std::wstring_view productName) {
     // One task per Windows user: the task namespace is shared by the machine.
     const auto user = UserName();
-    return user.empty() ? std::wstring{} : L"Lume Startup (" + user + L")";
+    return user.empty() || productName.empty() ? std::wstring{}
+        : std::wstring(productName) + L" Startup (" + user + L")";
 }
 
-bool EnsureStartupTask(const std::wstring& executable, const std::wstring& arguments) {
+bool EnsureStartupTask(const std::wstring& executable, const std::wstring& arguments,
+                       std::wstring_view productName) {
     try {
-        const auto name = StartupTaskName(), user = QualifiedUser();
+        const auto name = StartupTaskName(productName), user = QualifiedUser();
         if (name.empty() || user.empty() || executable.empty()) return false;
         ComScope com;
         if (!com.Usable()) return false;
@@ -55,8 +57,12 @@ bool EnsureStartupTask(const std::wstring& executable, const std::wstring& argum
 
         ComPtr<IRegistrationInfo> info;
         if (SUCCEEDED(task->get_RegistrationInfo(&info))) {
-            info->put_Author(_bstr_t(L"Lume"));
-            info->put_Description(_bstr_t(L"Starts Lume and its wallpaper as soon as you sign in."));
+            const auto product = std::wstring(productName);
+            info->put_Author(_bstr_t(product.c_str()));
+            const auto description = product == L"Lume"
+                ? std::wstring(L"Starts Lume and its wallpaper as soon as you sign in.")
+                : L"Starts " + product + L" when you sign in.";
+            info->put_Description(_bstr_t(description.c_str()));
         }
         ComPtr<IPrincipal> principal;
         if (FAILED(task->get_Principal(&principal)) ||
@@ -99,9 +105,9 @@ bool EnsureStartupTask(const std::wstring& executable, const std::wstring& argum
     } catch (...) { return false; }
 }
 
-bool RemoveStartupTask() {
+bool RemoveStartupTask(std::wstring_view productName) {
     try {
-        const auto name = StartupTaskName();
+        const auto name = StartupTaskName(productName);
         if (name.empty()) return false;
         ComScope com;
         if (!com.Usable()) return false;
@@ -113,7 +119,7 @@ bool RemoveStartupTask() {
     } catch (...) { return false; }
 }
 
-bool RunEntryDisabledByUser() {
+bool RunEntryDisabledByUser(std::wstring_view valueName) {
     // Explorer records the Startup tab's switch here: the first byte is even
     // (02) when enabled and odd (03) when turned off.
     HKEY key = nullptr;
@@ -122,7 +128,9 @@ bool RunEntryDisabledByUser() {
             0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
     BYTE data[16]{};
     DWORD size = sizeof(data), type = 0;
-    const bool read = RegQueryValueExW(key, L"Lume", nullptr, &type, data, &size) == ERROR_SUCCESS &&
+    const std::wstring value(valueName);
+    const bool read = !value.empty() &&
+                      RegQueryValueExW(key, value.c_str(), nullptr, &type, data, &size) == ERROR_SUCCESS &&
                       type == REG_BINARY && size >= 1;
     RegCloseKey(key);
     return read && (data[0] & 1) != 0;

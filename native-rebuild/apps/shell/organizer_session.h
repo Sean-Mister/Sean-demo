@@ -26,10 +26,14 @@ public:
     using ShellContextMenu=std::function<bool(HWND,POINT,const std::vector<std::wstring>&)>;
     OrganizerSession(HINSTANCE,std::string,Notify,std::function<void()> settings,
         settings::IFileStore* files=nullptr,OpenTarget open={},DragTargets drag={},bool automaticDesktop=false,
-        std::vector<std::wstring> desktopRoots={},ShellContextMenu shellContextMenu={});
+        std::vector<std::wstring> desktopRoots={},ShellContextMenu shellContextMenu={},
+        int defaultIconScale=organizer::Collection{}.iconScale);
     ~OrganizerSession();
     bool Restore();
+    bool Add();
     void SetMaterialSelectionHandler(MaterialSelectionHandler);
+    void SetIconSettingsHandler(std::function<void(HWND,POINT)>);
+    std::wstring EditTextColor(HWND owner);
     // Every organizer window has its own glass settings and corner radius.
     // inherit: a window that just got a scope of its own starts with a copy
     // of the organizer's first set. changed: the settings page now shows
@@ -46,6 +50,11 @@ public:
     HWND Handle(std::string_view collectionId)const;
     bool AddPaths(const std::vector<std::string>&);
     bool AddPaths(std::string_view collectionId,const std::vector<std::string>&);
+    // Another surface already moved the file. Updating references here never
+    // moves it again or calls the outgoing rename handler.
+    bool RemapItemPaths(const std::string& from,const std::string& to);
+    void SetItemRenamedHandler(std::function<bool(const std::string&,const std::string&)>);
+    void SetItemDestinationHandler(std::function<bool(const std::string&,bool launchpad)>);
     const organizer::State& Snapshot()const;
     // UI-thread snapshot port, also used by deterministic desktop fixtures.
     void SynchronizeDesktop(organizer::DesktopSnapshot);

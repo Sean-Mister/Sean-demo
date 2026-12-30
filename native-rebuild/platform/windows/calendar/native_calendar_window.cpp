@@ -199,13 +199,6 @@ void NativeCalendarWindow::UpdateMaterial() {
     p.pressed=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&PtInRect(&client,mouse)&&GetForegroundWindow()==window_;
     // Away from the pane the highlight rests at the material's top-left key.
     if(!PtInRect(&client,mouse)){p.contactX=-.62f;p.contactY=-.85f;}
-    if(!island)for(const auto r:{layout_.previous,layout_.next}){
-        const auto q=layout_.picker;
-        const bool covered=picker_.IsOpen()&&r.x<q.Right()&&r.Right()>q.x&&r.y<q.Bottom()&&r.Bottom()>q.y;
-        // A theme without these buttons leaves their rectangles empty; an empty
-        // panel would still be drawn, as a dark dot at the glass's corner.
-        if(!covered&&r.width>0&&r.height>0)p.panels[p.panelCount++]={r.x,r.y,r.width,r.height,-1};
-    }
     if(picker_.IsOpen()){const auto r=layout_.picker;p.panels[p.panelCount++]={r.x,r.y,r.width,r.height,8};}
     if(material_.State()==WidgetMaterialState::Detached)material_.Attach(p);
     else material_.Update(p);
@@ -255,7 +248,9 @@ void NativeCalendarWindow::ShowMenu(POINT position) {
     const auto command=LumeWidgetMenu::ShowActions(owner,position,false,false,false,false,
         selection==calendar::Material::FrostedGlass,true,preferences_.locked,true,
         static_cast<int>(preferences_.theme),selection==calendar::Material::Solid,L"新建日历",
-        selection==calendar::Material::None,true,true,selection==calendar::Material::Acrylic);
+        selection==calendar::Material::None,true,true,selection==calendar::Material::Acrylic,
+        static_cast<unsigned>(preferences_.TextColor().rgb),static_cast<unsigned>(preferences_.HighlightColor().rgb),
+        static_cast<unsigned>(preferences_.PanelColor().rgb));
     if(!*alive)return;
     menuOpen_=false;if(window_!=owner||!IsWindow(owner))return;
     switch(command) {
@@ -273,16 +268,22 @@ void NativeCalendarWindow::ShowMenu(POINT position) {
     case 16:Dispatch({calendar::ActionType::SelectTheme,3});return;
     case LumeWidgetMenu::CalendarSquareCommand:case LumeWidgetMenu::CalendarSquareCommand+1:
     case LumeWidgetMenu::CalendarSquareCommand+2:case LumeWidgetMenu::CalendarSquareCommand+3:
+    case LumeWidgetMenu::CalendarSquareCommand+4:
         Dispatch({calendar::ActionType::SelectTheme,static_cast<int>(calendar::Theme::Tile)+static_cast<int>(command-LumeWidgetMenu::CalendarSquareCommand)});return;
     case 20:Dispatch({calendar::ActionType::Material,2});return;
     case LumeWidgetMenu::AcrylicCommand:Dispatch({calendar::ActionType::Material,static_cast<int>(calendar::Material::Acrylic)});return;
-    case 21:case 22:case 23:{
-        // Like the clock: 21 background (the solid material), 23 text, 22 accent.
-        const auto current=command==21?preferences_.PanelColor():command==23?preferences_.TextColor():preferences_.HighlightColor();
+    case LumeWidgetMenu::PanelColorCommand:case 22:case 23:{
+        const bool panel=command==LumeWidgetMenu::PanelColorCommand;
+        if(panel&&preferences_.MaterialChoice()!=calendar::Material::Solid)return;
+        const auto current=panel?preferences_.PanelColor():command==23?preferences_.TextColor():preferences_.HighlightColor();
         LumeWidgetColor color{static_cast<BYTE>((current.rgb>>16)&255),static_cast<BYTE>((current.rgb>>8)&255),static_cast<BYTE>(current.rgb&255),static_cast<BYTE>(current.alpha)};
-        const COLORREF defaults=command==21?RGB(44,44,46):command==23?RGB(255,255,255):RGB(10,132,255);
+        auto defaultPreferences=calendar::Preferences{};
+        defaultPreferences.theme=preferences_.theme;
+        const auto defaultColor=panel?defaultPreferences.PanelColor():command==23?defaultPreferences.TextColor():defaultPreferences.HighlightColor();
+        const COLORREF defaults=RGB((defaultColor.rgb>>16)&255,(defaultColor.rgb>>8)&255,defaultColor.rgb&255);
         if(!LumeWidgetColorPicker::Show(owner,color,defaults)||!*alive||window_!=owner)return;
-        const auto type=command==21?calendar::ActionType::PanelColor:command==23?calendar::ActionType::TextColor:calendar::ActionType::HighlightColor;
+        if(preferences_.theme!=defaultPreferences.theme||(panel&&preferences_.MaterialChoice()!=calendar::Material::Solid))return;
+        const auto type=panel?calendar::ActionType::PanelColor:command==23?calendar::ActionType::TextColor:calendar::ActionType::HighlightColor;
         Dispatch({type,(color.red<<16)|(color.green<<8)|color.blue,color.alpha});
         return;
     }
@@ -442,7 +443,8 @@ LRESULT CALLBACK NativeCalendarWindow::WindowProc(HWND w,UINT message,WPARAM wp,
     case kOpenTodo:self->OpenRequestedTodo();return 0;
     case WM_TIMER:
         if(wp==kMidnightTimer){KillTimer(w,kMidnightTimer);self->RefreshToday();}
-        if(wp==kRemainingTimer&&self->preferences_.theme==calendar::Theme::Remaining&&IsWindowVisible(w))self->Paint();
+        if(wp==kRemainingTimer&&(self->preferences_.theme==calendar::Theme::Remaining||
+            self->preferences_.theme==calendar::Theme::Progress)&&IsWindowVisible(w))self->Paint();
         if(wp==kHighlightTimer){KillTimer(w,kHighlightTimer);self->view_.alignedEdges=0;self->ClearSnap();self->Paint();}
         if(wp==kRemoteHighlightTimer){KillTimer(w,kRemoteHighlightTimer);self->remoteEdges_=0;self->remoteSource_=nullptr;self->Paint();}
         if(wp==kAgendaTimer){if(self->SchedulesShown()&&IsWindowVisible(w)){if(self->RefreshTodoClock())self->Paint();}else KillTimer(w,kAgendaTimer);}return 0;

@@ -16,6 +16,7 @@ int main() {
     Transaction tx;
     auto url = tx.Begin(1000);
     Expect(url.find("https://auth.lumedesktop.com/login/oauth/authorize?") == 0, "fixed browser origin");
+    Expect(url.find("&redirect_uri=lume%3A%2F%2Flogin&") != std::string::npos, "original login scheme");
     Expect(url.find("code_challenge_method=S256") != std::string::npos, "PKCE required");
     const auto state = tx.state;
     Reject([&] { tx.Complete("lume://login?code=x&state=wrong", 1001); }, Error::CallbackState, "state mismatch");
@@ -33,6 +34,18 @@ int main() {
     auto grant = tx.Complete("lume://login?code=abc%2D123&state=" + state, 1001);
     Expect(grant.code == "abc-123" && !grant.nonce.empty() && grant.verifier.size() >= 43, "grant contains private PKCE");
     Reject([&] { tx.Complete("lume://login?code=x&state=" + state, 1002); }, Error::CallbackInactive, "replay");
+    tx.Begin(1000, 55321);
+    const auto query = "?code=fixture-code&state=" + tx.state;
+    for (const auto* bad : {"lume://login", "lume://login/", "http://127.0.0.1:55322/login",
+                            "http://localhost:55321/login", "http://127.0.0.1:55321/login/"}) {
+        Reject([&] { tx.Complete(bad + query, 1001); }, Error::CallbackInvalid, "only the exact listener may complete");
+    }
+    const auto loopbackGrant = tx.Complete("http://127.0.0.1:55321/login" + query, 1001);
+    Expect(loopbackGrant.loopbackPort == 55321, "grant retains the port after transaction cleanup");
+    tx.Begin(1000);
+    Reject([&] { tx.Complete("http://127.0.0.1:55321/login?code=x&state=" + tx.state, 1001); },
+        Error::CallbackInvalid, "original login rejects loopback");
+    Expect(tx.Complete("lume://login/?code=x&state=" + tx.state, 1001).loopbackPort == 0, "original slash alias");
     tx.Begin(1000);
     // Signing up on the way back (email code, password) must not expire the login.
     Expect(tx.Complete("lume://login?code=x&state=" + tx.state, 1000 + 20 * 60).code == "x", "twenty minutes still accepted");
@@ -46,6 +59,9 @@ int main() {
     using lume::ui::AccountAction;
     const auto command = ParseAccountPageJson(LR"({"version":1,"scope":"account","action":"updateName","value":"\ud83d\ude00\u540d"})");
     Expect(command && command->action == AccountAction::UpdateName, "Unicode command");
+    const auto checkout = ParseAccountPageJson(LR"({"version":1,"scope":"account","action":"membershipCheckout","planId":"monthly"})");
+    Expect(checkout && checkout->action == AccountAction::MembershipCheckout && checkout->value == "monthly",
+        "checkout accepts a package key but never a price or account");
     for (auto text : {
         LR"({"version":1,"scope":"account","action":"login","value":"x"})",
         LR"({"version":1,"scope":"account","action":"login","action":"logout"})",
@@ -54,7 +70,11 @@ int main() {
         LR"({"version":1,"scope":"account","action":"updateName","value":"\ud800"})",
         LR"({"version":1,"scope":"account","action":"updateName","value":"x"})",
         LR"({"version":1,"scope":"account","action":"updateName","value":{"a":1}})",
-        LR"({"version":1,"scope":"account","action":"chooseAvatar","path":"C:\\x"})"
+        LR"({"version":1,"scope":"account","action":"chooseAvatar","path":"C:\\x"})",
+        LR"({"version":1,"scope":"account","action":"membershipCheckout","planId":"monthly","amountFen":1})",
+        LR"({"version":1,"scope":"account","action":"membershipCheckout","planId":"monthly","account":"other"})",
+        LR"({"version":1,"scope":"account","action":"membershipCheckout","planId":"other"})",
+        LR"({"version":1,"scope":"account","action":"membershipRetry","paymentId":"payment_lume_other"})"
     }) Expect(!ParseAccountPageJson(text), "strict public protocol");
     Expect(!ParseAccountPageJson(std::wstring(8193, L'x')), "command size");
     Expect(!ParseAccountPageJson(std::wstring(1, static_cast<wchar_t>(0xd800))), "invalid UTF16");
@@ -64,6 +84,17 @@ int main() {
     Reject([] { NormalizeName(std::string("ab\0cd", 5)); }, Error::InvalidName, "embedded null");
     Reject([] { NormalizeName("\xC0\xAF"); }, Error::InvalidName, "overlong UTF8");
     Expect(ValidTarget(Target::Token, "POST", std::string(Issuer) + "/api/login/oauth/access_token", true), "token target");
+    Expect(ValidTarget(Target::MembershipCheckout, "POST", std::string(Issuer) + "/api/lume/membership/checkout", true) &&
+        !ValidTarget(Target::MembershipCheckout, "POST", std::string(Issuer) + "/api/lume/membership/checkout", false),
+        "checkout calls only authenticated issuer endpoint");
+    Expect(ValidTarget(Target::MembershipStatus, "GET", std::string(Issuer) +
+        "/api/lume/membership/checkout-status?paymentId=payment_lume_fixture", true),
+        "status calls only authenticated issuer with a bounded opaque payment ID");
+    Expect(!ValidTarget(Target::MembershipStatus, "GET", std::string(Issuer) +
+        "/api/lume/membership/checkout-status?paymentId=payment_lume_fixture%26account%3Dother", true) &&
+        !ValidTarget(Target::MembershipStatus, "GET",
+            "https://account.lumedesktop.com/api/lume/membership/checkout-status?paymentId=payment_lume_fixture", true),
+        "status cannot change host or append identity parameters");
     Expect(!ValidTarget(Target::Token, "POST", "https://auth.lumedesktop.com.evil/api/login/oauth/access_token", true), "host suffix");
     Expect(!ValidTarget(Target::Token, "POST", "https://u@auth.lumedesktop.com/api/login/oauth/access_token", true), "userinfo URL");
     Expect(!ValidTarget(Target::Token, "POST", "http://auth.lumedesktop.com/api/login/oauth/access_token", true), "no TLS downgrade");

@@ -17,14 +17,15 @@ struct Handle {
     Handle& operator=(const Handle&) = delete;
     Handle(Handle&& other) noexcept : value(std::exchange(other.value, nullptr)) {}
 };
+enum class ExitRequest { None, Shell };
 struct Target {
     std::wstring image;
-    bool shell = false;
+    ExitRequest exit = ExitRequest::None;
 };
 struct Process {
     Handle handle;
     DWORD id;
-    bool shell;
+    ExitRequest exit;
     bool terminated = false;
     bool Exited() const { return WaitForSingleObject(handle.value, 0) == WAIT_OBJECT_0; }
 };
@@ -67,6 +68,27 @@ std::wstring Canonical(const fs::path& path) {
     const auto normalized = fs::weakly_canonical(path, error);
     return error ? std::wstring{} : normalized.lexically_normal().wstring();
 }
+// Windows can keep a terminated image in the process list after its last
+// thread exits. Even a query-only open can then return ACCESS_DENIED.
+// Check a fresh snapshot so a process still starting up cannot be mistaken
+// for a stale entry. Never send an exit request to an unverified PID.
+constexpr bool MayBeExited(DWORD error, DWORD threads) {
+    return error == ERROR_ACCESS_DENIED && threads == 0;
+}
+static_assert(MayBeExited(ERROR_ACCESS_DENIED, 0));
+static_assert(!MayBeExited(ERROR_ACCESS_DENIED, 1) && !MayBeExited(ERROR_NOT_ENOUGH_MEMORY, 0));
+
+bool ConfirmNoThreads(DWORD id) {
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (snapshot.value == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot.value, &entry)) return false;
+    do {
+        if (entry.th32ProcessID == id) return entry.cntThreads == 0;
+    } while (Process32NextW(snapshot.value, &entry));
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
 bool Observe(const std::vector<Target>& targets, std::vector<Process>& processes) {
     Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (snapshot.value == INVALID_HANDLE_VALUE) return false;
@@ -85,7 +107,9 @@ bool Observe(const std::vector<Target>& targets, std::vector<Process>& processes
         if (!process.value) {
             process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID);
             if (!process.value) {
-                if (GetLastError() == ERROR_INVALID_PARAMETER) continue;
+                const auto error = GetLastError();
+                if (error == ERROR_INVALID_PARAMETER) continue;
+                if (MayBeExited(error, entry.cntThreads) && ConfirmNoThreads(entry.th32ProcessID)) continue;
                 return false;
             }
         }
@@ -102,12 +126,12 @@ bool Observe(const std::vector<Target>& targets, std::vector<Process>& processes
             return Same(candidate.image, image);
         });
         if (target != targets.end())
-            processes.push_back({std::move(process), entry.th32ProcessID, target->shell, false});
+            processes.push_back({std::move(process), entry.th32ProcessID, target->exit, false});
     } while (Process32NextW(snapshot.value, &entry));
     return GetLastError() == ERROR_NO_MORE_FILES;
 }
 void RequestExit(const Process& process) {
-    if (!process.shell || process.Exited()) return;
+    if (process.exit == ExitRequest::None || process.Exited()) return;
     EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
         const auto& process = *reinterpret_cast<const Process*>(parameter);
         DWORD owner = 0;
@@ -115,6 +139,12 @@ void RequestExit(const Process& process) {
         if (owner != process.id) return TRUE;
         wchar_t name[80]{};
         GetClassNameW(window, name, 80);
+        if (Same(name, L"Lume.Remake.SettingsShell")) {
+            // Both names can host the native settings shell. Its tray command
+            // runs WM_DESTROY cleanup, while WM_CLOSE only hides the window.
+            PostMessageW(window, WM_COMMAND, 0x7402, 0);
+            return FALSE;
+        }
         if (!Same(name, lume::window_ids::TrayClass) && !Same(name, lume::window_ids::ManagerClass)) return TRUE;
         // Old shells consume a quit in WebView before entering their retained
         // native loop. Repeat on subsequent polls until the process really exits.
@@ -134,7 +164,7 @@ InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdo
     while (root.has_relative_path() && !root.has_filename()) root = root.parent_path();
     if (root.empty() || root == root.root_path()) return InstallShutdownResult::InvalidDirectory;
     std::vector<Target> targets;
-    for (const auto* relative : {L"LumeShell.exe", L"LumeLauncher.exe", L"LumeMusicHost.exe",
+    for (const auto* relative : {L"LumeShell.exe", L"LumeRemake.exe", L"LumeLauncher.exe", L"LumeMusicHost.exe",
         L"LumeIconHost.exe", L"LumeMinimizeHost32.exe", L"LumeMinimizeHost64.exe",
         L"wallpaper-runtime\\mpv.exe"}) {
         const auto path = root / relative;
@@ -144,7 +174,9 @@ InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdo
         if (image.size() <= prefix.size() || !Same(image.substr(0, prefix.size()), prefix) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)))
             return InstallShutdownResult::InvalidDirectory;
-        targets.push_back({image, Same(relative, L"LumeShell.exe")});
+        const auto exit = Same(relative, L"LumeShell.exe") || Same(relative, L"LumeRemake.exe") ?
+            ExitRequest::Shell : ExitRequest::None;
+        targets.push_back({image, exit});
     }
     std::vector<Process> processes;
     const auto gracefulDeadline = GetTickCount64() + std::min<DWORD>(timing.gracefulMs, 8000);

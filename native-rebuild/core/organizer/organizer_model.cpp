@@ -51,6 +51,7 @@ bool ValidCollection(const Collection& collection,const TextKey& pathKey){
         (collection.layout!=Layout::Icons&&collection.layout!=Layout::List)||!ValidAccent(collection.accent)||
         collection.iconScale<50||collection.iconScale>120||
         collection.iconSpacing<0||collection.iconSpacing>MaximumIconSpacing||
+        collection.textColor>0xffffff||
         collection.glassSlot<0||collection.glassSlot>MaxGlassSlot||
         (collection.desktopRole!=DesktopRole::None&&collection.desktopRole!=DesktopRole::Applications&&collection.desktopRole!=DesktopRole::Files)||!pathKey)return false;
     std::set<std::string> ids,paths;
@@ -271,7 +272,7 @@ Change MoveTab(State& state,std::string_view tabId,std::size_t to){
         if(next->id!=DefaultCollectionId)next->enabled=previous->enabled;
         next->locked=previous->locked;
         next->frosted=previous->frosted;next->transparent=previous->transparent;next->acrylic=previous->acrylic;next->mode=previous->mode;next->layout=previous->layout;
-        next->iconScale=previous->iconScale;next->iconSpacing=previous->iconSpacing;next->showNames=previous->showNames;
+        next->iconScale=previous->iconScale;next->iconSpacing=previous->iconSpacing;next->showNames=previous->showNames;next->textColor=previous->textColor;
         next->active=visible==newHost?std::string{}:visible;
         previous->parent=newHost;previous->active.clear();previous->bounds.reset();
         if(previous->id!=DefaultCollectionId)previous->enabled=true;
@@ -291,7 +292,7 @@ void SyncGroups(State& state){
         if(tab.parent.empty())continue;
         const auto* host=Find(state,tab.parent);if(!host)continue;
         tab.mode=host->mode;tab.layout=host->layout;tab.frosted=host->frosted;tab.transparent=host->transparent;tab.acrylic=host->acrylic;tab.locked=host->locked;
-        tab.iconScale=host->iconScale;tab.iconSpacing=host->iconSpacing;tab.showNames=host->showNames;
+        tab.iconScale=host->iconScale;tab.iconSpacing=host->iconSpacing;tab.showNames=host->showNames;tab.textColor=host->textColor;
         if(tab.id!=DefaultCollectionId)tab.enabled=true;
         tab.bounds.reset();tab.active.clear();
     }
@@ -397,6 +398,52 @@ Change RemoveItem(State& state,std::string_view collectionId,std::string_view id
     if(item.desktop)DismissDesktopPath(state,item.path);
     return Change::Changed;
 }
+Change RenameItemPaths(State& state,std::string_view oldPath,std::string_view newPath,const TextKey& pathKey){
+    if(!pathKey)return Change::Invalid;
+    const auto oldNormalized=NormalizeLocalPath(oldPath);
+    const auto newNormalized=NormalizeLocalPath(newPath);
+    if(!oldNormalized||*oldNormalized!=oldPath||!newNormalized||*newNormalized!=newPath)return Change::Invalid;
+    const auto oldKey=pathKey(*oldNormalized);
+    if(oldKey.empty()||pathKey(*newNormalized).empty())return Change::Invalid;
+    if(*oldNormalized==*newNormalized)return Change::Unchanged;
+    // Match whole path segments, keeping the original spelling of children.
+    // Case folding can change UTF-8 byte length, so split the original path.
+    const auto depth=std::count(oldPath.begin(),oldPath.end(),'\\');
+    bool changed=false;
+    const auto replace=[&](std::string& path){
+        std::size_t end=0;
+        for(auto level=0;level<=depth;++level){
+            end=path.find('\\',end+1);
+            if(end==std::string::npos)break;
+        }
+        const auto prefix=std::string_view(path).substr(0,end);
+        if(prefix==newPath||pathKey(prefix)!=oldKey)return false;
+        path.replace(0,prefix.size(),*newNormalized);
+        changed=true;return true;
+    };
+    const auto remapList=[&](std::vector<std::string>& paths){
+        std::set<std::string> seen;
+        for(auto& path:paths)replace(path);
+        paths.erase(std::remove_if(paths.begin(),paths.end(),[&](const auto& path){
+            return !seen.insert(pathKey(path)).second;
+        }),paths.end());
+    };
+    auto next=state;
+    for(auto& collection:next.collections){
+        for(auto& item:collection.items)if(replace(item.path)){
+            if(item.kind!=ItemKind::Folder){
+                item.kind=DisplayName(item.path,ItemKind::Shortcut)!=DisplayName(item.path,ItemKind::File)?
+                    ItemKind::Shortcut:ItemKind::File;
+            }
+            item.name=DisplayName(item.path,item.kind);
+        }
+        remapList(collection.dismissed);
+    }
+    remapList(next.newEntries.ignored);
+    if(!changed)return Change::Unchanged;
+    if(!Valid(next,pathKey))return Change::Invalid;
+    state=std::move(next);return Change::Changed;
+}
 Change Reorder(Collection& collection,const std::vector<std::string>& order){
     if(order.size()!=collection.items.size())return Change::Invalid;
     std::unordered_map<std::string_view,std::size_t> positions;positions.reserve(collection.items.size());
@@ -434,10 +481,10 @@ Change Reset(Collection& collection){
     const auto title=collection.desktopRole==DesktopRole::Applications?u8"桌面":collection.desktopRole==DesktopRole::Files?u8"文件":
         collection.id==DefaultCollectionId?u8"桌面收纳":collection.id==NewEntriesDefaultCollectionId?NewEntriesTitle:u8"新建收纳";
     if(collection.title==title&&SameBounds(collection.bounds,{})&&collection.iconScale==70&&
-        collection.iconSpacing==DefaultIconSpacing&&collection.showNames&&collection.accent==Accent::None)
+        collection.iconSpacing==DefaultIconSpacing&&collection.showNames&&collection.accent==Accent::None&&collection.textColor==0xffffff)
         return Change::Unchanged;
     collection.title=title;collection.bounds.reset();
-    collection.iconScale=70;collection.iconSpacing=DefaultIconSpacing;collection.showNames=true;collection.accent=Accent::None;
+    collection.iconScale=70;collection.iconSpacing=DefaultIconSpacing;collection.showNames=true;collection.accent=Accent::None;collection.textColor=0xffffff;
     return Change::Changed;
 }
 namespace {

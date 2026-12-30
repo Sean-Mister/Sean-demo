@@ -32,8 +32,12 @@ struct IslandNotificationSettings {
 // starts a scheduler, or subscribes to notifications from another application.
 class IslandNotificationPreferences final {
 public:
-    IslandNotificationPreferences(settings::IFileStore&, const std::string& islandPreferencesPath);
+    IslandNotificationPreferences(settings::IFileStore&, const std::string& islandPreferencesPath,
+                                  const IslandNotificationSettings& defaults = {});
     std::optional<std::wstring> Handle(std::wstring_view);
+    bool SetUpdateEnabled(bool);
+    bool Save(const IslandNotificationSettings&);
+    bool LoadFailed() const { return loaded_ == "failed"; }
     std::wstring State() const;
     const IslandNotificationSettings& Snapshot() const { return preferences_; }
 private:
@@ -42,6 +46,7 @@ private:
     std::wstring State(bool applied, bool saved) const;
     settings::IFileStore& files_;
     std::string path_;
+    const IslandNotificationSettings defaults_;
     IslandNotificationSettings preferences_;
     std::uint64_t revision_ = 0;
     std::string loaded_ = "fresh";

@@ -1,19 +1,37 @@
 #pragma once
 
 #include <windows.h>
+#include <algorithm>
+#include <cstdint>
 
 namespace lume_glass {
 
-// A persistent capture capability/permission failure must retire the scene,
-// rather than keep sessions alive behind a transparent material fallback.
+// A persistent capture capability/permission failure retires live capture,
+// without preventing a wallpaper-only scene from using the graphics device.
 struct CaptureCompatibilityFailure { HRESULT error; };
+
+// A temporary startup or permission failure must not pin a liquid selection
+// to its wallpaper fallback for the rest of the process lifetime.
+class CaptureFallbackRetry {
+public:
+    void Failed(HRESULT error, std::uint64_t now) noexcept {
+        pending_ = error != HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED);
+        next_ = now + delay_;
+        delay_ = (std::min)(delay_ * 2, std::uint64_t{30000});
+    }
+    bool Due(std::uint64_t now) const noexcept { return pending_ && now >= next_; }
+    void Reset() noexcept { pending_ = false; next_ = 0; delay_ = 1000; }
+private:
+    bool pending_ = false;
+    std::uint64_t next_ = 0, delay_ = 1000;
+};
 
 // Known system conditions that will not recover on the next capture attempt.
 // Keep the classification and the diagnostic guidance together.
 inline constexpr const char* PersistentCaptureFailureDetails(HRESULT error) noexcept {
     switch (error) {
     case HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED):
-        return "reason=capture-service-disabled fallback=transparent retry=off "
+        return "reason=capture-service-disabled fallback=wallpaper-frost retry=off "
                "action=check Windows CaptureService startup type and restart Windows after restoring it";
     default:
         return nullptr;

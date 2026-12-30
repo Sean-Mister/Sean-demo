@@ -12,6 +12,7 @@ struct Preferences {
     int autoHideDelay = 5;
     bool showIconsOnAnyInput = true;
     bool manuallyHidden = false;
+    bool fullyHidden = false;
 };
 bool Valid(const Preferences&) noexcept;
 
@@ -26,7 +27,8 @@ struct Observation {
     int mouseY = 0;
 };
 
-enum class Change { None, HideAutomatically, RestoreAutomatically, HideManually, ShowManually, RestoreOnStop };
+enum class Change { None, HideAutomatically, RestoreAutomatically, HideManually, ShowManually, RestoreOnStop,
+                    HideFully, RestoreFully };
 bool MakesVisible(Change) noexcept;
 
 // Only confirmed visibility changes advance state. The platform owns discovery,
@@ -44,11 +46,13 @@ public:
     Change Stop(const Observation&) const noexcept;
     void Confirm(Change, const Observation&) noexcept;
     std::optional<std::uint32_t> NextWake(const Observation&) const noexcept;
-    bool AutoHidden() const noexcept { return autoHidden_; }
+    bool AutoHidden() const noexcept { return hiddenBy_ == Owner::Idle; }
+    bool FullyHidden() const noexcept { return hiddenBy_ == Owner::Full; }
 
 private:
+    enum class Owner { None, Idle, Manual, Full };
     Preferences preferences_;
-    bool autoHidden_ = false;
+    Owner hiddenBy_ = Owner::None;
     std::uint32_t hiddenAt_ = 0;
     std::uint32_t inputAtHide_ = 0;
     int mouseXAtHide_ = 0;

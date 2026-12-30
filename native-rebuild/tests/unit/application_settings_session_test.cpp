@@ -45,7 +45,8 @@ struct Transport final : IUpdateTransport {
         if (throwOnFetch) throw std::runtime_error("transport failure");
         if (offline) return {{}, "update-offline"};
         if (current) return {R"({"version":"1.0.1"})", {}};
-        return {R"({"version":"1.2.0","downloadUrl":"https://lumedesktop.com/electron.exe"})", {}};
+        // A newer manifest reaches the runtime compatibility check instead of the current-version shortcut.
+        return {R"({"version":"99.0.0","downloadUrl":"https://lumedesktop.com/electron.exe"})", {}};
     }
 };
 template<class Predicate> bool Pump(Predicate done) {
@@ -59,6 +60,22 @@ template<class Predicate> bool Pump(Predicate done) {
     return true;
 }
 nlohmann::json Json(const std::wstring& text) { return nlohmann::json::parse(text); }
+using Performance = Preferences::PerformanceSettings;
+Performance CustomPerformance(const char* fullscreen) {
+    return {fullscreen, "pause", "pause", "pause", "ignore", true, "all", "foreground"};
+}
+ApplicationSettingsPageCommand PerformanceCommand(const Performance& settings) {
+    ApplicationSettingsPageCommand command{ApplicationSettingsAction::PerformanceSettings};
+    command.performanceSettings = settings;
+    return command;
+}
+bool HasPerformance(const nlohmann::json& state, const Performance& settings) {
+    return !state.contains("balancedMode") && state.at("performanceSettings") == nlohmann::json{
+        {"fullscreenBehavior", settings.fullscreenBehavior}, {"focusBehavior", settings.focusBehavior},
+        {"batteryBehavior", settings.batteryBehavior}, {"powerSaverBehavior", settings.powerSaverBehavior},
+        {"remoteDesktopBehavior", settings.remoteDesktopBehavior}, {"restartAfterLockScreen", settings.restartAfterLockScreen},
+        {"displayPausePolicy", settings.displayPausePolicy}, {"algorithm", settings.algorithm}};
+}
 void VerifyDataDirectoryChoice() {
     const auto owner = GetCurrentThreadId();
     const std::string active = "C:\\Lume\\Data", target = "D:\\我的数据";
@@ -172,6 +189,72 @@ void VerifyDefaultAutostartBoundary() {
     Check(session.Restore() && Pump([&] { return !session.HasWork(); }) &&
           !session.Preferences().autostart && Json(session.State()).at("error") == "" &&
           file->value.status == ReadStatus::Missing, "默认验证适配器保持只读隔离边界");
+    auto deferredFile = std::make_shared<File>();
+    deferredFile->value = {};
+    auto deferredStartup = std::make_shared<Startup>();
+    ApplicationSettingsOptions deferred;
+    deferred.restoreStartup = false;
+    deferred.testPorts = {deferredFile, deferredStartup, std::make_shared<Transport>(),
+                          L"C:\\Lumedesktop\\LumeRemake.exe"};
+    ApplicationSettingsSession deferredSession(GetModuleHandleW(nullptr), deferred, {}, [](bool) { return true; });
+    Check(deferredSession.Restore() && Pump([&] { return !deferredSession.HasWork(); }) &&
+          deferredStartup->writes == 0 && deferredFile->value.status == ReadStatus::Missing,
+          "可选关闭首次启动时的默认自启补写");
+    Check(deferredSession.HandlePage({ApplicationSettingsAction::Language, "en"}) &&
+          Pump([&] { return !deferredSession.HasWork(); }) && deferredStartup->writes == 0 &&
+          DecodePreferences(deferredFile->value.bytes).preferences.language == "en" &&
+          !DecodePreferences(deferredFile->value.bytes).preferences.autostart,
+          "关闭默认注册的会话只切换语言时保存真实的未注册自启状态");
+    Check(deferredSession.HandlePage({ApplicationSettingsAction::Autostart, {}, true}) &&
+          Pump([&] { return !deferredSession.HasWork(); }) && deferredStartup->writes == 1 &&
+          deferredStartup->value.exists && DecodePreferences(deferredFile->value.bytes).preferences.autostart,
+          "关闭启动恢复补写时仍允许用户显式开启自启");
+    deferredSession.JoinShutdown();
+
+    const auto remakeFile = std::make_shared<File>();
+    remakeFile->value = {};
+    const auto remakeStartup = std::make_shared<Startup>();
+    ApplicationSettingsOptions remake;
+    remake.startupValueName = remake.startupProductName = L"Lumedesktop";
+    remake.testPorts = {remakeFile, remakeStartup, std::make_shared<Transport>(), L"C:\\Program Files\\LumeRemake\\LumeRemake.exe"};
+    const auto tray = EnabledStartupEntry(L"\"C:\\Program Files\\LumeRemake\\LumeRemake.exe\" --tray-only");
+    {
+        ApplicationSettingsSession first(GetModuleHandleW(nullptr), remake, {}, [](bool) { return true; });
+        Check(first.Restore() && Pump([&] { return !first.HasWork(); }) &&
+              SameStartupEntry(remakeStartup->value, tray) && first.Preferences().autostart &&
+              DecodePreferences(remakeFile->value.bytes).preferences.autostart,
+              "Lumedesktop 首次启动默认注册静默登录命令");
+        Check(first.HandlePage({ApplicationSettingsAction::Autostart, {}, false}) &&
+              Pump([&] { return !first.HasWork(); }) && !remakeStartup->value.exists,
+              "用户可主动关闭开机启动");
+        Check(first.HandlePage({ApplicationSettingsAction::Language, "en"}) &&
+              Pump([&] { return !first.HasWork(); }), "关闭后切换语言");
+        first.JoinShutdown();
+    }
+    const int writes = remakeStartup->writes;
+    ApplicationSettingsSession reopened(GetModuleHandleW(nullptr), remake, {}, [](bool) { return true; });
+    Check(reopened.Restore() && Pump([&] { return !reopened.HasWork(); }) &&
+          !reopened.Preferences().autostart && remakeStartup->writes == writes && !remakeStartup->value.exists,
+          "重启尊重手动关闭，不重新注册");
+    const auto custom = CustomPerformance("ignore");
+    Check(reopened.HandlePage(PerformanceCommand(custom)) && Pump([&] { return !reopened.HasWork(); }) &&
+          reopened.PerformanceSettings() == custom, "保存通用分组之外的性能偏好");
+    const auto previous = remakeFile->value.bytes;
+    const auto reset = [&] {
+        return reopened.HandlePage({ApplicationSettingsAction::ResetLanguageAndAutostart}) &&
+            Pump([&] { return !reopened.HasWork(); });
+    };
+    remakeFile->fail = true;
+    Check(reset() && !remakeStartup->value.exists && !reopened.Preferences().autostart &&
+          reopened.Preferences().language == "en" && remakeFile->value.bytes == previous,
+          "恢复偏好失败时保留语言并回滚启动项");
+    remakeFile->fail = false;
+    Check(reset() && SameStartupEntry(remakeStartup->value, tray) && reopened.Preferences().autostart &&
+          reopened.Preferences().language == Preferences{}.language, "重置偏好恢复语言与默认开启的自启");
+    const auto persisted = DecodePreferences(remakeFile->value.bytes).preferences;
+    Check(persisted.language == Preferences{}.language && persisted.autostart && persisted.performanceSettings == custom,
+          "恢复偏好不修改已保存的性能设置");
+    reopened.JoinShutdown();
 }
 void VerifyRuntimeErrorAtPageBoundary() {
     auto file = std::make_shared<File>();
@@ -183,53 +266,62 @@ void VerifyRuntimeErrorAtPageBoundary() {
     ApplicationSettingsOptions options;
     options.verification = true;
     options.testPorts = {file, startup, transport, L"C:\\Lume\\LumeShell.exe"};
-    bool runtime = true;
+    const Performance confirmed{};
+    const auto requested = CustomPerformance("ignore");
+    auto runtime = confirmed;
     int calls = 0;
     bool expectMismatch = false;
     ApplicationSettingsSession session(GetModuleHandleW(nullptr), options, [&](const std::wstring& text) {
-        if (expectMismatch) Check(Json(text).at("error") == "balanced-rollback",
+        if (expectMismatch) Check(Json(text).at("error") == "performance-rollback" && HasPerformance(Json(text), confirmed),
                                   "UI completion notifications retain unresolved runtime errors");
-    }, [&](bool enabled) {
+    }, [&](const Performance& settings) {
+        Check(settings == (calls == 0 ? requested : confirmed), "runtime receives the full requested or rollback policy");
         if (++calls == 2) return false;
-        runtime = enabled;
+        runtime = settings;
         return true;
     });
-    Check(session.HandlePage({ApplicationSettingsAction::BalancedMode, {}, false}).has_value() &&
-          Pump([&] { return !session.HasWork(); }) && !runtime && session.BalancedMode() &&
-          Json(session.State()).at("error") == "balanced-rollback", "page fixture has a real no-effect rollback failure");
+    Check(session.HandlePage(PerformanceCommand(requested)).has_value() &&
+          Pump([&] { return !session.HasWork(); }) && calls == 2 && runtime == requested &&
+          session.PerformanceSettings() == confirmed && HasPerformance(Json(session.State()), confirmed) &&
+          HasPerformance(nlohmann::json::parse(file->value.bytes), confirmed) &&
+          Json(session.State()).at("error") == "performance-rollback", "page fixture has a real no-effect rollback failure");
     file->fail = false;
     expectMismatch = true;
     const auto saving = session.HandlePage({ApplicationSettingsAction::Language, "en"});
-    Check(saving && Json(*saving).at("busy") && Json(*saving).at("error") == "balanced-rollback",
+    Check(saving && Json(*saving).at("busy") && Json(*saving).at("error") == "performance-rollback",
           "enqueue cannot temporarily erase an unresolved runtime error");
     Check(Pump([&] { return !session.HasWork(); }) && session.Preferences().language == "en" &&
-          Json(session.State()).at("error") == "balanced-rollback", "language completion retains runtime mismatch");
+          Json(session.State()).at("error") == "performance-rollback", "language completion retains runtime mismatch");
     const auto checking = session.HandlePage({ApplicationSettingsAction::CheckUpdate});
-    Check(checking && Json(*checking).at("error") == "balanced-rollback" &&
+    Check(checking && Json(*checking).at("error") == "performance-rollback" &&
           Pump([&] { return transport->entered.load(); }), "checking reply retains runtime mismatch");
     const auto concurrent = session.HandlePage({ApplicationSettingsAction::Language, "zh-CN"});
-    Check(concurrent && Json(*concurrent).at("error") == "balanced-rollback",
+    Check(concurrent && Json(*concurrent).at("error") == "performance-rollback",
           "busy rejection cannot replace the runtime mismatch");
     transport->release = true;
     Check(Pump([&] { return !session.HasWork(); }) && Json(session.State()).at("update").at("status") == "current" &&
-          Json(session.State()).at("error") == "balanced-rollback" && calls == 2,
+          Json(session.State()).at("error") == "performance-rollback" && calls == 2 && runtime == requested,
           "successful read-only update result cannot clear or repair runtime state");
     transport->throwOnFetch = true;
     Check(session.HandlePage({ApplicationSettingsAction::CheckUpdate}).has_value() &&
-          Pump([&] { return !session.HasWork(); }) && Json(session.State()).at("error") == "balanced-rollback",
+          Pump([&] { return !session.HasWork(); }) && Json(session.State()).at("error") == "performance-rollback",
           "an unrelated worker exception cannot mask the unresolved runtime error");
     expectMismatch = false;
-    const auto applying = session.HandlePage({ApplicationSettingsAction::BalancedMode, {}, true});
-    Check(applying && Json(*applying).at("error") == "balanced-rollback",
-          "balanced retry does not claim recovery before the port has completed");
-    Check(Pump([&] { return !session.HasWork(); }) && runtime && calls == 3 &&
-          Json(session.State()).at("error") == "", "confirmed explicit balanced reapply clears the UI error");
+    const auto applying = session.HandlePage(PerformanceCommand(confirmed));
+    Check(applying && Json(*applying).at("error") == "performance-rollback",
+          "performance retry does not claim recovery before the port has completed");
+    Check(Pump([&] { return !session.HasWork(); }) && runtime == confirmed && calls == 3 &&
+          session.PerformanceSettings() == confirmed && Json(session.State()).at("error") == "",
+          "confirmed explicit performance reapply clears the UI error");
 }
 void VerifyPreferenceSaveOnExit() {
-    for (const auto action : {ApplicationSettingsAction::Language, ApplicationSettingsAction::BalancedMode,
+    const auto requested = CustomPerformance("pause");
+    Preferences initial;
+    initial.performanceSettings.fullscreenBehavior = "ignore";
+    for (const auto action : {ApplicationSettingsAction::Language, ApplicationSettingsAction::PerformanceSettings,
                               ApplicationSettingsAction::Autostart, ApplicationSettingsAction::UpdateReminders}) {
         auto file = std::make_shared<File>();
-        file->value = {ReadStatus::Loaded, EncodePreferences({"zh-CN", false, true})};
+        file->value = {ReadStatus::Loaded, EncodePreferences(initial)};
         auto startup = std::make_shared<Startup>();
         startup->value = EnabledStartupEntry(*StartupCommand(L"C:/Lume/LumeShell.exe"));
         ApplicationSettingsOptions options; options.verification = true;
@@ -237,14 +329,17 @@ void VerifyPreferenceSaveOnExit() {
         std::atomic<bool> entered{false}, release{false};
         int notifications = 0;
         ApplicationSettingsSession session(GetModuleHandleW(nullptr), options,
-            [&](const std::wstring&) { ++notifications; }, [&](bool enabled) {
-                if (enabled) { entered = true; while (!release) std::this_thread::yield(); }
+            [&](const std::wstring&) { ++notifications; }, [&](const Performance& settings) {
+                Check(settings == requested, "worker applies all performance fields before exit");
+                entered = true;
+                while (!release) std::this_thread::yield();
                 return true;
             });
-        Check(session.HandlePage({action, "en", action == ApplicationSettingsAction::BalancedMode}).has_value(),
-              "setting accepted immediately before exit");
-        if (action == ApplicationSettingsAction::BalancedMode)
-            Check(Pump([&] { return entered.load(); }), "balanced save is deterministically in flight at exit");
+        const bool performance = action == ApplicationSettingsAction::PerformanceSettings;
+        const auto command = performance ? PerformanceCommand(requested) : ApplicationSettingsPageCommand{action, "en", false};
+        Check(session.HandlePage(command).has_value(), "setting accepted immediately before exit");
+        if (performance)
+            Check(Pump([&] { return entered.load(); }), "performance save is deterministically in flight at exit");
         session.Shutdown();
         std::thread finishRuntime([&] { Sleep(20); release = true; });
         session.FlushPreferences();
@@ -255,15 +350,18 @@ void VerifyPreferenceSaveOnExit() {
         Check(saved.error.empty() && notifications == 0, "exit save commits without late UI notifications");
         Check(action != ApplicationSettingsAction::Language || saved.preferences.language == "en",
               "language accepted before exit survives restart");
-        Check(action != ApplicationSettingsAction::BalancedMode || saved.preferences.balancedMode,
-              "in-flight balanced change survives restart");
+        const auto persisted = nlohmann::json::parse(file->value.bytes);
+        const auto& expected = performance ? requested : initial.performanceSettings;
+        Check(persisted.at("version") == 6 && HasPerformance(persisted, expected) &&
+              saved.preferences.performanceSettings == expected, "complete performance policy survives exit");
         Check(action != ApplicationSettingsAction::Autostart || !saved.preferences.autostart,
               "unchecked autostart accepted before exit survives restart");
         Check(action != ApplicationSettingsAction::UpdateReminders || !saved.preferences.updateReminders,
               "turning off update reminders before exit survives restart");
-        ApplicationSettingsSession restored(GetModuleHandleW(nullptr), options, {}, [](bool) { return true; });
+        ApplicationSettingsSession restored(GetModuleHandleW(nullptr), options, {}, [](const Performance&) { return true; });
         Check(restored.Preferences().language == saved.preferences.language &&
-              restored.Preferences().balancedMode == saved.preferences.balancedMode &&
+              restored.PerformanceSettings() == saved.preferences.performanceSettings &&
+              HasPerformance(Json(restored.State()), expected) &&
               restored.Preferences().autostart == saved.preferences.autostart &&
               restored.Preferences().updateReminders == saved.preferences.updateReminders,
               "new settings session reads all final preferences");
@@ -271,6 +369,11 @@ void VerifyPreferenceSaveOnExit() {
 }
 }
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--startup-isolation-only") {
+        VerifyDefaultAutostartBoundary();
+        std::cout << "application settings startup isolation passed\n";
+        return 0;
+    }
     VerifyDataDirectoryChoice();
     if (argc == 2 && std::string_view(argv[1]) == "--data-directory-only") {
         std::cout << "application settings data directory session passed\n";
@@ -287,9 +390,12 @@ int main(int argc, char** argv) {
     options.testPorts = {file, startup, transport, L"C:\\Lume Native\\LumeShell.exe"};
     startup->value = EnabledStartupEntry(*StartupCommand(options.testPorts.executablePath));
     const auto owner = GetCurrentThreadId();
-    std::atomic<int> balancedCalls{0};
-    std::atomic<bool> balancedEntered{false}, balancedRelease{true};
-    bool runtime = true;
+    std::atomic<int> performanceCalls{0};
+    std::atomic<bool> performanceEntered{false}, performanceRelease{true};
+    Performance migrated;
+    migrated.fullscreenBehavior = "ignore";
+    const auto requested = CustomPerformance("pause");
+    Performance runtime;
     int notifications = 0;
     std::uint64_t lastRevision = 0;
     ApplicationSettingsSession session(GetModuleHandleW(nullptr), options, [&](const std::wstring& text) {
@@ -298,43 +404,51 @@ int main(int argc, char** argv) {
         Check(json.at("revision").get<std::uint64_t>() > lastRevision, "notifications have increasing revisions");
         lastRevision = json.at("revision").get<std::uint64_t>();
         ++notifications;
-    }, [&](bool enabled) {
-        Check(GetCurrentThreadId() != owner, "Restore and balanced changes never wait on the UI thread");
-        ++balancedCalls; balancedEntered = true;
-        while (!balancedRelease) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        runtime = enabled;
+    }, [&](const Performance& settings) {
+        Check(GetCurrentThreadId() != owner, "Restore and performance changes never wait on the UI thread");
+        ++performanceCalls; performanceEntered = true;
+        while (!performanceRelease) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        runtime = settings;
         return true;
     });
     Check(session.Preferences().language == "en" && !session.BalancedMode() &&
-          session.Preferences().autostart && balancedCalls == 0, "构造阶段保留保存的意图但不触碰运行时");
+          session.PerformanceSettings() == migrated && HasPerformance(Json(session.State()), migrated) &&
+          session.Preferences().autostart && performanceCalls == 0, "构造阶段迁移旧版全屏偏好但不触碰运行时");
     Check(transport->calls == 0 && startup->writes == 0, "construction never checks updates or writes Run");
     Check(startup->reads == 0 && notifications == 0, "constructor only loads the file and never calls UI");
     Check(session.Restore(), "restore queues independent worker");
-    Check(Pump([&] { return !session.HasWork(); }) && balancedCalls == 1 && !runtime &&
+    Check(Pump([&] { return !session.HasWork(); }) && performanceCalls == 1 && runtime == migrated &&
           startup->reads > 0 && session.Preferences().autostart && startup->writes == 0 && transport->calls == 0,
-          "restore reads real Run state and applies balanced preferences without any registration or network writes");
+          "restore reads real Run state and applies migrated preferences without any registration or network writes");
 
     lume::ui::ApplicationSettingsPageCommand scale;
     scale.action=ApplicationSettingsAction::InterfaceScale;scale.scalePercent=50;
     Check(session.HandlePage(scale).has_value()&&Pump([&]{return !session.HasWork();})&&
           session.Preferences().interfaceScale==50&&DecodePreferences(file->value.bytes).preferences.interfaceScale==50,
           "interface scale reaches the settings worker and persists independently of wallpaper policy");
+    const auto upgraded = nlohmann::json::parse(file->value.bytes);
+    Check(upgraded.at("version") == 6 && HasPerformance(upgraded, migrated),
+          "first save migrates the old fullscreen intent without writing the legacy switch");
     file->fail=true;scale.scalePercent=75;
     Check(session.HandlePage(scale).has_value()&&Pump([&]{return !session.HasWork();})&&
           session.Preferences().interfaceScale==50,"scale save failure publishes the old confirmed scale for window rollback");
     file->fail=false;scale.scalePercent=75;
     Check(session.HandlePage(scale).has_value()&&Pump([&]{return !session.HasWork();})&&
           session.Preferences().interfaceScale==75,"scale can restore the original layout");
-    balancedEntered = false; balancedRelease = false;
+    performanceEntered = false; performanceRelease = false;
     const auto start = GetTickCount64();
-    Check(session.HandlePage({ApplicationSettingsAction::BalancedMode, {}, true}).has_value(), "balanced action accepted");
+    Check(session.HandlePage(PerformanceCommand(requested)).has_value(), "performance action accepted");
     Check(GetTickCount64() - start < 100, "UI does not wait on a slow wallpaper port");
-    Check(Pump([&] { return balancedEntered.load(); }), "worker reaches runtime port");
-    Check(Json(session.State()).at("busy") && !session.BalancedMode(), "pending change preserves confirmed snapshot");
+    Check(Pump([&] { return performanceEntered.load(); }), "worker reaches runtime port");
+    Check(Json(session.State()).at("busy") && session.PerformanceSettings() == migrated &&
+          HasPerformance(Json(session.State()), migrated), "pending change preserves confirmed snapshot");
     Check(session.HandlePage({ApplicationSettingsAction::Language, "zh-CN"}).has_value() &&
-          session.Preferences().language == "en", "concurrent mutation cannot overtake in-flight balanced transaction");
-    balancedRelease = true;
-    Check(Pump([&] { return !session.HasWork(); }) && session.BalancedMode() && runtime, "worker completion publishes confirmed value");
+          session.Preferences().language == "en", "concurrent mutation cannot overtake in-flight performance transaction");
+    performanceRelease = true;
+    Check(Pump([&] { return !session.HasWork(); }) && performanceCalls == 2 && runtime == requested &&
+          session.PerformanceSettings() == requested && HasPerformance(Json(session.State()), requested) &&
+          DecodePreferences(file->value.bytes).preferences.performanceSettings == requested,
+          "worker completion publishes and persists the confirmed performance settings");
 
     Check(session.HandlePage({ApplicationSettingsAction::CheckUpdate}).has_value(), "manual update check accepted");
     Check(Pump([&] { return transport->entered.load(); }), "manual check executes asynchronously");
@@ -373,7 +487,8 @@ int main(int argc, char** argv) {
     std::atomic<int> portCalls{0};
     int lateNotifications = 0;
     ApplicationSettingsSession stopping(GetModuleHandleW(nullptr), options,
-        [&](const std::wstring&) { ++lateNotifications; }, [&](bool) {
+        [&](const std::wstring&) { ++lateNotifications; }, [&](const Performance& settings) {
+            Check(settings == requested, "restore reads every persisted performance setting");
             ++portCalls;
             portEntered = true;
             while (!actorStopped) std::this_thread::sleep_for(std::chrono::milliseconds(1));

@@ -21,7 +21,7 @@ inline constexpr int kMaximumHeight = 720;
 inline constexpr int kCompactWidth = 400;
 inline constexpr int kCompactHeight = 190;
 inline constexpr int kSquareSize = 190;
-// Solid is an opaque dark panel without glass ("普通"). New calendars start on liquid glass.
+// Solid is an opaque dark panel without glass ("普通").
 enum class Material { LiquidGlass, FrostedGlass, Solid, None, Acrylic };
 struct Rgba { int rgb = 0xffffff; int alpha = 255; };
 struct Profile {
@@ -32,7 +32,7 @@ struct Profile {
     bool hasPosition = false;
 };
 struct Appearance {
-    Material material = Material::LiquidGlass;
+    Material material = Material::FrostedGlass;
     Rgba textColor{};
     Rgba highlightColor{0x0a84ff,255};
     // Background of the solid material; choosing it switches to that material.
@@ -46,12 +46,14 @@ struct Preferences {
     std::array<Profile,kThemeCount> profiles{{{0,0,kCompactWidth,kCompactHeight,false},
         {0,0,kCompactWidth,kCompactHeight,false}, {0,0,kCompactWidth,kCompactHeight,false}, {},
         {0,0,kSquareSize,kSquareSize,false}, {0,0,kSquareSize,kSquareSize,false},
-        {0,0,kSquareSize,kSquareSize,false}, {0,0,kSquareSize,kSquareSize,false}}};
+        {0,0,kSquareSize,kSquareSize,false}, {0,0,kSquareSize,kSquareSize,false},
+        {0,0,kSquareSize,kSquareSize,false}}};
     // The square themes: white text with the date in red.
     std::array<Appearance,kThemeCount> appearances{{
-        {}, {}, {Material::LiquidGlass,{0xffffff,255},{0xff453a,255},{0x000000,255}}, {},
-        {Material::LiquidGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}}, {Material::LiquidGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}},
-        {Material::LiquidGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}}, {Material::LiquidGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}}
+        {}, {}, {Material::FrostedGlass,{0xffffff,255},{0xff453a,255},{0x000000,255}}, {},
+        {Material::FrostedGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}}, {Material::FrostedGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}},
+        {Material::FrostedGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}}, {Material::FrostedGlass,{0xffffff,255},{0xff453a,255},{0x2c2c2e,255}},
+        {Material::FrostedGlass,{0xffffff,255},{0x009aff,255},{0x18181a,255}}
     }};
     Profile* Active() noexcept;
     const Profile* Active() const noexcept;

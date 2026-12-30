@@ -20,17 +20,28 @@ std::shared_ptr<const WidgetBitmap> Icon(W kind) {
     const auto index=static_cast<std::size_t>(kind);
     if(index>=icons.size()||attempted[index])return index<icons.size()?icons[index]:nullptr;
     attempted[index]=true;
-    wchar_t executable[32768]{};const auto length=GetModuleFileNameW(nullptr,executable,32768);
-    if(!length||length>=32768)return {};
     const auto name=dynamic_island::CompactWidgetId(kind);
-    const auto file=std::filesystem::path(executable).parent_path()/L"ui/assets/icons/island-compact"/
-        (std::wstring(name.begin(),name.end())+L".png");
     ComPtr<IWICImagingFactory> factory;ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapFrameDecode> frame;ComPtr<IWICFormatConverter> convert;
     UINT width=0,height=0;
-    if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))||
-       FAILED(factory->CreateDecoderFromFilename(file.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&decoder))||
-       FAILED(decoder->GetFrame(0,&frame))||FAILED(frame->GetSize(&width,&height))||
+    if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))return {};
+    const auto resourceName=L"ISLAND_COMPACT_"+std::wstring(name.begin(),name.end());
+    const auto resource=FindResourceW(nullptr,resourceName.c_str(),RT_RCDATA);
+    if(resource){
+        const auto size=SizeofResource(nullptr,resource);
+        const auto bytes=static_cast<BYTE*>(LockResource(LoadResource(nullptr,resource)));
+        if(!bytes||!size||FAILED(factory->CreateStream(&stream))||
+           FAILED(stream->InitializeFromMemory(bytes,size))||
+           FAILED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnLoad,&decoder)))return {};
+    }else{
+        wchar_t executable[32768]{};const auto length=GetModuleFileNameW(nullptr,executable,32768);
+        if(!length||length>=32768)return {};
+        const auto file=std::filesystem::path(executable).parent_path()/L"ui/assets/icons/island-compact"/
+            (std::wstring(name.begin(),name.end())+L".png");
+        if(FAILED(factory->CreateDecoderFromFilename(file.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&decoder)))return {};
+    }
+    if(FAILED(decoder->GetFrame(0,&frame))||FAILED(frame->GetSize(&width,&height))||
        width!=64||height!=64||FAILED(factory->CreateFormatConverter(&convert))||
        FAILED(convert->Initialize(frame.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))return {};
     auto bitmap=std::make_shared<WidgetBitmap>();bitmap->width=width;bitmap->height=height;
@@ -58,16 +69,18 @@ std::wstring Rate(double number) {
     swprintf_s(value,L"%.1f %s",number/(mega?1048576:1024),mega?L"MB/s":L"KB/s");return value;
 }
 }
-void CompactData::Refresh() {
+void CompactData::Refresh(bool needPower, bool needDisk) {
     GetLocalTime(&time);const auto now=GetTickCount64();
-    if(refreshed&&now-refreshed<1000)return;refreshed=now;
-    SYSTEM_POWER_STATUS power{};battery.reset();hasBattery=false;plugged=false;charging=false;
-    if(GetSystemPowerStatus(&power)) {
-        hasBattery=power.BatteryFlag!=255&&!(power.BatteryFlag&128);plugged=power.ACLineStatus==1;
-        charging=hasBattery&&(power.BatteryFlag&8)!=0;
-        if(hasBattery&&power.BatteryLifePercent<=100)battery=power.BatteryLifePercent;
+    if(needPower&&(!powerAt||now-powerAt>=1000)) {
+        powerAt=now;
+        SYSTEM_POWER_STATUS power{};battery.reset();hasBattery=false;plugged=false;charging=false;
+        if(GetSystemPowerStatus(&power)) {
+            hasBattery=power.BatteryFlag!=255&&!(power.BatteryFlag&128);plugged=power.ACLineStatus==1;
+            charging=hasBattery&&(power.BatteryFlag&8)!=0;
+            if(hasBattery&&power.BatteryLifePercent<=100)battery=power.BatteryLifePercent;
+        }
     }
-    if(!diskAt||now-diskAt>=15000) {
+    if(needDisk&&(!diskAt||now-diskAt>=15000)) {
         diskAt=now;disk.reset();wchar_t directory[MAX_PATH]{},volume[MAX_PATH]{};ULARGE_INTEGER total{},free{};
         if(GetWindowsDirectoryW(directory,MAX_PATH)&&GetVolumePathNameW(directory,volume,MAX_PATH)&&
            GetDiskFreeSpaceExW(volume,nullptr,&total,&free)&&total.QuadPart)
@@ -82,7 +95,7 @@ CompactValue ReadCompact(W kind,const CompactData& data,const dynamic_island::We
     const auto weekday=english?en[t.wDayOfWeek%7]:zh[t.wDayOfWeek%7];
     const double day=(t.wHour*3600.+t.wMinute*60.+t.wSecond)/86400.;
     wchar_t value[48]{};
-    const bool fresh=metrics&&GetTickCount64()-metrics->monotonicMillis<6000;
+    const bool fresh=CompactSampleFresh(metrics);
     switch(kind) {
     case W::None:return {};
     case W::Lunar:{const auto lunar=calendar::LookupLunar(date);return lunar.lunarDate.empty()?CompactValue{}:Text(Wide(lunar.lunarDate),0xffb875);}
@@ -128,16 +141,17 @@ CompactValue ReadCompact(W kind,const CompactData& data,const dynamic_island::We
     }
 }
 void DrawCompact(WidgetCanvas& c,W kind,WidgetRect r,const CompactData& data,const dynamic_island::Weather& weather,
-    const std::optional<performance::Snapshot>& metrics,bool english,float alpha,bool right) {
+    const std::optional<performance::Snapshot>& metrics,bool english,float alpha,bool right,bool centered) {
     if(kind==W::None||alpha<=.01f)return;
     const auto value=ReadCompact(kind,data,weather,metrics,english);
-    const auto alignedX=[&](float width){return right?r.x+r.width-width:r.x;};
+    const auto alignedX=[&](float width){return centered?r.x+(r.width-width)/2:right?r.x+r.width-width:r.x;};
     const float cy=r.y+r.height/2;
     const bool meter=(kind>=W::DayProgress&&kind<=W::YearProgress)||
         kind==W::Cpu||kind==W::Memory||kind==W::Disk||kind==W::CpuMemory||kind==W::Battery;
     if(meter){
         if(!value.available&&!value.secondProgress){
-            c.Text(L"N/A",r,10,0x929292,alpha,WidgetTextWeight::Medium,right?WidgetTextAlign::Right:WidgetTextAlign::Left);
+            c.Text(L"N/A",r,10,0x929292,alpha,WidgetTextWeight::Medium,
+                centered?WidgetTextAlign::Center:right?WidgetTextAlign::Right:WidgetTextAlign::Left);
             return;
         }
         const float radius=11,cx=alignedX(radius*2)+radius;
@@ -147,18 +161,6 @@ void DrawCompact(WidgetCanvas& c,W kind,WidgetRect r,const CompactData& data,con
             c.AnnularSector(cx,cy,5,7,0,360,0x353535,alpha);
             if(value.secondProgress)c.AnnularSector(cx,cy,5,7,0,static_cast<float>(*value.secondProgress*360),0xffd36e,alpha);
         }else c.Text(value.text,{cx-9,cy-6,18,12},6.5f,0xffffff,alpha,WidgetTextWeight::Bold,WidgetTextAlign::Center);
-        return;
-    }
-    if(kind==W::Clock){
-        const float cx=alignedX(24)+12;constexpr double pi=3.141592653589793;
-        for(int i=0;i<4;++i){
-            const double a=i*pi/2;
-            c.Line(cx+static_cast<float>(std::sin(a))*9,cy-static_cast<float>(std::cos(a))*9,
-                   cx+static_cast<float>(std::sin(a))*11,cy-static_cast<float>(std::cos(a))*11,0x909090,alpha,1.5f);
-        }
-        for(const auto hand:{std::pair<double,float>{(data.time.wHour%12+data.time.wMinute/60.)*pi/6,5.f},
-            std::pair<double,float>{data.time.wMinute*pi/30,8.f}})
-            c.Line(cx,cy,cx+static_cast<float>(std::sin(hand.first))*hand.second,cy-static_cast<float>(std::cos(hand.first))*hand.second,0xffffff,alpha,1.5f);
         return;
     }
     if(kind==W::Power){

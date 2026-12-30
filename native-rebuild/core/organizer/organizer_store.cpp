@@ -83,6 +83,7 @@ bool Encode(const State& state,std::string& output){
             row["iconScale"]=collection.iconScale;
             row["iconSpacing"]=collection.iconSpacing;
             row["showNames"]=collection.showNames;
+            if(collection.textColor!=0xffffff)row["textColor"]=collection.textColor;
             if(collection.accent!=Accent::None)row["accent"]=AccentName(collection.accent);
             if(collection.desktopRole!=DesktopRole::None)
                 row["desktopRole"]=collection.desktopRole==DesktopRole::Applications?"applications":"files";
@@ -162,7 +163,7 @@ bool Decode(std::string_view text,State& output,const TextKey& pathKey){
         }
         for(const auto& input:rows){
             if(!HasKeys(input,{"id","version","title","bounds","enabled","mode","layout","items"},
-                    {"locked","frosted","transparent","acrylic","parent","active","iconScale","iconSpacing","showNames","accent","desktopRole","dismissed","glassSlot"})||
+                    {"locked","frosted","transparent","acrylic","parent","active","iconScale","iconSpacing","showNames","accent","desktopRole","dismissed","glassSlot","textColor"})||
                 input.contains("locked")!=input.contains("frosted")||
                 !input.at("id").is_string()||!input.at("title").is_string()||
                 !input.at("enabled").is_boolean()||!input.at("items").is_array()||
@@ -179,6 +180,13 @@ bool Decode(std::string_view text,State& output,const TextKey& pathKey){
             collection.transparent=input.value("transparent",false);
             if(input.contains("acrylic")&&!input.at("acrylic").is_boolean())return false;
             collection.acrylic=input.value("acrylic",false);
+#ifdef LUME_NATIVE_WIDGETS_NO_ACRYLIC
+            if(collection.acrylic){
+                collection.acrylic=false;
+                collection.frosted=false;
+                collection.transparent=false;
+            }
+#endif
             if(input.contains("accent")){
                 const auto accent=ParseAccent(input.at("accent"));
                 if(!accent)return false;
@@ -199,6 +207,11 @@ bool Decode(std::string_view text,State& output,const TextKey& pathKey){
             if(input.contains("showNames")){
                 if(!input.at("showNames").is_boolean())return false;
                 collection.showNames=input.at("showNames").get<bool>();
+            }
+            if(input.contains("textColor")){
+                const auto& color=input.at("textColor");
+                if(!color.is_number_integer()||color<0||color>0xffffff)return false;
+                collection.textColor=color.get<unsigned>();
             }
             if(input.contains("desktopRole")){
                 const auto& role=input.at("desktopRole");

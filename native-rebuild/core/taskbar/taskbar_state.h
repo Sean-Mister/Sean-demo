@@ -11,6 +11,9 @@ struct Preferences {
     bool autoHideTaskbar = false;
     HideBehavior hideBehavior = HideBehavior::AutoHide;
 };
+inline bool WantsFullHiding(const Preferences& p, bool autoHideDemand) {
+    return p.hideBehavior == HideBehavior::FullyHidden && (autoHideDemand || (p.enabled && p.autoHideTaskbar));
+}
 inline bool operator==(const Preferences& a, const Preferences& b) {
     return a.enabled == b.enabled && a.transparentTaskbar == b.transparentTaskbar &&
            a.autoHideTaskbar == b.autoHideTaskbar && a.hideBehavior == b.hideBehavior;

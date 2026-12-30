@@ -195,6 +195,59 @@ void Alpha() {
            "PNG straight alpha is composited over black without hidden RGB bleed");
 }
 
+void LargeJpeg() {
+    // Same dimensions as the catalogue image that failed to apply. Encode
+    // two colour bands without allocating a full-size uncompressed fixture.
+    constexpr UINT width = 11092, height = 6108, stride = width * 3;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    auto format = GUID_WICPixelFormat24bppBGR;
+    Expect(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+           IID_PPV_ARGS(&factory))) && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) &&
+           SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
+           SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+           SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+           SUCCEEDED(frame->SetSize(width, height)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
+           format == GUID_WICPixelFormat24bppBGR, "initialize large JPEG fixture");
+    std::vector<BYTE> rows(stride * 16);
+    for (UINT i = 0; i < width * 16; ++i) rows[i * 3 + (i % width < width / 2 ? 2 : 0)] = 255;
+    for (UINT top = 0; top < height; top += 16) {
+        const auto count = (std::min)(16u, height - top);
+        Expect(SUCCEEDED(frame->WritePixels(count, stride, stride * count, rows.data())),
+               "encode large JPEG strips");
+    }
+    STATSTG stat{};
+    Expect(SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()) &&
+           SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
+           SUCCEEDED(stream->Seek({}, STREAM_SEEK_SET, nullptr)), "commit large JPEG fixture");
+    std::vector<char> bytes(static_cast<std::size_t>(stat.cbSize.QuadPart));
+    Expect(stream->Read(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr) == S_OK,
+           "read large JPEG fixture");
+    for (bool cover : {true, false}) {
+        const auto result = Decode(bytes, 1920, 1080, cover);
+        Expect(result.sourceWidth == width && result.sourceHeight == height &&
+               result.width == 1920 && result.height == (cover ? 1080 : 1920 * height / width) &&
+               result.pixels.size() == result.width * result.height &&
+               ((result.pixels.front() >> 16) & 255u) > 240 && (result.pixels.back() & 255u) > 240,
+               "native JPEG reduction preserves source dimensions, fit, colour and final resolution");
+    }
+
+    // Make the header claim a 16384 x 8193 source. Reject it from metadata
+    // before the decoder can attempt to read any missing scan lines.
+    const std::array<char, 2> baseline{'\xff', '\xc0'};
+    const auto marker = std::search(bytes.begin(), bytes.end(), baseline.begin(), baseline.end());
+    Expect(bytes.end() - marker >= 9, "locate baseline JPEG frame header");
+    marker[5] = 0x20; marker[6] = 1; marker[7] = 0x40; marker[8] = 0;
+    const auto source = Source(bytes);
+    StaticImage image;
+    std::string error;
+    Expect(LoadStaticImage({}, &source, 64, 64, true, nullptr, image, error) == StaticImageLoad::Failed &&
+           error.find("source exceeds the pixel limit") != std::string::npos && image.pixels.empty(),
+           "over-128M JPEG sources are rejected before native reduction");
+}
+
 void Orientations() {
     const std::vector<std::uint32_t> pixels{0xff110000u, 0xff002200u, 0xff000033u,
                                           0xff440000u, 0xff005500u, 0xff000066u};
@@ -525,9 +578,9 @@ int main() {
     const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(initialized)) return 2;
     int failures = 0;
-    const std::array<std::pair<const char*, void (*)()>, 10> tests{{
+    const std::array<std::pair<const char*, void (*)()>, 11> tests{{
         {"BMP pixels", BmpPixels}, {"aspect and crop", Aspect}, {"uniform cover scale", CoverScale},
-        {"PNG alpha", Alpha},
+        {"PNG alpha", Alpha}, {"large JPEG reduction", LargeJpeg},
         {"EXIF orientations", Orientations}, {"bounded random stream", Streams},
         {"cancellation and limits", CancellationAndLimits},
         {"unsupported and corrupt", UnsupportedAndCorrupt}, {"format hints", FormatHints},

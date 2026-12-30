@@ -133,6 +133,15 @@ struct MinimizeAnimationRuntime::Impl {
         s.targetThread=static_cast<LONG>(scope.threadId);
         s.targetProcess=static_cast<LONG>(scope.processId);
         WriteSettings(s,p);
+        // The x64 host is already ready when starting its x86 companion.
+        // Keep separate hooks and leases, but submit directly to one renderer.
+        if (p.dockOnly && bits==32 && !hosts.empty() && hosts.front()->bits==64) {
+            auto& primary=*hosts.front()->state;
+            if (const auto window=RendererWindow(primary)) {
+                s.rendererPid=Read(primary.hostPid);
+                s.rendererWindow=HandleToLong(window);
+            }
+        }
         host->stop=CreateEventW(nullptr,TRUE,FALSE,ObjectName(bits,L"Stop").c_str());
         if (!host->stop || GetLastError()==ERROR_ALREADY_EXISTS)
             return Fail(MinimizeAnimationError::Mapping,GetLastError());

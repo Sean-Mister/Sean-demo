@@ -8,9 +8,8 @@
 #include <string_view>
 
 namespace lume::platform::windows {
-// The task editor used by the calendar widget, the desktop to-do list and the
-// island. Native controls and DirectWrite draw the sheet without starting a
-// browser. It shares command validation and persistence with the manager board.
+// Native editor shared by the settings task page, the calendar widget, the
+// desktop list and the island. All of them use the same task repository.
 class TodoSheetWindow final {
   public:
     enum class Mode { Task, Countdown };
@@ -29,11 +28,14 @@ class TodoSheetWindow final {
     ~TodoSheetWindow();
     TodoSheetWindow(const TodoSheetWindow &) = delete;
     TodoSheetWindow &operator=(const TodoSheetWindow &) = delete;
-    // seed.type Add (with a schedule giving the day) or Update (with existing).
+    // Add takes the selected day and optional priority from seed.patch.
+    // With timedSeed, use the selected time range instead of an all-day task.
+    // Update opens the stored task, even when launched from a later occurrence.
+    // trigger is the visible task row, cell, or button in physical screen pixels.
     bool Open(HINSTANCE instance, HWND owner, RECT hostBoundsPhysical, unsigned dpi,
               const calendar::Preferences &, const todo::ILocalTimePort &, todo::Command seed,
               todo::Millis now, std::optional<todo::TaskView> existing, Save, Closed = {}, Now = {}, Mode = Mode::Task,
-              std::optional<CountdownAppearance> = {});
+              std::optional<CountdownAppearance> = {}, bool timedSeed = false, std::optional<RECT> trigger = {});
     std::optional<CountdownAppearance> CountdownColors() const;
     void Close(bool restoreFocus = true);
     HWND Handle() const noexcept;
@@ -44,6 +46,7 @@ class TodoSheetWindow final {
     // The same, for a task editor window found by its handle.
     static bool Receive(HWND window, std::string_view message);
     // Page language for every editor opened afterwards.
+    static void SetLanguage(std::string_view language);
     static void SetEnglish(bool english);
   private:
     struct Impl;

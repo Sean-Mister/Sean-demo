@@ -1,10 +1,12 @@
 #include "apps/shell/music_desktop_session.h"
+#include "apps/shell/widget_style_access.h"
 
 #include "core/widget/widget_preferences_store.h"
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/music_desktop_controls.h"
 #include "vendor/nlohmann/json.hpp"
 
+#include <algorithm>
 #include <set>
 #include <utility>
 
@@ -15,11 +17,20 @@ using Json = nlohmann::json;
 using platform::windows::MusicDesktopControls;
 using platform::windows::WidgetAction;
 
+widget::Preferences WithStyle(widget::Preferences next, int style) {
+    const int scale = std::clamp(widget::ScalePercent(next, MusicDesktopControls::StyleWidth(next.style),
+        MusicDesktopControls::StyleHeight(next.style)), 80, 180);
+    next.style = style;
+    return widget::Scaled(next, scale, MusicDesktopControls::StyleWidth(style),
+        MusicDesktopControls::StyleHeight(style), MusicDesktopControls::Limits);
+}
+
 struct Message {
-    enum class Action { Snapshot, Enabled, Material };
+    enum class Action { Snapshot, Enabled, Material, Scale, Style };
     Action action = Action::Snapshot;
     bool value = false;
     WidgetAction material = WidgetAction::Liquid;
+    int scale = 100;
 };
 
 std::optional<Message> Parse(const std::wstring& input) {
@@ -43,6 +54,21 @@ std::optional<Message> Parse(const std::wstring& input) {
         if (json["action"] == "setEnabled" && json.size() == 4 &&
             json.contains("value") && json["value"].is_boolean())
             return Message{Message::Action::Enabled, json["value"].get<bool>()};
+        if (json["action"] == "setScale" && json.size() == 4 && json.contains("value")) {
+            const auto& value = json["value"];
+            // At the 400 × 190 baseline the 320–720 DIP width bounds are limiting.
+            if (!value.is_number_unsigned() || value < 80u || value > 180u) return {};
+            Message message{Message::Action::Scale};
+            message.scale = value.get<int>();
+            return message;
+        }
+        if (json["action"] == "setStyle" && json.size() == 4 && json.contains("value")) {
+            const auto& value = json["value"];
+            if (!value.is_number_integer() || value < 1 || value > 3) return {};
+            Message message{Message::Action::Style};
+            message.scale = value.get<int>();
+            return message;
+        }
         if (json["action"] == "setMaterial" && json.size() == 4 && json.contains("value")) {
             const auto& value = json["value"];
             if (value == "liquid-glass") return Message{Message::Action::Material, false, WidgetAction::Liquid};
@@ -86,6 +112,12 @@ struct MusicDesktopSession::Impl {
               NotifyChanged();
           }, this->options.wake) {
         if (this->options.glassScope) controls.SetGlassScope(this->options.glassScope);
+        // Choosing Standard explicitly also replaces any suspended vinyl
+        // preference. Dragging the fallback player must not do that.
+        controls.SetStyleSelectionHandler([this](int style) {
+            Apply(WithStyle(prefs, style), true);
+            NotifyChanged();
+        });
         notifiedState = State();
     }
 
@@ -119,6 +151,28 @@ struct MusicDesktopSession::Impl {
         return false;
     }
 
+    bool UpdateStyleAccess() {
+        if (!member && MemberMusicStyle(prefs.style)) {
+            suspended = prefs;
+            prefs = WithStyle(prefs, 1);
+        } else if (member && suspended) {
+            prefs = *suspended;
+            suspended.reset();
+        } else return false;
+        return true;
+    }
+
+    void SetMembership(bool active, std::function<void()> request) {
+        requestMembership = std::move(request);
+        member = active;
+        if (stopped || !restored || !UpdateStyleAccess()) return;
+        if (!Runtime(prefs)) {
+            controls.Hide();
+            error = "runtime";
+        }
+        NotifyChanged();
+    }
+
     bool Restore() {
         if (stopped || applying) return false;
         if (restored) return restoreOk;
@@ -143,6 +197,7 @@ struct MusicDesktopSession::Impl {
             mediaOk = SUCCEEDED(controls.EnableSystemMediaControls());
             if (!mediaOk && error.empty()) error = "smtc";
         }
+        UpdateStyleAccess();
         const bool runtimeOk = Runtime(prefs);
         if (!runtimeOk) {
             controls.Hide();
@@ -152,8 +207,13 @@ struct MusicDesktopSession::Impl {
         return restoreOk;
     }
 
-    bool Apply(widget::Preferences next) {
+    bool Apply(widget::Preferences next, bool choosingStyle = false) {
         if (stopped || applying || !restored) return false;
+        // Check the proposed style before configuring or saving it.
+        if (!member && MemberMusicStyle(next.style)) {
+            if (const auto request = requestMembership) request();
+            return false;
+        }
         Applying guard(applying);
         if (options.path.empty() || options.path.find('\0') != std::string::npos) {
             error = "path";
@@ -165,15 +225,27 @@ struct MusicDesktopSession::Impl {
             return false;
         }
         if (!options.verification && next.enabled) next = controls.PreferredBounds();
+        auto preferred = next;
+        if (suspended && !choosingStyle) {
+            // Keep the user's original vinyl geometry through sign-in, even if
+            // moving or closing the free fallback writes preferences meanwhile.
+            if (next.width == previous.width && next.height == previous.height) {
+                preferred.style = suspended->style;
+                preferred.width = suspended->width;
+                preferred.height = suspended->height;
+            } else preferred = WithStyle(next, suspended->style);
+        }
         bool saved = false;
         try {
-            saved = options.path.find('\0') == std::string::npos && store.Save(options.path, next);
+            saved = options.path.find('\0') == std::string::npos && store.Save(options.path, preferred);
         } catch (...) {}
         if (!saved) {
             error = Runtime(previous) ? "save" : "rollback";
             return false;
         }
         prefs = next;
+        if (choosingStyle) suspended.reset();
+        else if (suspended) suspended = preferred;
         load = widget::LoadState::Loaded;
         error.clear();
         return true;
@@ -244,6 +316,11 @@ struct MusicDesktopSession::Impl {
             {"enabled", prefs.enabled}, {"running", Running()}, {"stopped", stopped},
             {"locked", prefs.locked}, {"material", prefs.acrylic ? "acrylic" : prefs.frosted ? "frosted-glass" : "liquid-glass"},
             {"width", prefs.width}, {"height", prefs.height},
+            {"style", std::to_string(prefs.style)},
+#ifdef LUME_SYSTEM_MEDIA_ONLY
+            {"scale", std::clamp(widget::ScalePercent(prefs, MusicDesktopControls::StyleWidth(prefs.style),
+                MusicDesktopControls::StyleHeight(prefs.style)), 80, 180)},
+#endif
             {"loadStatus", restored ? LoadStatus(load) : "not-restored"},
             {"error", error.empty() && mediaFailed ? "smtc" : error},
             {"smtc", {{"registered", registered}, {"status", mediaStatus}}},
@@ -265,7 +342,13 @@ struct MusicDesktopSession::Impl {
         }
         auto next = prefs;
         if (message->action == Message::Action::Enabled) next.enabled = message->value;
-        else {
+        else if (message->action == Message::Action::Scale) {
+            constexpr auto limits = MusicDesktopControls::Limits;
+            next = widget::Scaled(next, message->scale, MusicDesktopControls::StyleWidth(next.style),
+                MusicDesktopControls::StyleHeight(next.style), limits);
+        } else if (message->action == Message::Action::Style) {
+            next = WithStyle(next, message->scale);
+        } else {
             const auto request = materialSelection;
             if (request && controls.Visible()) {
                 request({NativeMaterialTarget::MusicDesktop, message->material == WidgetAction::Frosted,
@@ -275,7 +358,7 @@ struct MusicDesktopSession::Impl {
             next.frosted = message->material == WidgetAction::Frosted;
             next.acrylic = message->material == WidgetAction::Acrylic;
         }
-        const bool saved = Apply(next);
+        const bool saved = Apply(next, message->action == Message::Action::Style);
         return State(true, saved);
     }
 
@@ -293,6 +376,9 @@ struct MusicDesktopSession::Impl {
     platform::windows::LocalSettingsFileStore localFiles;
     widget::PreferencesStore store;
     widget::Preferences prefs = widget::Defaults(MusicDesktopControls::Limits);
+    std::optional<widget::Preferences> suspended;
+    std::function<void()> requestMembership;
+    bool member = true; // Hosts without account integration retain their original policy.
     widget::LoadState load = widget::LoadState::Fresh;
     bool stopped = false, applying = false, restored = false, restoreOk = false;
     std::string error;
@@ -305,6 +391,8 @@ MusicDesktopSession::MusicDesktopSession(HINSTANCE instance, MusicDesktopSession
     : impl_(std::make_unique<Impl>(instance, std::move(options),
         std::move(commandHandler), std::move(openSettings))) {}
 MusicDesktopSession::~MusicDesktopSession() = default;
+HWND MusicDesktopSession::Handle() const { return impl_->controls.Handle(); }
+void MusicDesktopSession::SetGlassScope(std::uint32_t scope) { impl_->controls.SetGlassScope(scope); }
 void MusicDesktopSession::SetMaterialSelectionHandler(NativeMaterialSelectionHandler handler) { impl_->SetMaterialSelectionHandler(std::move(handler)); }
 std::optional<std::wstring> MusicDesktopSession::HandleMaterialSelection(const NativeMaterialRequest& request) {
     auto result = impl_->HandleMaterialSelection(request);
@@ -316,12 +404,26 @@ bool MusicDesktopSession::Restore() {
     impl_->NotifyChanged();
     return ok;
 }
-void MusicDesktopSession::Update(const music::MusicSnapshot& snapshot, bool external) {
+void MusicDesktopSession::SetMembership(bool member, std::function<void()> requestMembership) {
+    impl_->SetMembership(member, std::move(requestMembership));
+}
+void MusicDesktopSession::Update(const music::MusicSnapshot& snapshot, bool external,
+                                 platform::windows::MusicDesktopCapabilities capabilities, std::wstring lyric) {
     if (!impl_->stopped) {
-        impl_->controls.SetExternal(external);
-        impl_->controls.Update(snapshot);
+        impl_->controls.SetExternal(external, capabilities);
+        impl_->controls.Update(snapshot, std::move(lyric));
         impl_->NotifyChanged();
     }
+}
+std::wstring MusicDesktopSession::ResetAppearance() {
+    auto next = widget::DefaultAppearance(impl_->prefs, MusicDesktopControls::Limits);
+    next.style = impl_->prefs.style;
+    next.width = MusicDesktopControls::StyleWidth(next.style);
+    next.height = MusicDesktopControls::StyleHeight(next.style);
+    const bool saved = impl_->Apply(next);
+    auto result = impl_->State(true, saved);
+    impl_->NotifyChanged();
+    return result;
 }
 std::optional<std::wstring> MusicDesktopSession::HandleMessage(const std::wstring& message) {
     auto result = impl_->HandleMessage(message);

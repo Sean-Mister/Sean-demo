@@ -129,7 +129,7 @@ public:
         if(dockReply){
             message_->dockActions=dock.actions;
             message_->dockMaterial=static_cast<std::uint32_t>(dock.material);
-            message_->dockEnglish=dock.english;
+            message_->dockLanguage=dock.english?1u:dock.traditional?2u:0u;
             InterlockedExchange(&message_->dockPhase,DockPreparing);
         }
         ResetEvent(reply_.value);

@@ -52,6 +52,8 @@ struct TaskbarRuntime::Impl {
                 transparency.registeredTaskbars = static_cast<std::uint32_t>(nextState.taskbars);
                 transparency.backgrounds = transparency.registeredTaskbars;
                 transparency.appliedTaskbars = transparency.effectStatus == "applied" ? transparency.registeredTaskbars : 0;
+            } else if (nextState.running && nextState.hideApplied && nextState.fullyHidden) {
+                transparency.stage = "fully-hidden";
             } else {
                 transparency = port->Transparency();
                 if (transparency.effectStatus == "inactive") transparency.effectStatus = "initializing";
@@ -86,7 +88,16 @@ struct TaskbarRuntime::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopped || !controller || status.loaded == taskbar::LoadState::Failed) return false;
-            if (revealMs) revealUntil = GetTickCount64() + std::min(revealMs, 30000u);
+            // Include edits already accepted by the worker but not yet published.
+            // Entering full hiding also retires any earlier ordinary auto-hide lease.
+            const auto& intent = next ? *next : accepted ? *accepted : status.state.preferences;
+            const bool hideDemand = demand.value_or(pendingDemand.value_or(demandValue));
+            if (taskbar::WantsFullHiding(intent, hideDemand)) {
+                revealUntil = 0;
+                if (revealMs) return true;
+            } else if (revealMs) {
+                revealUntil = GetTickCount64() + std::min(revealMs, 30000u);
+            }
             if (status.worker) {
                 if (next) { pending = *next; accepted = *next; }
                 if (demand) pendingDemand = *demand;

@@ -80,11 +80,12 @@ std::wstring ModuleFolder() {
     if (!length || length >= std::size(module)) return {};
     return std::filesystem::path(module).parent_path().wstring();
 }
-std::wstring ReadRegistry(const wchar_t* name) {
+std::wstring ReadRegistry(const wchar_t* name, bool* readable = nullptr) {
     wchar_t value[32768]{};
     DWORD size = static_cast<DWORD>(sizeof(value)), type = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, DataKey, name, RRF_RT_REG_SZ, &type, value, &size) != ERROR_SUCCESS)
-        return {};
+    const auto status = RegGetValueW(HKEY_CURRENT_USER, DataKey, name, RRF_RT_REG_SZ, &type, value, &size);
+    if (readable) *readable = status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+    if (status != ERROR_SUCCESS) return {};
     return value;
 }
 bool WriteRegistry(const wchar_t* name, const std::wstring& value) {
@@ -105,6 +106,22 @@ std::filesystem::path LegacyDataRoot() {
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", value, static_cast<DWORD>(std::size(value)));
     if (!length || length >= std::size(value)) return {};
     return std::filesystem::path(value) / L"Lume";
+}
+// A disconnected drive still represents the user's last committed choice.
+// Classify the path without resolving or creating anything on disk.
+std::string CustomDataDirectory(const fs::path& configured, const fs::path& program, const fs::path& local) {
+    if (!configured.is_absolute()) return {};
+    auto candidate = configured.lexically_normal();
+    if (!candidate.has_filename()) candidate = candidate.parent_path();
+    if (!candidate.has_relative_path() || candidate.native().rfind(L"\\\\?\\", 0) == 0 ||
+        candidate.native().rfind(L"\\\\.\\", 0) == 0 ||
+        candidate.relative_path().native().find_first_of(L":*?\"<>|") != std::wstring::npos) return {};
+    const auto matches = [&](const fs::path& path) {
+        return path.is_absolute() &&
+            CompareStringOrdinal(candidate.c_str(), -1, path.lexically_normal().c_str(), -1, TRUE) == CSTR_EQUAL;
+    };
+    if (matches(program / L"Data") || matches(local)) return {};
+    return candidate.u8string();
 }
 fs::path InitialRoot(const fs::path& program, const fs::path& configured, bool startup) {
     const auto legacy = LegacyDataRoot();
@@ -263,6 +280,68 @@ std::string GetWallpaperRootPathFor(const std::wstring& programFolder, const std
 }
 std::string GetUserDataRootPath() {
     return Utf8Path(DataRootWide());
+}
+LegacyProfileRoots GetLegacyProfileRoots(const std::wstring& programFolder) noexcept {
+    LegacyProfileRoots roots;
+    try {
+        // Only the original shell can complete its queued move. Until it
+        // commits DataDirectory the old location is still authoritative.
+        const auto local = LegacyDataRoot();
+        if (local.is_absolute()) roots.localData = local.u8string();
+        bool dataReadable = false, loginReadable = false;
+        const fs::path configured = ReadRegistry(DataValue, &dataReadable);
+        const fs::path login = ReadRegistry(AccountValue, &loginReadable);
+        if (dataReadable) {
+            try { roots.customData = CustomDataDirectory(configured, programFolder, local); }
+            catch (...) {} // An invalid path encoding must not hide an independently pinned login.
+        }
+        auto data = configured.empty() ? local : configured;
+        std::error_code ec;
+        if (dataReadable && data.is_absolute()) {
+            if (configured.empty() || fs::is_directory(data, ec)) {
+                roots.settings = data.u8string();
+                // The original shell registered its automatic path just like a
+                // manual selection. A folder named Data alone is not evidence.
+                if (!roots.customData.empty()) {
+                    const auto folder = fs::u8path(roots.customData);
+                    const auto previous = folder.parent_path();
+                    if (_wcsicmp(folder.filename().c_str(), L"Data") == 0 &&
+                        fs::is_regular_file(previous / L"LumeShell.exe", ec) &&
+                        fs::is_regular_file(previous / L"LumeLauncher.exe", ec)) {
+                        roots.previousProgram = previous.u8string();
+                        roots.customData.clear();
+                    }
+                }
+            } else {
+                // InitialRoot automatically registered <install>\Data. Reinstalling
+                // can leave that value behind without a profile or a wallpaper
+                // library. Only a missing leaf beside this running executable
+                // qualifies; never redirect a custom, locked or moving profile.
+                const fs::path program(programFolder);
+                const auto automatic = (program / L"Data").lexically_normal();
+                auto candidate = configured.lexically_normal();
+                if (!candidate.has_filename()) candidate = candidate.parent_path();
+                bool pendingReadable = false;
+                if (program.is_absolute() && _wcsicmp(candidate.c_str(), automatic.c_str()) == 0 &&
+                    fs::is_directory(program, ec) &&
+                    GetFileAttributesW(automatic.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                    GetLastError() == ERROR_FILE_NOT_FOUND &&
+                    ReadRegistry(PendingValue, &pendingReadable).empty() && pendingReadable) {
+                    data = local;
+                    roots.settings = roots.localData;
+                }
+            }
+        }
+        if (!loginReadable) return roots;
+        if (!login.empty()) {
+            if (login.is_absolute() && fs::is_directory(login, ec)) roots.account = login.u8string();
+        } else if (!roots.settings.empty()) {
+            const auto beside = data / L"Account";
+            if (!configured.empty() && fs::is_directory(beside)) roots.account = beside.u8string();
+            else if (!roots.localData.empty()) roots.account = (local / L"Account").u8string();
+        }
+    } catch (...) {} // An unresolved root stays unavailable until next launch.
+    return roots;
 }
 namespace {
 bool Under(const fs::path& child, const fs::path& parent) {

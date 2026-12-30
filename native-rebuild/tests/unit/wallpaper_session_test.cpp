@@ -25,11 +25,13 @@ namespace {
 namespace fs=std::filesystem;
 using Json=nlohmann::json;
 using Session=lume::shell::WallpaperSession;
+using AdmissionResult=lume::shell::WallpaperSessionOptions::AdmissionResult;
 using Action=lume::ui::WallpaperAction;
 void Expect(bool b,const char* why){if(!b)throw std::runtime_error(why);}
 void DesktopCoverage(const fs::path&) {
     using lume::shell::detail::WallpaperCoverageWindow;
     using lume::shell::detail::WallpaperDisplayCovered;
+    using lume::shell::detail::WallpaperDisplayGridCovered;
     using lume::shell::detail::WallpaperForegroundWindowIntersectsDisplay;
     using lume::shell::detail::WallpaperForegroundApplicationEligible;
     const RECT first{0,0,1920,1080},second{1920,0,3840,1080},desktop{0,0,3840,1080};
@@ -60,6 +62,15 @@ void DesktopCoverage(const fs::path&) {
         "a shell overlay does not exempt a real fullscreen application underneath it");
     Expect(!WallpaperDisplayCovered(second,{{desktop,false,true},{first,false},{desktop,true}}),
         "shell preview keeps fullscreen protection local to the actual game's display");
+    Expect(WallpaperDisplayGridCovered(first,{{first,false},{desktop,true}})&&
+        !WallpaperDisplayGridCovered(second,{{first,false},{desktop,true}}),
+        "grid detects a fullscreen game only on the covered monitor");
+    Expect(WallpaperDisplayGridCovered(first,{{RECT{0,0,960,1080},false},
+        {RECT{960,0,1920,1080},false},{desktop,true}}),
+        "grid combines ordinary windows covering the screen");
+    Expect(!WallpaperDisplayGridCovered(first,{{RECT{0,0,900,700},false},{desktop,true}})&&
+        !WallpaperDisplayGridCovered(first,{{first,false},{desktop,true}},true),
+        "grid leaves an uncovered or explicitly foreground desktop playing");
 }
 void Pump(unsigned millis) {
     const auto until=GetTickCount64()+millis;
@@ -144,8 +155,10 @@ void SignInFrameCleanup(const fs::path& base) {
         fs::last_write_time(path,old);
         return path;
     };
-    const auto sweep=[](const fs::path& root,std::optional<std::vector<std::wstring>> paths) {
+    const auto sweep=[](const fs::path& root,std::optional<std::vector<std::wstring>> paths,
+                        const fs::path& frameRoot=fs::path{}) {
         auto options=ImportOptions(root);
+        options.frameRoot=frameRoot;
         options.verificationSystemWallpaperPaths=[paths=std::move(paths)]{return paths;};
         Session session(GetModuleHandleW(nullptr),std::move(options),[](const auto&){});
         Expect(session.Restore()&&Wait([&]{return !session.State().empty()&&!session.HasWork();}),
@@ -178,6 +191,16 @@ void SignInFrameCleanup(const fs::path& base) {
     Expect(fs::exists(recent)&&fs::exists(unrelated),"retain recent frames and filenames that are not generated frames");
     Expect(fs::exists(outside)&&fs::exists(nestedPhoto),"cleanup stays inside the frame folder and does not recurse into subdirectories");
     Expect(Read(metadata)==index.dump(),"keep the frame index intact during a sweep");
+
+    const auto moved=base/"program"/"Wallpapers";
+    fs::create_directories(moved/"frames");
+    const auto unrelatedFrame=makeOld(moved/"frames"/"display-3-108.jpg");
+    const auto retainedOrphan=makeOld(frames/"display-3-109.jpg");
+    sweep(moved,std::vector<std::wstring>{active.wstring()},frames);
+    Expect(!fs::exists(retainedOrphan)&&fs::exists(unrelatedFrame)&&fs::is_directory(moved/"media"),
+        "after moving the media library, sweep only the separately retained frame directory");
+    Expect(fs::exists(active)&&fs::exists(indexed)&&fs::exists(original)&&Read(metadata)==index.dump(),
+        "Windows paths and the existing absolute frame index survive the media move");
 
     const auto uncertain=base/"query-unavailable";
     const auto uncertainFrames=uncertain/"frames";
@@ -575,6 +598,7 @@ struct PlaybackFixture {
     fs::path root,media;
     std::uint64_t display=0;
     std::atomic<bool> foregroundApplication{false};
+    std::atomic<bool> fullscreenApplication{false};
     HWND parent=CreateWindowExW(0,L"STATIC",L"Balanced session verification",
         WS_POPUP,-30000,-30000,320,180,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     std::unique_ptr<Session> session;
@@ -605,6 +629,7 @@ struct PlaybackFixture {
         auto options=ImportOptions(root);options.executable=stub.wstring();
         options.verificationParent=parent;options.balancedMode=balanced;
         options.verificationForegroundApplication=[this]{return foregroundApplication.load();};
+        options.verificationFullscreen=[this](std::uint64_t){return fullscreenApplication.load();};
         session=std::make_unique<Session>(GetModuleHandleW(nullptr),options,[](const auto&){});
     }
     ~PlaybackFixture() {
@@ -648,6 +673,32 @@ struct PlaybackFixture {
         return count;
     }
 };
+void FullscreenPerformance(const fs::path& base) {
+    PlaybackFixture fixture(base,false,".mp4",false);
+    Expect(fixture.session->Restore(),"restore video for fullscreen performance policy");
+    fixture.Ready(false);
+    const auto pid=fixture.PlayerPid();
+    for(const char* algorithm:{"foreground","all","grid"}) {
+        lume::application_settings::Preferences::PerformanceSettings settings;
+        settings.fullscreenBehavior="pause";
+        settings.focusBehavior="ignore";
+        settings.algorithm=algorithm;
+        settings.displayPausePolicy="per-display";
+        auto change=std::async(std::launch::async,[&]{return fixture.session->SetPerformanceSettings(settings);});
+        Expect(Wait([&]{return change.wait_for(std::chrono::milliseconds(0))==std::future_status::ready;})&&change.get(),
+            "settings reach the live wallpaper actor");
+        fixture.fullscreenApplication=true;
+        Expect(Wait([&]{return fixture.Player().value("pause",false)&&
+            Screen(State(*fixture.session),fixture.display).value("autoPaused",false);},5000),
+            "each fullscreen algorithm sends a real pause command and reports automatic pause");
+        Expect(fixture.PlayerPid()==pid,"fullscreen pause keeps the same decoder");
+        fixture.fullscreenApplication=false;
+        Expect(Wait([&]{return !fixture.Player().value("pause",true)&&
+            !Screen(State(*fixture.session),fixture.display).value("autoPaused",true);},5000),
+            "leaving fullscreen resumes playback and clears automatic pause");
+        Expect(fixture.PlayerPid()==pid,"fullscreen exit keeps the same decoder");
+    }
+}
 void BalancedPlayback(const fs::path& base) {
     PlaybackFixture fixture(base,true);
     Expect(fixture.session->Restore(),"restore initially balanced playback");
@@ -846,12 +897,18 @@ void NativeStaticWithoutPlayer(const fs::path& base,bool official) {
         registered=library.RegisterDownload(item,encrypted.u8string());
     } else registered=library.ImportLocal(source.u8string());
     Expect(registered.ok,"register the isolated native static fixture");
+    const auto alternative=!official?library.ImportLocal(source.u8string()):lume::wallpaper::LibraryResult{};
+    if(!official)Expect(alternative.ok&&alternative.id!=registered.id,"add local playlist alternative");
     const auto displays=lume::platform::windows::EnumerateMpvDisplays();
     Expect(!displays.empty(),"native static fixture enumerates a display");
     const auto parent=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,L"STATIC",L"Native session fixture",
         WS_POPUP,-30000,-30000,320,180,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     Expect(parent!=nullptr,"create owned offscreen native parent");
     auto options=ImportOptions(root);options.verificationParent=parent;
+    std::atomic<bool> fullscreen{false};
+    options.performanceSettings.fullscreenBehavior="pause";
+    options.performanceSettings.algorithm="foreground";
+    options.verificationFullscreen=[&](std::uint64_t){return fullscreen.load();};
     // The executable deliberately does not exist; static decode must never need it.
     options.executable=(root/"missing-mpv.exe").wstring();
     try {
@@ -876,6 +933,39 @@ void NativeStaticWithoutPlayer(const fs::path& base,bool official) {
         command.action=Action::Pause;session.HandlePage(command);
         Expect(Wait([&]{return Screen(State(session),command.display).value("state","")=="paused";}),
             "native image preserves manual pause semantics");
+        if(!official) {
+            const auto current=[&]{return Screen(State(session),command.display).value("wallpaperId",std::string{});};
+            // A playing or paused session stays alive. Queue a volume change as a FIFO barrier.
+            const auto processed=[&](int volume){
+                auto barrier=command;barrier.action=Action::Volume;barrier.volume=volume;
+                return session.HandlePage(barrier)&&Wait([&]{return Screen(State(session),command.display).value("volume",0)==volume;});
+            };
+            Expect(session.ApplyForPlaylist(alternative.id,command.display,200)&&processed(1)&&
+                current()==registered.id,"playlist leaves a manually paused display untouched");
+            command.action=Action::Resume;session.HandlePage(command);
+            Expect(Wait([&]{return Screen(State(session),command.display).value("state","")=="playing";}),
+                "resume the local wallpaper before playlist rotation");
+            fullscreen=true;
+            Expect(Wait([&]{return Screen(State(session),command.display).value("autoPaused",false);}),
+                "fullscreen policy pauses the test display");
+            Expect(session.ApplyForPlaylist(alternative.id,command.display,200)&&processed(2)&&current()==registered.id,
+                "playlist leaves a fullscreen-paused wallpaper untouched");
+            fullscreen=false;
+            Expect(Wait([&]{return !Screen(State(session),command.display).value("autoPaused",true);}),
+                "fullscreen exit resumes the original wallpaper");
+            Expect(session.ApplyForPlaylist("not-downloaded",command.display,200)&&processed(0)&&
+                current()==registered.id&&State(session)["error"]==""&&State(session)["download"]["status"]=="idle",
+                "a missing playlist entry is skipped without a download");
+            Expect(session.ApplyForPlaylist(alternative.id,command.display,200)&&Wait([&]{return current()==alternative.id;}),
+                "playlist switches to a second local image");
+            Expect(Wait([&]{const auto child=GetWindow(parent,GW_CHILD);return child&&!GetWindow(child,GW_HWNDNEXT);}),
+                "actor finishes the fade and retires the previous desktop surface");
+            Expect(session.ApplyForPlaylist(registered.id,command.display,0)&&Wait([&]{return current()==registered.id;}),
+                "disabled transition switches back to the first wallpaper");
+            command.action=Action::Pause;session.HandlePage(command);
+            Expect(Wait([&]{return Screen(State(session),command.display).value("state","")=="paused";}),
+                "pause again before checking restoration");
+        }
         session.Shutdown();
         Expect(GetWindow(parent,GW_CHILD)==nullptr,"native actor shutdown releases its host");
         Session reopened(GetModuleHandleW(nullptr),options,[](const auto&){});
@@ -1032,9 +1122,9 @@ void DownloadAdmission(const fs::path& root) {
         "https://static.lumedesktop.com/lume/test.jpg",
         "https://static.lumedesktop.com/lume/wallpapers/official/videos/quota.mp4",1920,1080,100,std::string(64,'a')});
     Expect(cache.Save(catalog).ok,"admission test seeds catalog without network");
-    auto options=ImportOptions(root);std::function<void(std::string)> complete;unsigned requests=0;
+    auto options=ImportOptions(root);AdmissionResult complete;unsigned requests=0;
     const auto owner=GetCurrentThreadId();
-    options.authorizeDownload=[&](std::string id,std::string source,std::function<void(std::string)> callback) {
+    options.authorizeDownload=[&](std::string id,std::string source,AdmissionResult callback) {
         Expect(GetCurrentThreadId()==owner&&id=="quota-video"&&source==catalog.items[0].mediaUrl,"admission reaches UI account port with catalog identity");
         ++requests;complete=std::move(callback);
     };
@@ -1044,17 +1134,19 @@ void DownloadAdmission(const fs::path& root) {
     Expect(Wait([&]{return requests==1;}),"download asks for authorization before media");
     Expect(State(session)["download"]["received"]==0&&State(session)["library"].empty()&&fs::is_empty(root/"media"),
         "waiting for quota never writes media bytes or creates library entry");
-    complete("WALLPAPER_DOWNLOAD_QUOTA");
+    complete("WALLPAPER_DOWNLOAD_QUOTA",{});
     Expect(Wait([&]{return State(session)["download"]["status"]=="failed"&&!session.HasWork();}),"quota denial finishes without network download");
     Expect(State(session)["download"]["error"]=="WALLPAPER_DOWNLOAD_QUOTA"&&State(session)["library"].empty()&&fs::is_empty(root/"media"),
-        "third guest and sixth member denial cannot leave any downloadable file");
+        "quota denial cannot leave any downloadable file");
     session.HandlePage({Action::Download,"quota-video"});
     Expect(Wait([&]{return requests==2;}),"new attempt obtains a new admission");
-    session.HandlePage({Action::Cancel});complete({});
+    session.HandlePage({Action::Cancel});
+    complete({},"https://vip-static.lumedesktop.com/lume/wallpapers/official/videos/quota.mp4"
+                "?lumesig=0123456789abcdef0123456789abcdef&lumets=1800000000");
     Expect(Wait([&]{return State(session)["download"]["status"]=="cancelled"&&!session.HasWork();}),"cancelled admission cannot start media on late success");
     session.HandlePage({Action::Download,"quota-video"});
     Expect(Wait([&]{return requests==3;}),"shutdown test has pending admission");
-    session.Shutdown();complete({});
+    session.Shutdown();complete({},{});
     Expect(!session.HasWork()&&fs::is_empty(root/"media"),"late authorization after shutdown never touches destroyed actor");
 }
 void DownloadQueue(const fs::path& base) {
@@ -1085,8 +1177,8 @@ void DownloadQueue(const fs::path& base) {
     auto options=ImportOptions(root);
     options.verificationParent=parent;
     std::vector<std::string> admitted;
-    std::function<void(std::string)> complete;
-    options.authorizeDownload=[&](std::string id,std::string,std::function<void(std::string)> callback) {
+    AdmissionResult complete;
+    options.authorizeDownload=[&](std::string id,std::string,AdmissionResult callback) {
         admitted.push_back(std::move(id));
         complete=std::move(callback);
     };
@@ -1110,14 +1202,14 @@ void DownloadQueue(const fs::path& base) {
         }),"cached wallpaper applies on the real actor while two unique requests wait behind an undisturbed download");
         Expect(admitted.size()==1,"waiting items consume no authorization");
 
-        complete("WALLPAPER_DOWNLOAD_AUTHORIZATION");
+        complete("WALLPAPER_DOWNLOAD_AUTHORIZATION",{});
         Expect(Wait([&]{const auto state=State(session);return admitted.size()==2&&
             admitted.back()=="queue-second"&&state["download"]["id"]=="queue-second"&&
             state["downloadQueue"]==Json::array({"queue-third"});}),
             "ordinary failure starts the next request in order");
         Expect(State(session)["error"]=="WALLPAPER_DOWNLOAD_AUTHORIZATION",
             "failure remains visible when the active download advances");
-        complete("WALLPAPER_DOWNLOAD_QUOTA");
+        complete("WALLPAPER_DOWNLOAD_QUOTA",{});
         Expect(Wait([&]{const auto state=State(session);return state["download"]["status"]=="failed"&&
             state["download"]["error"]=="WALLPAPER_DOWNLOAD_QUOTA"&&state["downloadQueue"].empty();}),
             "daily quota denial stops remaining requests and keeps its reason visible");
@@ -1144,14 +1236,14 @@ void DownloadQueue(const fs::path& base) {
         Expect(Wait([&]{return State(session)["downloadQueue"]==Json::array({"queue-second"});}),
             "accept another request during the new active download");
         const auto revision=State(session)["revision"].get<std::uint64_t>();
-        cancelledAdmission("WALLPAPER_DOWNLOAD_QUOTA");
+        cancelledAdmission("WALLPAPER_DOWNLOAD_QUOTA",{});
         session.HandlePage({Action::Snapshot});
         Expect(Wait([&]{const auto state=State(session);return state["revision"]>revision&&
             state["download"]["id"]=="queue-first"&&state["download"]["status"]=="running"&&
             state["downloadQueue"]==Json::array({"queue-second"});}),
             "late authorization for the cancelled wallpaper cannot interfere with the new active request or pending queue");
         session.HandlePage({Action::Cancel});
-        complete({});
+        complete({},{});
         Expect(Wait([&]{const auto state=State(session);return state["download"]["status"]=="cancelled"&&
             state["downloadQueue"].empty();}),"cancelling clears waiting requests and rejects a late authorization");
         Expect(admitted.size()==4&&Screen(State(session),display).value("wallpaperId","")==cached.id,
@@ -1180,8 +1272,8 @@ void CatalogRefreshDuringWallpaperActions(const fs::path& root) {
         return lume::wallpaper::CatalogResult{{freshVideo},{},true,true};
     };
     std::string requestedId;
-    std::function<void(std::string)> complete;
-    options.authorizeDownload=[&](std::string id,std::string,std::function<void(std::string)> callback) {
+    AdmissionResult complete;
+    options.authorizeDownload=[&](std::string id,std::string,AdmissionResult callback) {
         requestedId=std::move(id);complete=std::move(callback);
     };
 
@@ -1198,7 +1290,7 @@ void CatalogRefreshDuringWallpaperActions(const fs::path& root) {
         "applying a video with no player explains the blocker before downloading");
     session.HandlePage({Action::Download,"fresh-video"});
     Expect(Wait([&]{return requestedId=="fresh-video";}),"a partial catalog video can be downloaded without a player");
-    session.HandlePage({Action::Cancel});complete({});
+    session.HandlePage({Action::Cancel});complete({},{});
     Expect(Wait([&]{const auto state=State(session);return state["download"]["status"]=="cancelled"&&
         state["status"]=="idle"&&state["catalogStatus"]=="loading";})&&!catalogCancelled,
         "cancelling a download leaves the catalog refresh active");
@@ -1209,7 +1301,7 @@ void CatalogRefreshDuringWallpaperActions(const fs::path& root) {
     Expect(Wait([&]{const auto state=State(session);return state["catalogStatus"]=="ready"&&
         state["catalog"].size()==1&&state["status"]=="busy";}),
         "the catalog can complete while download authorization is in progress");
-    complete("WALLPAPER_DOWNLOAD_QUOTA");
+    complete("WALLPAPER_DOWNLOAD_QUOTA",{});
     Expect(Wait([&]{return State(session)["download"]["error"]=="WALLPAPER_DOWNLOAD_QUOTA"&&!session.HasWork();}),
         "download completion releases its worker ownership after a catalog replacement");
 
@@ -1229,6 +1321,16 @@ int main(int argc,char** argv) {
         try {test(base/name);std::cout<<"PASS: "<<name<<'\n';}
         catch(const std::exception& error){++failures;std::cerr<<"FAIL: "<<name<<": "<<error.what()<<'\n';}
     };
+    if(argc==2&&std::string_view(argv[1])=="--playlist-fade-only") {
+        run("native-playlist",[](const auto& root){NativeStaticWithoutPlayer(root,false);});
+        run("native-protected",[](const auto& root){NativeStaticWithoutPlayer(root,true);});
+        fs::remove_all(base);return failures?1:0;
+    }
+    if(argc==2&&std::string_view(argv[1])=="--fullscreen-performance-only") {
+        run("desktop-coverage",DesktopCoverage);
+        run("fullscreen-performance",FullscreenPerformance);
+        fs::remove_all(base);return failures?1:0;
+    }
     if(argc==2&&std::string_view(argv[1])=="--download-admission-only") {
         run("download-admission",DownloadAdmission);fs::remove_all(base);return failures?1:0;
     }

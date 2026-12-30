@@ -218,6 +218,7 @@ bool TaskbarSession::Restore() { return impl_->window && !impl_->stopped && impl
 bool TaskbarSession::Apply(taskbar::Preferences p) { return impl_->Apply(p); }
 bool TaskbarSession::RevealForTray() { return impl_->window && !impl_->stopped && impl_->runtime.RevealForTray(); }
 taskbar::Preferences TaskbarSession::Preferences() const { return impl_->requested; }
+platform::windows::TaskbarRuntimeStatus TaskbarSession::Snapshot() const { return impl_->runtime.Snapshot(); }
 std::wstring TaskbarSession::State() const { return impl_->State(); }
 bool TaskbarSession::Running() const { return impl_->runtime.Snapshot().state.running; }
 bool TaskbarSession::HasWork() const {

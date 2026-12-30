@@ -11,10 +11,12 @@ Controller::Controller(RecordStore& store, std::string path, ITaskbarPort& port)
 }
 Preferences Controller::Effective() const {
     auto value = record_.preferences;
-    if (autoHideDemand_ || trayReveal_) {
+    // Explorer's overflow can open independently of its hidden taskbar.
+    const bool reveal = trayReveal_ && !WantsFullHiding(value, autoHideDemand_);
+    if (autoHideDemand_ || reveal) {
         // Temporary visibility never changes preferences or starts transparency.
         if (!value.enabled) { value.enabled = true; value.transparentTaskbar = false; }
-        value.autoHideTaskbar = !trayReveal_;
+        value.autoHideTaskbar = !reveal;
     }
     return value;
 }
@@ -132,10 +134,16 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
         hideApplied_ = true;
         return true;
     }
-    if (yieldedAutoHide_) return true;
     bool current = false;
-    auto error = port_.ReadAutoHide(current);
+    Appearance owner;
+    auto error = port_.ReadAutoHide(current, owner);
     if (error != Error::None) return Fail(error);
+    if (owner.window && owner.process && owner.processCreated) {
+        if (autoHideOwner_ && !SameTarget(*autoHideOwner_, owner))
+            observingAutoHide_ = yieldedAutoHide_ = false;
+        autoHideOwner_ = owner;
+    }
+    if (yieldedAutoHide_) return true;
     if (!current && observingAutoHide_) {
         // The OS/user changed a previously confirmed state. Do not fight it on every tick.
         if (record_.ownsAutoHide) {
@@ -255,7 +263,14 @@ bool Controller::Tick() {
     if (preferences.transparentTaskbar && !transparencyAcquired_) {
         if (!Acquire(true)) return false;
     }
-    if (!preferences.transparentTaskbar) {
+    // Only suspend the Windows 11 renderer after all taskbars were actually
+    // hidden. Keep the preference and the ownership/visibility journals, so
+    // an Explorer restart, a switch to edge reveal or an OS override can
+    // resume transparency through the normal startup path.
+    const bool suspendCore = mode_ != Mode::Classic && hideApplied_ &&
+        preferences.autoHideTaskbar && preferences.hideBehavior == HideBehavior::FullyHidden &&
+        !record_.hiddenTaskbars.empty();
+    if (!preferences.transparentTaskbar || suspendCore) {
         if (record_.ownsCore) {
             error = port_.StopCore(!startedCore_);
             if (error != Error::None) return Fail(error);

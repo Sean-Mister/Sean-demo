@@ -23,10 +23,12 @@ add_library(LumeMinimizeHook SHARED minimize_animation_hook.cpp minimize_animati
 set_target_properties(LumeMinimizeHook PROPERTIES PREFIX "" OUTPUT_NAME "LumeMinimizeHook${LUME_MINIMIZE_BITS}"
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_link_libraries(LumeMinimizeHook PRIVATE lume-minimize-animation-core user32 gdi32 dwmapi d2d1 shell32 advapi32 ole32 oleaut32 uuid)
-add_executable(LumeMinimizeHost WIN32 minimize_animation_host.cpp dock_genie_renderer.cpp)
+set_source_files_properties(dock_genie_shader.hlsl PROPERTIES HEADER_FILE_ONLY TRUE)
+add_executable(LumeMinimizeHost WIN32 minimize_animation_host.cpp dock_genie_renderer.cpp
+  dock_genie_shaders.h dock_genie_shader.hlsl)
 set_target_properties(LumeMinimizeHost PROPERTIES OUTPUT_NAME "LumeMinimizeHost${LUME_MINIMIZE_BITS}"
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-target_link_libraries(LumeMinimizeHost PRIVATE lume-minimize-animation-core user32 d3d11 dxgi dcomp d3dcompiler dwmapi)
+target_link_libraries(LumeMinimizeHost PRIVATE lume-minimize-animation-core user32 d3d11 dxgi dcomp dwmapi)
 add_dependencies(LumeMinimizeHost LumeMinimizeHook)
 add_library(lume-minimize-animation-runtime STATIC minimize_animation_runtime.cpp)
 target_link_libraries(lume-minimize-animation-runtime PUBLIC lume-minimize-animation-core PRIVATE user32)
@@ -39,7 +41,7 @@ if(LUME_MINIMIZE_STANDALONE)
   target_sources(lume-minimize-animation-session PRIVATE "${LUME_MINIMIZE_ROOT}/platform/windows/local_settings_file_store.cpp")
   target_link_libraries(lume-minimize-animation-session PRIVATE shell32 ole32)
 else()
-  target_link_libraries(lume-minimize-animation-session PUBLIC lume-platform-windows)
+  target_link_libraries(lume-minimize-animation-session PUBLIC lume-widget-platform)
 endif()
 foreach(target LumeMinimizeHook LumeMinimizeHost lume-minimize-animation-runtime)
   target_include_directories(${target} PUBLIC "${LUME_MINIMIZE_ROOT}")
@@ -79,6 +81,7 @@ if(NOT LUME_MINIMIZE_STANDALONE)
     DEPENDS build-minimize-hosts.ps1 CMakeLists.txt
       minimize_animation_hook.cpp minimize_animation_hook.def minimize_animation_host.cpp
       minimize_animation_ipc.h dock_genie_renderer.cpp dock_genie_renderer.h dock_genie_packet.h
+      dock_genie_shaders.h dock_genie_shader.hlsl
       "${LUME_MINIMIZE_ROOT}/platform/windows/lume_window_ids.h"
       "${LUME_MINIMIZE_ROOT}/platform/windows/dock/dock_animation_targets.h"
       "${LUME_MINIMIZE_ROOT}/platform/windows/dock/dock_slots.h" NOTICE.md SOURCES.md
@@ -93,6 +96,23 @@ if(NOT LUME_MINIMIZE_STANDALONE)
     DEPENDS LumeMinimizeHost "${LUME_MINIMIZE_COMPANION_HOST}" "${LUME_MINIMIZE_COMPANION_HOOK}"
             "${LUME_MINIMIZE_NOTICE}" "${LUME_MINIMIZE_SOURCES}")
   add_dependencies(lume-minimize-animation-session lume-minimize-animation-payload)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(lume-dock-genie-renderer-test
+    "${LUME_MINIMIZE_ROOT}/tests/unit/dock_genie_renderer_test.cpp"
+    dock_genie_renderer.cpp dock_genie_shaders.h)
+  target_include_directories(lume-dock-genie-renderer-test PRIVATE "${LUME_MINIMIZE_ROOT}")
+  target_compile_features(lume-dock-genie-renderer-test PRIVATE cxx_std_17)
+  target_compile_definitions(lume-dock-genie-renderer-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN
+    NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00 LUME_GENIE_TESTING)
+  target_link_libraries(lume-dock-genie-renderer-test PRIVATE lume-minimize-animation-core user32 d3d11 dxgi dcomp dwmapi)
+  if(MSVC)
+    set_property(TARGET lume-dock-genie-renderer-test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(lume-dock-genie-renderer-test PRIVATE /utf-8)
+  endif()
+  add_test(NAME lume-dock-genie-renderer-test COMMAND lume-dock-genie-renderer-test)
+  set_tests_properties(lume-dock-genie-renderer-test PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
 endif()
 
 if(LUME_MINIMIZE_STANDALONE AND BUILD_TESTING)
@@ -121,8 +141,11 @@ if(LUME_MINIMIZE_STANDALONE AND BUILD_TESTING)
   endif()
   add_test(NAME lume-minimize-animation-test COMMAND lume-minimize-animation-test)
   add_test(NAME lume-minimize-animation-runtime-test COMMAND lume-minimize-animation-runtime-test)
+  add_test(NAME lume-quiet-media-seek-test COMMAND lume-minimize-animation-runtime-test --quiet-seek-regression)
   add_test(NAME lume-minimize-animation-session-test COMMAND lume-minimize-animation-session-test)
 add_test(NAME lume-dock-genie-test COMMAND lume-minimize-animation-runtime-test --dock)
+  add_test(NAME lume-dock-cross-monitor-test COMMAND lume-minimize-animation-runtime-test --dock-cross-monitor)
+  set_tests_properties(lume-dock-cross-monitor-test PROPERTIES RUN_SERIAL TRUE TIMEOUT 40 SKIP_RETURN_CODE 77)
 set_tests_properties(lume-dock-genie-test PROPERTIES RUN_SERIAL TRUE TIMEOUT 40)
   set_tests_properties(lume-minimize-animation-runtime-test PROPERTIES TIMEOUT 70 RUN_SERIAL TRUE)
   set_tests_properties(lume-minimize-animation-session-test PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)

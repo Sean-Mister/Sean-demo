@@ -1,5 +1,6 @@
 #pragma once
 #include "capture_access.h"
+#include "capture_retry_policy.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -7,6 +8,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <algorithm>
 #include <utility>
@@ -26,9 +28,13 @@ public:
   using WinDevice = winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 
   struct Graphics {
+    std::uint64_t identity = 0;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
+    lume_glass::WallpaperCache wallpapers;
     WinDevice winDevice{nullptr};
+    std::once_flag captureDevice;
+    unsigned captureUsers = 0; // Protected by the registry mutex.
     lume::material::ContextMutex contextMutex;
     // Programs are identical for every glass on this device. One compiled copy
     // each: the display driver keeps several megabytes per shader object.
@@ -58,6 +64,9 @@ public:
 
   struct Capture {
     HWND hwnd = nullptr;
+    DWORD processId = 0;
+    std::uint64_t graphicsDeviceIdentity = 0;
+    bool explorerDesktopHost = false;
     char targetClass[96]{};
     // The cleanup queue may outlive every glass using this graphics device.
     std::shared_ptr<Graphics> graphics;
@@ -70,6 +79,7 @@ public:
     winrt::Windows::Graphics::SizeInt32 size{};
     std::atomic<ULONGLONG> lastUsed{0};
     std::atomic<ULONGLONG> retryAfter{0};
+    std::atomic<bool> retryPending{false};
     uint64_t revision = 0;
     std::atomic<bool> failed{false};
     // WGC is serialized per HWND. Other consumers keep its last published
@@ -157,8 +167,75 @@ private:
   mutable std::mutex mutex_;
   std::shared_ptr<Graphics> graphics_;
   unsigned users_ = 0;
+  std::uint64_t nextGraphicsIdentity_ = 1;
   std::unordered_map<HWND, std::shared_ptr<Capture>> captures_;
   std::unordered_map<HWND, std::shared_ptr<SurfaceFeed>> surfaces_;
+  capture_retry::CaptureRetryPolicy retryPolicy_;
+
+  static capture_retry::CaptureRetryIdentity RetryIdentity(HWND hwnd, DWORD processId,
+      std::uint64_t graphicsDeviceIdentity) noexcept {
+    return {reinterpret_cast<std::uintptr_t>(hwnd), processId, graphicsDeviceIdentity};
+  }
+
+  static bool IsExplorerDesktopHost(HWND hwnd, DWORD processId) noexcept {
+    wchar_t className[96]{};
+    if (!GetClassNameW(hwnd, className, ARRAYSIZE(className))) return false;
+    if (wcscmp(className, L"Progman") != 0 && wcscmp(className, L"WorkerW") != 0) return false;
+    const HWND shell = GetShellWindow();
+    DWORD shellProcessId = 0;
+    return shell && GetWindowThreadProcessId(shell, &shellProcessId) &&
+        shellProcessId != 0 && processId == shellProcessId;
+  }
+
+  ULONGLONG MarkFailed(const std::shared_ptr<Capture>& capture, std::string_view stage,
+      HRESULT error) noexcept {
+    const auto now = GetTickCount64();
+    capture->failed.store(true, std::memory_order_release);
+    auto retryAt = now + 1000;
+    try {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto found = captures_.find(capture->hwnd);
+      DWORD processId = 0;
+      GetWindowThreadProcessId(capture->hwnd, &processId);
+      if (found != captures_.end() && found->second.get() != capture.get()) {
+        // A stale scene must not reset retry state belonging to a replacement
+        // capture for the same HWND.
+      } else if (found != captures_.end() && processId == capture->processId && graphics_ &&
+          graphics_->identity == capture->graphicsDeviceIdentity) {
+        const auto identity = RetryIdentity(capture->hwnd, processId, capture->graphicsDeviceIdentity);
+        retryPolicy_.ForgetOtherIdentities(identity);
+        if (capture_retry::ShouldBackoffDesktopCapture(
+                capture->explorerDesktopHost, stage, static_cast<std::int32_t>(error)))
+          retryAt = retryPolicy_.RecordFailure(identity, now);
+        else
+          retryPolicy_.ForgetIdentity(identity);
+      } else if (found == captures_.end() || processId != capture->processId ||
+          !graphics_ || graphics_->identity != capture->graphicsDeviceIdentity) {
+        // A destroyed/reused HWND or replaced D3D device must not inherit a
+        // failure from a capture that no longer belongs to the live source.
+        retryPolicy_.ForgetIdentity(RetryIdentity(
+            capture->hwnd, capture->processId, capture->graphicsDeviceIdentity));
+      }
+    } catch (...) {
+      // Keep capture startup resilient if bookkeeping allocation fails.
+      retryAt = now + 1000;
+    }
+    capture->retryAfter.store(retryAt, std::memory_order_release);
+    return retryAt;
+  }
+
+  void MarkRecovered(const std::shared_ptr<Capture>& capture) noexcept {
+    if (!capture || !capture->retryPending.exchange(false, std::memory_order_acq_rel)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = captures_.find(capture->hwnd);
+    DWORD processId = 0;
+    GetWindowThreadProcessId(capture->hwnd, &processId);
+    if (found != captures_.end() && found->second.get() == capture.get() &&
+        processId == capture->processId && graphics_ &&
+        graphics_->identity == capture->graphicsDeviceIdentity) {
+      retryPolicy_.RecordSuccess(RetryIdentity(capture->hwnd, processId, capture->graphicsDeviceIdentity));
+    }
+  }
 
 public:
   static bool PinLifetime() noexcept {return PinModule();}
@@ -170,6 +247,7 @@ public:
     if (graphics_ && FAILED(graphics_->device->GetDeviceRemovedReason())) {
       captures_.clear();
       surfaces_.clear();
+      retryPolicy_.RemoveIf([](const auto&) { return true; });
       graphics_.reset();
     }
     if (!graphics_) {
@@ -179,15 +257,32 @@ public:
       winrt::check_hresult(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
           D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
           graphics->device.GetAddressOf(), &selected, graphics->context.GetAddressOf()));
+      graphics->identity = nextGraphicsIdentity_++;
+      graphics_ = std::move(graphics);
+    }
+    ++users_;
+    return graphics_;
+  }
+
+  void BeginCapture(const std::shared_ptr<Graphics>& graphics) {
+    // Neither the WinRT bridge nor the WGC session cache is needed by frost.
+    std::call_once(graphics->captureDevice, [&] {
       ComPtr<IDXGIDevice> dxgi;
       winrt::check_hresult(graphics->device.As(&dxgi));
       winrt::com_ptr<IInspectable> inspectable;
       winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), inspectable.put()));
       graphics->winDevice = inspectable.as<WinDevice>();
-      graphics_ = std::move(graphics);
+    });
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++graphics->captureUsers;
+  }
+
+  void EndCapture(const std::shared_ptr<Graphics>& graphics) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--graphics->captureUsers == 0 && graphics == graphics_) {
+      captures_.clear();
+      retryPolicy_.RemoveIf([](const auto&) { return true; });
     }
-    ++users_;
-    return graphics_;
   }
 
   void ReleaseGraphics() {
@@ -196,6 +291,7 @@ public:
     if (users_ == 0) {
       captures_.clear();
       surfaces_.clear();
+      retryPolicy_.RemoveIf([](const auto&) { return true; });
       graphics_.reset();
     }
   }
@@ -234,16 +330,48 @@ public:
     return found == surfaces_.end() ? nullptr : found->second;
   }
 
-  std::shared_ptr<Capture> AcquireCapture(HWND hwnd, const std::shared_ptr<Graphics>& graphics) {
+  std::shared_ptr<Capture> AcquireCapture(HWND hwnd, const std::shared_ptr<Graphics>& graphics,
+      ULONGLONG* retryAt = nullptr) {
     // Cached sessions also need permission: Windows can revoke access while
     // their frames are retained for reuse by another material scene.
     lume_glass::RequireMaterialCaptureAccess();
+    DWORD processId = 0;
+    if (!hwnd || !IsWindow(hwnd) || !GetWindowThreadProcessId(hwnd, &processId) ||
+        processId == 0 || !graphics) {
+      if (hwnd) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        retryPolicy_.ForgetWindow(reinterpret_cast<std::uintptr_t>(hwnd));
+      }
+      return nullptr;
+    }
+    const auto identity = RetryIdentity(hwnd, processId, graphics->identity);
     std::unique_lock<std::mutex> lock(mutex_);
+    if (!graphics_ || graphics_.get() != graphics.get()) return nullptr;
+    retryPolicy_.ForgetOtherIdentities(identity);
+    const auto now = GetTickCount64();
+    ULONGLONG policyRetryAt = 0;
+    if (retryPolicy_.IsCoolingDown(identity, now, &policyRetryAt)) {
+      if (retryAt) *retryAt = policyRetryAt;
+      return nullptr;
+    }
     auto found = captures_.find(hwnd);
     if (found != captures_.end()) {
-      if (!found->second->failed || found->second->retryAfter > GetTickCount64()) return found->second;
-      if (found->second.use_count() > 1) return found->second;
-      captures_.erase(found);
+      const auto& existing = found->second;
+      if (existing->processId != processId || existing->graphicsDeviceIdentity != graphics->identity) {
+        captures_.erase(found);
+      } else if (!existing->failed) {
+        return existing;
+      } else if (existing->retryAfter > now) {
+        if (retryAt) *retryAt = existing->retryAfter.load(std::memory_order_acquire);
+        return nullptr;
+      } else if (existing.use_count() > 1) {
+        // Other scenes may still be releasing this failed lease. Let them
+        // retire it before opening another WGC session for the same identity.
+        if (retryAt) *retryAt = now + 100;
+        return nullptr;
+      } else {
+        captures_.erase(found);
+      }
     }
     auto& retirement=Retirement();
     const auto slot=retirement.Reserve(graphics.get());
@@ -260,6 +388,10 @@ public:
     std::shared_ptr<Capture> capture(allocated,[slot](Capture* value){Retirement().Retire(slot,value,&DestroyCapture);});
     std::unique_lock<std::mutex> operation(capture->operationMutex);
     capture->hwnd = hwnd;
+    capture->processId = processId;
+    capture->graphicsDeviceIdentity = graphics->identity;
+    capture->explorerDesktopHost = IsExplorerDesktopHost(hwnd, processId);
+    capture->retryPending.store(retryPolicy_.FailureCount(identity) != 0, std::memory_order_relaxed);
     capture->graphics=graphics;
     wchar_t targetClass[96]{};GetClassNameW(hwnd,targetClass,96);
     for(unsigned i=0;i<95&&targetClass[i];++i)capture->targetClass[i]=
@@ -275,7 +407,7 @@ public:
       stage = "ItemSize";
       capture->size = capture->item.Size();
       if (capture->size.Width <= 0 || capture->size.Height <= 0) {
-        capture->retryAfter=GetTickCount64()+1000;capture->failed=true;return capture;
+        MarkFailed(capture, "ItemSize", E_FAIL);return capture;
       }
       stage = "FramePool";
       capture->pool = Pool::CreateFreeThreaded(graphics->winDevice,
@@ -294,12 +426,11 @@ public:
           [] { return static_cast<HRESULT>(winrt::to_hresult()); });
       return capture;
     } catch (const lume_glass::CaptureCompatibilityFailure& error) {
-      capture->retryAfter=GetTickCount64()+1000;capture->failed=true;
+      MarkFailed(capture, stage, error.error);
       LogNative("CaptureBorderConfiguration", error.error);
       throw;
     } catch (const winrt::hresult_error& error) {
-      capture->retryAfter = GetTickCount64() + 1000;
-      capture->failed = true;
+      MarkFailed(capture, stage, error.code());
       char detail[192]{};
       std::snprintf(detail, sizeof(detail), "stage=%s class=%s noRedirection=%u",
           stage, capture->targetClass,
@@ -308,7 +439,7 @@ public:
       lume_glass::StopOnPersistentCaptureFailure(error.code());
       return capture;
     } catch (...) {
-      capture->retryAfter=GetTickCount64()+1000;capture->failed=true;
+      MarkFailed(capture, stage, E_FAIL);
       return capture;
     }
   }
@@ -353,6 +484,7 @@ public:
         // old picture: after a change that happens once (the desktop icons
         // being hidden) it would keep showing them. Tell them again now.
         capture->notifications->Notify();
+        MarkRecovered(capture);
         return true;
       }
       Frame previousFrame{nullptr};
@@ -385,16 +517,15 @@ public:
             2, size);
       }
       capture->notifications->Notify();  // As above: the revision is published now.
+      MarkRecovered(capture);
       return true;
     } catch (const winrt::hresult_error& error) {
-      capture->retryAfter=GetTickCount64()+1000;
-      capture->failed = true;
+      MarkFailed(capture, "WindowCaptureUpdate", error.code());
       lume_glass::StopOnPersistentCaptureFailure(error.code());
       LogNative("WindowCaptureUpdate", error.code());
       return false;
     } catch (...) {
-      capture->retryAfter=GetTickCount64()+1000;
-      capture->failed = true;
+      MarkFailed(capture, "WindowCaptureUpdate", E_FAIL);
       return false;
     }
   }
@@ -414,6 +545,12 @@ public:
     constexpr size_t kIdleKeepMax = 4;
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = GetTickCount64();
+    retryPolicy_.RemoveIf([&](const capture_retry::CaptureRetryIdentity& identity) {
+      const auto hwnd = reinterpret_cast<HWND>(identity.hwnd);
+      if (!IsWindow(hwnd) || !graphics_ || identity.graphicsDevice != graphics_->identity) return true;
+      DWORD processId = 0;
+      return !GetWindowThreadProcessId(hwnd, &processId) || processId != identity.processId;
+    });
     bool closed = false;
     std::vector<std::pair<ULONGLONG, HWND>> idle;
     for (auto it = captures_.begin(); it != captures_.end();) {

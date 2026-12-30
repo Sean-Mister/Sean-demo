@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 // Each component owns one set of liquid glass settings (LumeStudioSettings):
@@ -8,7 +9,10 @@
 // set by its key. Numbers and keys are stored in glass-settings.json: add new
 // ones at the end and never reuse one.
 namespace lume::platform::windows::glass_scope {
-inline constexpr uint32_t None=0;          // The defaults; nothing can change them.
+// Host-wide override for liquid and frosted settings, never a widget or a
+// persisted component key. Clearing it reveals the individual scopes again.
+inline constexpr uint32_t Global=UINT32_MAX;
+inline constexpr uint32_t None=0;          // No component-specific settings.
 inline constexpr uint32_t Dock=1;          // Also the launchpad and the control centre it opens.
 inline constexpr uint32_t DynamicIsland=2;
 inline constexpr uint32_t Calendar=3;      // Also its popups.
@@ -56,5 +60,26 @@ inline constexpr Name Names[]={
 constexpr uint32_t FromKey(std::string_view key) {
     for(const auto& name:Names)if(name.key==key)return name.scope;
     return None;
+}
+
+// Both hosts use the same stable preference keys for extra windows.
+inline std::string KeyOf(uint32_t scope) {
+    const auto kind = KindOf(scope), slot = SlotOf(scope);
+    if (ForInstance(kind, slot) != scope) return {};
+    for (const auto& name : Names) if (name.scope == kind)
+        return slot ? std::string(name.key) + "." + std::to_string(slot) : std::string(name.key);
+    return {};
+}
+inline uint32_t ScopeOfKey(std::string_view key) {
+    const auto dot = key.find('.');
+    const auto kind = FromKey(key.substr(0, dot));
+    if (kind == None || dot == std::string_view::npos) return kind;
+    const auto limit = LimitOf(kind);
+    uint32_t slot = 0;
+    for (std::size_t at = dot + 1; at < key.size(); ++at) {
+        if (key[at] < '0' || key[at] > '9' || slot >= limit) return None;
+        slot = slot * 10 + static_cast<uint32_t>(key[at] - '0');
+    }
+    return slot > 0 && slot < limit ? ForInstance(kind, slot) : None;
 }
 }

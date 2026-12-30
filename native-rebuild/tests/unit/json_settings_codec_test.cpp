@@ -12,12 +12,15 @@ void Expect(bool value, const char* message) {
 }
 
 void TestClockPreferencesRoundTripWithoutLosingValues() {
+    using lume::clock::PositionMode;
     lume::settings::JsonSettingsCodec codec;
     lume::settings::SettingsSnapshot before;
     before.clock.enabled = false;
     before.clock.style = "insideDream";
     before.clock.Active() = {420,96,170,0x123456,164,true,true};
+    before.clock.Active().positionMode = PositionMode::Center;
     before.clock.profiles[0].x = -340;
+    before.clock.profiles[0].positionMode = PositionMode::Horizontal;
     std::string encoded;
     Expect(codec.Encode(before, encoded), "clock preferences encode");
 
@@ -30,6 +33,10 @@ void TestClockPreferencesRoundTripWithoutLosingValues() {
     Expect(after.clock.Active().scale == 170 && after.clock.Active().color == 0x123456 &&
         after.clock.Active().locked && after.clock.Active().customColor, "appearance survives round trip");
     Expect(after.clock.profiles[0].x == -340 && after.clock.profiles[1].x == 532, "per-style positions stay independent");
+    Expect(after.clock.Active().positionMode == PositionMode::Center &&
+           after.clock.profiles[0].positionMode == PositionMode::Horizontal &&
+           after.clock.profiles[1].positionMode == PositionMode::Custom,
+           "alignment survives reload without changing coordinate-only profiles");
 }
 
 void TestNativeClockSchemaIsWrittenAndDefaultsDisabled() {
@@ -37,9 +44,10 @@ void TestNativeClockSchemaIsWrittenAndDefaultsDisabled() {
     lume::settings::SettingsSnapshot fresh;
     std::string document;
     Expect(codec.Encode(fresh, document), "encode fresh native clock settings");
-    Expect(document.find("\"schemaVersion\":3") != std::string::npos, "native clock writes schema 3");
+    Expect(document.find("\"schemaVersion\":4") != std::string::npos, "native clock writes schema 4");
     Expect(!fresh.clock.enabled, "time widget starts disabled until explicitly enabled");
     Expect(document.find("\"profiles\"") != std::string::npos, "persist independent style profiles");
+    Expect(document.find("\"positionMode\"") == std::string::npos, "custom coordinates retain the old file layout");
 }
 
 void TestInvalidClockPreferencesAreRejected() {
@@ -71,9 +79,6 @@ void TestNewStylesAndExistingThreeProfileFiles() {
         restored.clock.Active().material==lume::clock::kMaterialNone &&
         restored.clock.profiles[lume::clock::Index(lume::clock::Style::AnalogSquare)].material==lume::clock::kMaterialFrosted,
         "bare and frosted cards keep their independent choices after reload");
-    value.clock.Active().material=lume::clock::kMaterialAcrylic;
-    Expect(codec.Encode(value,encoded) && codec.Decode(encoded,restored) &&
-        restored.clock.Active().material==lume::clock::kMaterialAcrylic,"Acrylic cards retain their material after reload");
     // A legacy schema 3 file can contain only the original three profiles.
     const std::string profile=R"({"x":120,"y":240,"scale":170,"color":1193046,"alpha":164,"customColor":true,"locked":true,"material":2})";
     const std::string old=R"({"schemaVersion":3,"clock":{"enabled":true,"style":"mond","profiles":{"welfare":)"+
@@ -83,11 +88,18 @@ void TestNewStylesAndExistingThreeProfileFiles() {
         restored.clock.Active().y==240 && restored.clock.Active().scale==170 && restored.clock.Active().locked &&
         restored.clock.Active().material==lume::clock::kMaterialFrosted && restored.clock.Active().legacySize,
         "legacy geometry, color and material remain intact");
+    const std::string oldAcrylicProfile=R"({"x":120,"y":240,"scale":170,"color":1193046,"alpha":164,"customColor":true,"locked":true,"material":3})";
+    const std::string oldAcrylic=R"({"schemaVersion":3,"clock":{"enabled":true,"style":"welfare","profiles":{"welfare":)"+
+        oldAcrylicProfile+",\"mond\":"+profile+",\"insideDream\":"+profile+"}},\"widgets\":[]}";
+    Expect(codec.Decode(oldAcrylic,restored) &&
+        restored.clock.Active().material==lume::clock::kMaterialLiquid,
+        "retired acrylic clock settings migrate to liquid glass");
     for (std::size_t i=3;i<lume::clock::kStyleCount;++i)
-        Expect(restored.clock.profiles[i].color==0xffffff && !restored.clock.profiles[i].customColor &&
+        Expect(restored.clock.profiles[i].color==lume::clock::DefaultProfiles()[i].color && !restored.clock.profiles[i].customColor &&
             restored.clock.profiles[i].scale==100 && restored.clock.profiles[i].material==
-            lume::clock::kMaterialLiquid && !restored.clock.profiles[i].legacySize,
-            "new styles default to white after upgrade");
+            lume::clock::kMaterialFrosted && !restored.clock.profiles[i].legacySize,
+            "new styles keep their default colours and frosted material after upgrade");
+    restored.schemaVersion=lume::settings::kCurrentSchemaVersion;
     Expect(codec.Encode(restored,encoded) && codec.Decode(encoded,restored) && restored.clock.Active().legacySize &&
         !restored.clock.profiles[lume::clock::Index(lume::clock::Style::AnalogClassic)].legacySize,
         "saving a mix of old and new profiles preserves each size basis across restart");
