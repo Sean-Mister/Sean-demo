@@ -30,8 +30,17 @@ def checked_worktree(path):
 parser = argparse.ArgumentParser()
 parser.add_argument("--source-zip", type=Path)
 parser.add_argument("--version", help="Required with --source-zip")
-parser.add_argument("--from-version", default="1.2.0")
+parser.add_argument("--from-version", help="Override the most recent imported upstream version")
+parser.add_argument("--proxy", help="HTTP proxy for downloading upstream release assets")
 args = parser.parse_args()
+branches = git("for-each-ref", "--format=%(refname:short)", "refs/heads/upstream/source-").stdout.splitlines()
+versions = [branch.removeprefix("upstream/source-") for branch in branches]
+versions = [value for value in versions if re.fullmatch(r"\d+\.\d+\.\d+", value)]
+if not versions:
+    raise SystemExit("No imported upstream source branch exists.")
+from_version = args.from_version or max(versions, key=lambda value: tuple(map(int, value.split("."))))
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({"https": args.proxy}) if args.proxy else urllib.request.ProxyHandler())
 if git("branch", "--show-current").stdout.strip() != "main":
     raise SystemExit("Run this command on the customized main branch.")
 if git("status", "--porcelain").stdout.strip():
@@ -44,7 +53,7 @@ if args.source_zip:
 else:
     request = urllib.request.Request("https://api.github.com/repos/HLoongDev/Lumedesktop/releases/latest",
                                      headers={"Accept": "application/vnd.github+json", "User-Agent": "Sean-dock-updater"})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with opener.open(request, timeout=30) as response:
         release = json.load(response)
     version = release["tag_name"].removeprefix("v")
     assets = [item for item in release["assets"] if "source" in item["name"].lower() and item["name"].lower().endswith(".zip")]
@@ -53,7 +62,7 @@ else:
     archive = repo / "dist" / f"upstream-source-{version}.zip"
     archive.parent.mkdir(exist_ok=True)
     request = urllib.request.Request(assets[0]["browser_download_url"], headers={"User-Agent": "Sean-dock-updater"})
-    with urllib.request.urlopen(request, timeout=120) as response, archive.open("wb") as output:
+    with opener.open(request, timeout=120) as response, archive.open("wb") as output:
         shutil.copyfileobj(response, output)
 if not re.fullmatch(r"\d+\.\d+\.\d+", version):
     raise SystemExit(f"Unexpected release version: {version}")
@@ -80,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix="sean-upstream-") as temporary:
         zipped.extractall(extracted)
     roots = list(extracted.iterdir())
     source = roots[0] if len(roots) == 1 and roots[0].is_dir() else extracted
-    git("worktree", "add", "-b", upstream_branch, str(import_path), f"upstream/source-{args.from_version}")
+    git("worktree", "add", "-b", upstream_branch, str(import_path), f"upstream/source-{from_version}")
     git("rm", "-r", "--quiet", "--", ".", cwd=import_path)
     for item in source.iterdir():
         if item.name == ".git":

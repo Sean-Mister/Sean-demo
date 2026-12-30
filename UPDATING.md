@@ -9,7 +9,8 @@ customized program.
 When a newer upstream release appears:
 
 1. Commit local edits on `main`.
-2. Run `python Update-SeanDock.py` from this folder. The script downloads the
+2. Run `python Update-SeanDock.py` from this folder. If GitHub needs the local
+   proxy on this computer, add `--proxy http://127.0.0.1:7897`. The script downloads the
    official release source ZIP, imports it to a new upstream branch, and merges
    that branch into a separate integration worktree.
 3. If Git reports conflicts, resolve them in the printed worktree. Review
