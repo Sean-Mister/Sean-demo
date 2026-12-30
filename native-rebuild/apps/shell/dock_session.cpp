@@ -1327,7 +1327,11 @@ struct DockSession::Impl {
                 item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
             ActiveDock().RecordAppClick(index, target);
             if (!dock_sources::ActivateProgram(target,prefs.animation)) {
-                if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
+                const auto codexPackage=target.find("\\OpenAI.Codex_")!=std::string::npos &&
+                    target.find("\\ChatGPT.exe")!=std::string::npos;
+                if (codexPackage) ShellExecuteW(nullptr,L"open",
+                    L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App",nullptr,nullptr,SW_SHOWNORMAL);
+                else if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
                 else OpenDesktopApplication(OrganizerWide(item.path));
             }
             SetTimer(helper, SettleTimer, 600, nullptr);

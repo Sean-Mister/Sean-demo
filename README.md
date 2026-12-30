@@ -12,7 +12,7 @@ Sean-demo 是 Windows 桌面程序。安装程序、快捷方式、窗口图标�
 
 ## 安装
 
-在 GitHub 仓库的 Releases 页面下载 `Sean-demo-Setup-1.0.0.exe`，运行安装程序。系统要求与上游 Windows 版本相同。这个发布包没有数字签名，安装时请核对下载来源和 SHA-256 校验值。
+在 GitHub 仓库的 Releases 页面下载 `Sean-demo-Setup-1.0.1.exe`，运行安装程序。系统要求与上游 Windows 版本相同。这个发布包没有数字签名，安装时请核对下载来源和 SHA-256 校验值。
 
 ## 源码与构建
 
