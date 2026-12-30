@@ -1576,10 +1576,11 @@ struct DockSession::Impl {
         controlCenter.Toggle(instance,owner,anchor,ControlCenterLook(),dock::Edge::Top,page);
     }
     void OpenNotificationArea(std::size_t index) {
+        diag::Log("dock-notification-area", "clicked slot=" + std::to_string(activeSlot));
         launchpad.Hide();
         controlCenter.Close();
         const auto icon = ActiveDock().IconBounds(index);
-        if (IsRectEmpty(&icon)) return;
+        if (IsRectEmpty(&icon)) { diag::Log("dock-notification-area", "icon bounds unavailable"); return; }
         const auto bounds = ActiveDock().ScreenBounds();
         const int gap = MulDiv(6, GetDpiForWindow(ActiveDock().Handle()), 96);
         POINT anchor{(icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2};

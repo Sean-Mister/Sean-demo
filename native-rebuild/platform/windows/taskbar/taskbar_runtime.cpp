@@ -92,12 +92,10 @@ struct TaskbarRuntime::Impl {
             // Entering full hiding also retires any earlier ordinary auto-hide lease.
             const auto& intent = next ? *next : accepted ? *accepted : status.state.preferences;
             const bool hideDemand = demand.value_or(pendingDemand.value_or(demandValue));
-            if (taskbar::WantsFullHiding(intent, hideDemand)) {
-                revealUntil = 0;
-                if (revealMs) return true;
-            } else if (revealMs) {
+            if (next) revealUntil = 0;
+            if (revealMs) {
                 revealUntil = GetTickCount64() + std::min(revealMs, 30000u);
-            }
+            } else if (taskbar::WantsFullHiding(intent, hideDemand)) revealUntil = 0;
             if (status.worker) {
                 if (next) { pending = *next; accepted = *next; }
                 if (demand) pendingDemand = *demand;

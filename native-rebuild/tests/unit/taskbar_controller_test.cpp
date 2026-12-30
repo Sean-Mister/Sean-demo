@@ -235,8 +235,11 @@ int main() {
               controller.Journal().preferences == p && controller.Journal().hiddenTaskbars.size() == 2 &&
               !controller.Journal().ownsCore, "no transparency process for fully hidden taskbars");
         controller.SetTrayReveal(true);
-        Check(controller.Tick() && port.fullyHidden && !port.core, "overflow does not need a visible taskbar");
+        Check(controller.Tick() && !port.fullyHidden && !port.core,
+              "explicit overflow request temporarily reveals a fully hidden taskbar");
         controller.SetTrayReveal(false);
+        Check(controller.Tick() && port.fullyHidden && !port.core,
+              "closing the overflow restores full hiding");
         p.hideBehavior = HideBehavior::AutoHide;
         Check(controller.Apply(p) && !port.fullyHidden && port.core && port.starts == 1 &&
               controller.Journal().ownsCore, "edge reveal resumes transparency");
@@ -267,15 +270,13 @@ int main() {
         Check(c.Apply(p) && hidden.fullyHidden && hidden.autoHide && c.Journal().hiddenTaskbars.size() == 2,
               "full hiding applies to primary and secondary taskbars without transparency");
         const auto originalJournal = hiddenFiles.data;
-        const auto writes = hidden.writes;
         c.SetTrayReveal(true);
-        Check(c.Tick() && c.MaintainHiding() && hidden.fullyHidden && hidden.autoHide &&
-              c.Snapshot().fullyHidden && c.Snapshot().hideApplied && hiddenFiles.data == originalJournal &&
-              hidden.writes == writes && hidden.starts == 0,
-              "tray access keeps both taskbars fully hidden and their original recovery journal intact");
+        Check(c.Tick() && c.MaintainHiding() && !hidden.fullyHidden && !hidden.autoHide &&
+              !c.Snapshot().fullyHidden && c.Snapshot().hideApplied && hidden.starts == 0,
+              "tray access restores both taskbars only while the overflow is requested");
         c.SetTrayReveal(false);
         Check(c.Tick() && hidden.fullyHidden && hidden.autoHide && hiddenFiles.data == originalJournal,
-              "ending tray access needs no visibility or auto-hide transition");
+              "ending tray access restores full hiding and the recovery journal");
         hidden.fullyHidden = false;
         Check(c.Tick() && hidden.fullyHidden && c.Journal().hiddenTaskbars[0].visible,
               "Explorer reveal is suppressed without overwriting original visibility");

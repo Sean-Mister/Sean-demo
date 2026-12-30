@@ -11,8 +11,11 @@ Controller::Controller(RecordStore& store, std::string path, ITaskbarPort& port)
 }
 Preferences Controller::Effective() const {
     auto value = record_.preferences;
-    // Explorer's overflow can open independently of its hidden taskbar.
-    const bool reveal = trayReveal_ && !WantsFullHiding(value, autoHideDemand_);
+    // Explorer's overflow chevron is not always available through UI Automation
+    // while a fully hidden taskbar is invisible. Restore it for the explicit
+    // Dock tray request, then return to the saved hiding preference.
+    const bool reveal = trayReveal_;
+    if (reveal && WantsFullHiding(value, autoHideDemand_)) value.transparentTaskbar = false;
     if (autoHideDemand_ || reveal) {
         // Temporary visibility never changes preferences or starts transparency.
         if (!value.enabled) { value.enabled = true; value.transparentTaskbar = false; }

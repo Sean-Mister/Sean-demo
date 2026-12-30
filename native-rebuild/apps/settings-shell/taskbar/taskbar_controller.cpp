@@ -1,6 +1,7 @@
 #include "apps/settings-shell/taskbar/taskbar_controller.h"
 #include "apps/shell/taskbar_session.h"
 #include "platform/windows/local_settings_file_store.h"
+#include "platform/windows/diagnostics/runtime_log.h"
 
 #include <filesystem>
 #include <optional>
@@ -145,7 +146,9 @@ bool TaskbarController::Busy() const { return impl_->status.applying; }
 bool TaskbarController::HasWork() const { return impl_->session && impl_->session->HasWork(); }
 bool TaskbarController::HasRecovery() const { return impl_->status.state.pendingRecovery; }
 bool TaskbarController::RevealForTray() {
-    return !Preferences().autoHideTaskbar || !impl_->session || impl_->session->RevealForTray();
+    const bool revealed = !Preferences().autoHideTaskbar || !impl_->session || impl_->session->RevealForTray();
+    platform::windows::diag::Log("dock-notification-area", revealed ? "taskbar reveal requested" : "taskbar reveal rejected");
+    return revealed;
 }
 
 bool TaskbarController::Apply(taskbar::Preferences next) {

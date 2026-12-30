@@ -51,18 +51,29 @@ bool Hide(HWND window) {
 bool Restore(HWND window, const taskbar::Visibility& original) {
     if (!IsWindow(window)) return false;
     constexpr LONG_PTR mask = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    // Older upgrades could journal the already hidden Explorer window as its
+    // own "original" state. Reapplying that snapshot makes an explicit tray
+    // reveal a no-op forever. Recover only this exact zero-alpha hide pattern.
+    auto recovered = original;
+    if ((original.extendedStyle & mask) == mask &&
+        (original.layeredFlags & LWA_ALPHA) && original.alpha == 0 && LooksHidden(window)) {
+        recovered.extendedStyle &= ~static_cast<std::uint32_t>(mask);
+        recovered.visible = true;
+        recovered.layeredFlags = 0;
+        recovered.alpha = 255;
+    }
     const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    if (!SetStyle(window, (style & ~mask) | (original.extendedStyle & mask))) return false;
-    if ((original.extendedStyle & WS_EX_LAYERED) &&
-        !SetLayeredWindowAttributes(window, original.colorKey, original.alpha, original.layeredFlags)) return false;
-    if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & mask) != (original.extendedStyle & mask)) return false;
-    if (original.extendedStyle & WS_EX_LAYERED) {
+    if (!SetStyle(window, (style & ~mask) | (recovered.extendedStyle & mask))) return false;
+    if ((recovered.extendedStyle & WS_EX_LAYERED) &&
+        !SetLayeredWindowAttributes(window, recovered.colorKey, recovered.alpha, recovered.layeredFlags)) return false;
+    if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & mask) != (recovered.extendedStyle & mask)) return false;
+    if (recovered.extendedStyle & WS_EX_LAYERED) {
         COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
         if (!GetLayeredWindowAttributes(window, &key, &alpha, &flags) ||
-            flags != original.layeredFlags || ((flags & LWA_COLORKEY) && key != original.colorKey) ||
-            ((flags & LWA_ALPHA) && alpha != original.alpha)) return false;
+            flags != recovered.layeredFlags || ((flags & LWA_COLORKEY) && key != recovered.colorKey) ||
+            ((flags & LWA_ALPHA) && alpha != recovered.alpha)) return false;
     }
-    if (!ShowWindowAsync(window, original.visible ? SW_SHOWNA : SW_HIDE)) return false;
+    if (!ShowWindowAsync(window, recovered.visible ? SW_SHOWNA : SW_HIDE)) return false;
     RemovePropW(window, OwnerMark);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
     return true;

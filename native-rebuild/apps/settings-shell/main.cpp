@@ -58,6 +58,7 @@
 #include "apps/settings-shell/settings_tray.h"
 #include "platform/windows/application_settings/startup_task.h"
 #include "platform/windows/local_settings_file_store.h"
+#include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/shell_activation.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "apps/settings-shell/settings_text.h"
@@ -3684,6 +3685,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             CloseHandle(mutex);
             return 1;
         }
+        lume::platform::windows::diag::Initialize(privateSettings / L"Diagnostics");
         const auto& currentSettings = userStorage.Directory(false);
         upgradeProfile = lume::remake::PrepareUpgradeProfile({
             std::filesystem::u8path(legacyRoots.settings), currentSettings, currentAccount,

@@ -381,9 +381,16 @@ com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     name.vt = VT_BSTR;
     name.bstrVal = SysAllocString(L"SystemTray.NormalButton");
     if (!name.bstrVal) return nullptr;
-    com_ptr<IUIAutomationCondition> byClass, image;
-    automation->CreatePropertyCondition(UIA_ClassNamePropertyId, name, byClass.put());
+    com_ptr<IUIAutomationCondition> normalButton, accentButton, byClass, image;
+    automation->CreatePropertyCondition(UIA_ClassNamePropertyId, name, normalButton.put());
     VariantClear(&name);
+    name.vt = VT_BSTR;
+    name.bstrVal = SysAllocString(L"SystemTray.AccentButton");
+    if (!name.bstrVal) return nullptr;
+    automation->CreatePropertyCondition(UIA_ClassNamePropertyId, name, accentButton.put());
+    VariantClear(&name);
+    if (!normalButton || !accentButton ||
+        FAILED(automation->CreateOrCondition(normalButton.get(), accentButton.get(), byClass.put()))) return nullptr;
     VARIANT type{};
     type.vt = VT_I4;
     type.lVal = UIA_ImageControlTypeId;
@@ -662,6 +669,22 @@ bool OpenTrayOverflow(POINT anchor, TrayPlacement placement, const std::function
     if (!tray.Current() || !monitor) return finish(false, "shell-unavailable");
     const auto aborted = [&] { return cancelled && cancelled(); };
     if (aborted()) return false;
+    // The Dock asks the taskbar worker to reveal the fully hidden Shell before
+    // this request starts. That restore is asynchronous; invoking the chevron
+    // against the still invisible taskbar silently fails on some Windows builds.
+    const auto ready = [&] {
+        if (!tray.Current() || !IsWindowVisible(tray.bar)) return false;
+        COLORREF key = 0;
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        return !(GetWindowLongPtrW(tray.bar, GWL_EXSTYLE) & WS_EX_LAYERED) ||
+            !GetLayeredWindowAttributes(tray.bar, &key, &alpha, &flags) ||
+            !(flags & LWA_ALPHA) || alpha != 0;
+    };
+    const auto revealDeadline = GetTickCount64() + 2500;
+    while (!ready() && !aborted() && GetTickCount64() < revealDeadline) Sleep(20);
+    if (aborted()) return false;
+    if (!ready()) return finish(false, "taskbar-reveal-timeout");
     const HWND previous = GetForegroundWindow();
     HWND panel = tray.Panel();
     const bool invoked = !panel && ToggleOverflow(tray, nullptr, cancelled);

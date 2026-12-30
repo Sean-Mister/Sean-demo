@@ -224,17 +224,16 @@ void AsyncAndRecovery() {
     Check(!port->core && port->stops == 1 && controller.Preferences().transparentTaskbar &&
         !RecordStore(files).Load(paths.stateFile).record.ownsCore,
         "fully hiding again stops the active renderer and clears only its ownership");
-    const auto revision = controller.Status().revision;
     Check(controller.RevealForTray() && controller.RevealForTray(), "repeated Dock tray requests succeed");
-    Wait(controller, [&] { return !controller.Busy(); });
-    Check(controller.Status().revision == revision && port->hide && !port->core && port->restores == restores &&
-        controller.Status().state.fullyHidden && RecordStore(files).Load(paths.stateFile).record.hiddenTaskbars.size() == 1,
-        "opening the tray never restores the taskbar or clears its recovery information");
+    Wait(controller, [&] { return !controller.Busy() && !port->hide; });
+    Check(!port->core && port->restores == restores + 1 &&
+        !controller.Status().state.fullyHidden && RecordStore(files).Load(paths.stateFile).record.hiddenTaskbars.empty(),
+        "opening the tray briefly restores the taskbar and clears stale recovery records");
     Check(controller.SetHideBehavior(HideBehavior::AutoHide), "return to ordinary auto-hide");
     Wait(controller, [&] { return !controller.Busy(); });
     Check(port->hide && port->restores == restores + 1 && controller.Status().state.effectiveAutoHide &&
         port->core && port->starts == 2 && controller.Status().transparency.effectStatus == "applied",
-        "leaving complete hiding restarts transparency without resuming the previous tray request");
+        "leaving complete hiding restarts transparency after the tray request");
     Check(controller.SetAutoHide(false), "turn off hiding before reset");
     Wait(controller, [&] { return !controller.Busy() && !controller.Preferences().autoHideTaskbar; });
     Check(!port->hide, "turning off hiding restores Windows auto-hide");
