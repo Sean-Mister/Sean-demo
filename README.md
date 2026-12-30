@@ -19,9 +19,11 @@ Sean-demo 是 Windows 桌面 Dock、启动台和通知组件的定制版。本�
 
 ```powershell
 .\Build-SeanDock.ps1 -OldRuntime 'C:\path\to\current\runtime' -Installer
+# 修改源码后，一次构建、安装并重启本机运行版
+.\Build-SeanDock.ps1 -Install
 ```
 
-构建先生成独立运行目录和安装包，不会覆盖正在使用的程序。测试与版本升级可参见
+默认构建生成独立运行目录和安装包；`-Install` 会安装并重启当前运行版。测试与版本升级可参见
 [UPDATING.md](UPDATING.md) 和上游 [BUILDING.md](BUILDING.md)。
 
 ## 来源与许可
