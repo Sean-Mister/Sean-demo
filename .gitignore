@@ -17,3 +17,6 @@ LumeSetup-*.exe
 
 Sean-demo-Setup-*.exe
 Sean-demo-stage*/
+
+/runtime/
+/dist/

@@ -962,8 +962,10 @@ struct DesktopApplication::State {
         return result;
     }
     bool RequestUpdate(bool manual){
-        if(exiting||!applicationSettings.RequestUpdateCheck(manual))return false;
-        Post(applicationSettings.State());return true;
+        // Sean-demo releases are distributed from its own GitHub repository.
+        // Never query or install updates from the original product feed.
+        (void)manual;
+        return false;
     }
     bool PresentUpdate(const update_notification::Notice& notice){
         if(exiting)return false;
