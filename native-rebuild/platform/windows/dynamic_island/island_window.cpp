@@ -2397,12 +2397,12 @@ struct IslandWindow::Impl {
         if(StatusKeys.find(key)==StatusKeys.npos || !SourceScreen() || expanded || notificationDetail ||
             copyFeedback || (notice && notice->sourceKey!=key))return false;
         if(SourceAlert()){
-            SetTimer(hwnd,NoticeTimer,4200,nullptr);
+            SetTimer(hwnd,NoticeTimer,3000,nullptr);
             return true;
         }
         Notice item{};
         item.id="status-"+std::string(1,key);
-        item.transient=true;item.sourceKey=key;item.durationMs=4200;
+        item.transient=true;item.sourceKey=key;item.durationMs=3000;
         item.coalesceKey="status";item.activate=std::move(activate);
         notice=std::move(item);
         suppressed=false;
