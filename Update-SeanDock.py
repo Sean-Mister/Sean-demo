@@ -33,7 +33,7 @@ parser.add_argument("--version", help="Required with --source-zip")
 parser.add_argument("--from-version", help="Override the most recent imported upstream version")
 parser.add_argument("--proxy", help="HTTP proxy for downloading upstream release assets")
 args = parser.parse_args()
-branches = git("for-each-ref", "--format=%(refname:short)", "refs/heads/upstream/source-").stdout.splitlines()
+branches = git("for-each-ref", "--format=%(refname:short)", "refs/heads/upstream/source-*").stdout.splitlines()
 versions = [branch.removeprefix("upstream/source-") for branch in branches]
 versions = [value for value in versions if re.fullmatch(r"\d+\.\d+\.\d+", value)]
 if not versions:
