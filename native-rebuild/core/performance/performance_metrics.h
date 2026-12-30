@@ -35,5 +35,7 @@ struct Snapshot {
 };
 // Pure original-source statistics; missing or first-sample deltas remain absent.
 std::optional<double> GpuUsage(const std::optional<std::vector<GpuEngine>>&);
+std::optional<double> GpuUsage(const std::optional<std::vector<GpuEngine>>&, const std::wstring& adapter);
+void RecordReading(std::vector<double>& history, std::optional<double> value);
 Snapshot CreateSnapshot(const RawSample&, const RawSample* previous = nullptr);
 }

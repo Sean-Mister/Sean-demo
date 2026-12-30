@@ -1,4 +1,9 @@
 /build-artifacts/
+/runtime/
+/runtime-*/
+/dist/
+/.worktrees/
+/baseline-build.log
 /native-rebuild/ui/assets/fonts/
 *.pfx
 *.p12

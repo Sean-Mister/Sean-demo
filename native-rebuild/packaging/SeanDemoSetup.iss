@@ -1,0 +1,47 @@
+#ifndef SourceDir
+#error SourceDir is required
+#endif
+#ifndef OutputDir
+#error OutputDir is required
+#endif
+#ifndef SeanVersion
+#define SeanVersion "1.2.0"
+#endif
+
+[Setup]
+AppId={{B8F4EDB1-CA51-40C7-AE39-21E1D80FB845}
+AppName=Sean-demo
+AppVersion={#SeanVersion}
+AppPublisher=Sean-demo contributors
+DefaultDirName={localappdata}\Programs\Sean-demo
+DefaultGroupName=Sean-demo
+OutputDir={#OutputDir}
+OutputBaseFilename=Sean-demo-Setup-{#SeanVersion}
+SetupIconFile={#SourcePath}\sean-demo.ico
+UninstallDisplayIcon={app}\LumeShell.exe
+PrivilegesRequired=lowest
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+
+[Languages]
+Name: "chinesesimp"; MessagesFile: "{#SourcePath}\installer-languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Files]
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "Data\*,Wallpapers\*"
+
+[Dirs]
+Name: "{app}\Data"; Permissions: users-modify; Flags: uninsneveruninstall
+Name: "{app}\Wallpapers"; Permissions: users-modify; Flags: uninsneveruninstall
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式 / Create desktop shortcut"
+
+[Icons]
+Name: "{group}\Sean-demo"; Filename: "{app}\LumeShell.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\Sean-demo"; Filename: "{app}\LumeShell.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\LumeShell.exe"; Description: "运行 Sean-demo / Launch Sean-demo"; Flags: postinstall nowait skipifsilent

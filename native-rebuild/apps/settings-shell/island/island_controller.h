@@ -66,6 +66,7 @@ public:
     bool UpdateNoticesEnabled() const;
     bool SetUpdateNoticesEnabled(bool enabled);
     bool ShowUpdateNotice(const std::string& version);
+    void SetStatusHandlers(std::function<void(bool)> attention, std::function<void(RECT)> controls);
 
 private:
     bool Start();
@@ -74,6 +75,8 @@ private:
     std::string preferencesPath_;
     std::function<void()> changed_, openSettings_, openUpdates_, openFeatures_;
     std::function<void()> requestWeather_, openWeatherSettings_;
+    std::function<void(bool)> attention_;
+    std::function<void(RECT)> controls_;
     platform::windows::IslandTodoSource todos_;
     std::unique_ptr<dynamic_island::Weather> weather_;
     std::uint64_t weatherRevision_ = 0, weatherObservedAt_ = 0;

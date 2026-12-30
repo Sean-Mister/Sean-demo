@@ -24,6 +24,18 @@ constexpr Text None{L"无", L"無", L"None"};
 constexpr Text Corner{L"圆角", L"圓角", L"Corner radius"};
 constexpr Text IconSize{L"图标大小", L"圖示大小", L"Icon size"};
 constexpr Text IconSpacing{L"图标间距", L"圖示間距", L"Icon spacing"};
+constexpr Text Divider{L"分割线", L"分隔線", L"Divider"};
+constexpr Text DividerLength{L"分割线长度", L"分隔線長度", L"Divider length"};
+constexpr Text DividerColor{L"分割线颜色", L"分隔線顏色", L"Divider color"};
+constexpr Text DividerAlpha{L"分割线透明度", L"分隔線透明度", L"Divider transparency"};
+constexpr Text LaunchpadAppearance{L"启动台外观", L"啟動台外觀", L"Launchpad appearance"};
+constexpr Text LaunchpadColor{L"启动台底色", L"啟動台底色", L"Launchpad color"};
+constexpr Text LaunchpadAlpha{L"启动台透明度", L"啟動台透明度", L"Launchpad transparency"};
+constexpr Text LaunchpadIntensity{L"亚克力强度", L"壓克力強度", L"Acrylic intensity"};
+constexpr Text LaunchpadBlur{L"壁纸模糊", L"桌布模糊", L"Wallpaper blur"};
+constexpr Text LaunchpadGrain{L"颗粒强度", L"顆粒強度", L"Grain"};
+constexpr Text Categories{L"启动台分类", L"啟動台分類", L"Launchpad categories"};
+constexpr Text ReverseSwipe{L"反向滑动", L"反向滑動", L"Reverse swipe"};
 constexpr Text Position{L"位置与显示器", L"位置與顯示器", L"Position and displays"};
 constexpr Text Edge{L"Dock 栏位置", L"Dock 列位置", L"Dock edge"};
 constexpr Text Top{L"顶部", L"頂部", L"Top"};
@@ -252,7 +264,8 @@ void DockPage::Build() {
         auto next = previous;
         const bool changed = ResetFields(next, &Preferences::transparent, &Preferences::acrylic,
             &Preferences::frosted, &Preferences::iconScale, &Preferences::iconSpacing,
-            &Preferences::reflection, &Preferences::reflectionRatio, &Preferences::reflectionTransparency);
+            &Preferences::reflection, &Preferences::reflectionRatio, &Preferences::reflectionTransparency,
+            &Preferences::dividerLength, &Preferences::dividerColor, &Preferences::dividerTransparency);
         if (changed && !dock_.Apply(next)) return false;
         // The corner override lives in the shared material profile. Leave
         // that file untouched when the Dock already uses its natural radius.
@@ -281,6 +294,12 @@ void DockPage::Build() {
         }, Pixels);
     slider(IconSize, &Preferences::iconScale, 50, 120, Percent);
     slider(IconSpacing, &Preferences::iconSpacing, 4, 24, Pixels);
+    rows_.Group(Divider, reset(&Preferences::dividerLength, &Preferences::dividerColor,
+        &Preferences::dividerTransparency));
+    slider(DividerLength, &Preferences::dividerLength, 15, 100, Percent);
+    rows_.Color(DividerColor, p.dividerColor,
+        edit([](Preferences& next, int color) { next.dividerColor = color; }));
+    slider(DividerAlpha, &Preferences::dividerTransparency, 0, 100, Percent);
     flag(Reflection, &Preferences::reflection);
     if (p.reflection) {
         slider(ReflectionRatio, &Preferences::reflectionRatio, 0, 100, Percent);
@@ -324,10 +343,28 @@ void DockPage::Build() {
 
     animation();
     rows_.Group(Launchpad, reset(&Preferences::launchpadEnabled, &Preferences::launchpadScale,
-        &Preferences::launchpadIconScale));
+        &Preferences::launchpadIconScale, &Preferences::panel));
     flag(LaunchpadEnabled, &Preferences::launchpadEnabled);
     if (p.launchpadEnabled) {
         slider(LaunchpadIcons, &Preferences::launchpadIconScale, 50, 120, Percent);
+        rows_.Group(LaunchpadAppearance, reset(&Preferences::panel));
+        rows_.Choice(Material, {L"跟随 Dock", tr(None), tr(Acrylic), tr(Frosted), tr(Liquid)},
+            p.panel.padMaterial, edit([](Preferences& next, int value) { next.panel.padMaterial = value; }));
+        rows_.Color(LaunchpadColor, p.panel.padColor,
+            edit([](Preferences& next, int value) { next.panel.padColor = value; }));
+        const auto panelSlider = [this, &edit](Text label, int dock::LaunchpadStyle::*field) {
+            rows_.Slider(label, labels::Empty, labels::Empty, 0, 100, 1,
+                dock_.Snapshot().panel.*field,
+                edit([field](Preferences& next, int value) { next.panel.*field = value; }), Percent);
+        };
+        panelSlider(LaunchpadAlpha, &dock::LaunchpadStyle::padTransparency);
+        if (p.panel.padMaterial == 2) panelSlider(LaunchpadIntensity, &dock::LaunchpadStyle::padIntensity);
+        panelSlider(LaunchpadBlur, &dock::LaunchpadStyle::padBlur);
+        panelSlider(LaunchpadGrain, &dock::LaunchpadStyle::padGrain);
+        rows_.Switch(Categories, p.panel.padCategories != 0,
+            edit([](Preferences& next, int value) { next.panel.padCategories = value; }));
+        rows_.Switch(ReverseSwipe, p.panel.padReverse != 0,
+            edit([](Preferences& next, int value) { next.panel.padReverse = value; }));
         rows_.Action(OpenLaunchpad, [this](int) { return dock_.ToggleLaunchpad(); });
     }
     rows_.Group(Visibility, reset(&Preferences::showStartMenu, &Preferences::showRunning,

@@ -11,6 +11,7 @@
 #include "apps/settings-shell/ui/context_menu.h"
 #include "platform/windows/control_center/status_strip.h"
 #include "platform/windows/dock/dock_text.h"
+#include "platform/windows/video_shelf.h"
 #include "apps/settings-shell/island/island_page.h"
 #include "apps/settings-shell/island/island_todos.h"
 #include "apps/settings-shell/island/island_features_page.h"
@@ -114,7 +115,7 @@ using labels::LanguageCodes;
 using labels::LanguageNames;
 
 constexpr wchar_t WindowClassName[] = L"Lume.Remake.SettingsShell";
-constexpr wchar_t WindowTitle[] = L"Lume";
+constexpr wchar_t WindowTitle[] = L"Sean-demo";
 constexpr wchar_t StartupName[] = L"Lume";
 constexpr UINT LoginSocketMessage = WM_APP + 0x341;
 constexpr UINT UpdateResultMessage = WM_APP + 0x342;
@@ -1312,6 +1313,9 @@ private:
         materialSettings_.Initialize(RemakeSettingsPreferencesPath(L"materials.json"));
         InitializeDesktopAppearance();
         InitializeWidgets();
+        island_.SetStatusHandlers(
+            [this](bool attention) { dock_.SetWeChatAttention(attention); },
+            [this](RECT anchor) { dock_.OpenTopControls(anchor); });
         const bool restored = upgradeProfile.CanRestore(L"dynamic-island.json") &&
             upgradeProfile.CanRestore(L"dynamic-island-display.json") &&
             island_.Initialize(instance_, RemakeSettingsPreferencesPath(L"dynamic-island.json"),
@@ -2530,9 +2534,13 @@ private:
             switch (row) {
             case CheckRow: updates_.Check(); break;
             case NotifyRow: updates_.Toggle(false); break;
-            case DownloadRow: updates_.Download(); break;
+            case DownloadRow:
+                MessageBoxW(hwnd_, L"请在 Sean_dock 源码目录运行 Update-SeanDock.py。完成上游源码合并和本地构建后，再安装新的 Sean-demo。", L"Sean-demo 更新", MB_OK | MB_ICONINFORMATION);
+                break;
             case CancelRow: updates_.CancelDownload(); break;
-            case InstallRow: updates_.Install(); break;
+            case InstallRow:
+                MessageBoxW(hwnd_, L"请先合并上游源码和定制功能，再安装 Sean-demo 构建包。直接安装原版更新会覆盖定制功能。", L"Sean-demo 更新", MB_OK | MB_ICONINFORMATION);
+                break;
             }
             if (!UpdateEnabled(focusedRow_)) focusedRow_ = -1;
             updates_.SetNoticeSchedule(island_.UpdateNoticesEnabled());
@@ -2848,7 +2856,7 @@ private:
             } else {
                 ui_.Text(size.c_str(), ui_.body.Get(), left + 10, UpdateActionsTop, right - 252, bottom, palette.secondary);
                 if (updates_.Ready() || updates_.Installing()) button(InstallRow, labels::InstallUpdate);
-                else button(DownloadRow, updates_.Failed() ? labels::RetryUpdateDownload : labels::DownloadUpdate);
+                else button(DownloadRow, labels::MergeSourceUpdate);
             }
         }
         if (UpdateEnabled(CheckRow) || updates_.checking)
@@ -3721,6 +3729,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
                 L"Lume", MB_OK | MB_ICONWARNING);
         SetCurrentProcessExplicitAppUserModelID(L"Lumedesktop.Settings");
         {
+            lume::platform::windows::video_shelf::Service videoShelf;
             SettingsShell shell(instance, existingProfile);
             result = shell.Run(showCommand, trayOnly);
         }

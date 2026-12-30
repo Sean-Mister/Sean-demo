@@ -380,6 +380,7 @@ inline constexpr Text NotifyDescription{
     L"每天首次打开设置时弹窗提醒，更新入口保留在左下角。", L"每天首次開啟設定時彈出提醒，更新入口保留在左下角。",
     L"Show a daily alert on first open. Updates stay in the sidebar."};
 inline constexpr Text DownloadUpdate{L"下载更新", L"下載更新", L"Download Update"};
+inline constexpr Text MergeSourceUpdate{L"合并定制源码", L"合併自訂原始碼", L"Merge custom source"};
 inline constexpr Text RetryUpdateDownload{L"重新下载", L"重新下載", L"Retry Download"};
 inline constexpr Text CancelUpdate{L"取消下载", L"取消下載", L"Cancel Download"};
 inline constexpr Text InstallUpdate{L"安装并重启", L"安裝並重新啟動", L"Install and Restart"};

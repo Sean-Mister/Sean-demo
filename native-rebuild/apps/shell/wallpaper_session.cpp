@@ -559,6 +559,20 @@ struct WallpaperSession::Impl {
             occupied.insert(match->id);
             changed = true;
         }
+        // A reconnect can change the physical identity even when the same
+        // second monitor is still attached. Migrate only an unambiguous
+        // one-to-one orphan so a replacement monitor cannot steal a choice.
+        std::vector<std::size_t> orphaned;
+        std::vector<const MpvDisplay*> unassigned;
+        for (std::size_t index=0; index<next.displays.size(); ++index)
+            if (!occupied.count(next.displays[index].display)) orphaned.push_back(index);
+        for (const auto& display:displays)
+            if (!occupied.count(display.id)) unassigned.push_back(&display);
+        if (orphaned.size()==1 && unassigned.size()==1 && displays.size()==next.displays.size()) {
+            next.displays[orphaned.front()].display=unassigned.front()->id;
+            changed=true;
+            diag::Log("wallpaper","reconnected display preference migrated");
+        }
         if (!changed) return;
 
         preferences = std::move(next);
@@ -1909,6 +1923,9 @@ struct WallpaperSession::Impl {
                 continue;
             }
             if(!errors[pref.display].empty()){errors[pref.display].clear();changed=true;}
+            // Only this particular artwork has digits baked into the window.
+            controller->UpdateWindowClock(pref.display,entry && pref.wallpaperId=="4k" &&
+                entry->item.width==2160 && entry->item.height==1212 && pref.cover);
             // Reconcile the actual player on every poll, even if a previous
             // pause write succeeded but its acknowledgement was lost. Intent
             // comes from the current manual/system policy, never an old edge.

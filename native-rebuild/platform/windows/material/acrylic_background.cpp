@@ -444,7 +444,9 @@ AcrylicSettings AcrylicSettingsFor(std::uint32_t scope) { return Runtime().Setti
 
 void PaintAcrylic(WidgetCanvas& canvas, HWND window, std::uint32_t scope,
     WidgetRect bounds, float radius, const POINT* screenOrigin, float innerRadius,
-    unsigned dpiOverride, unsigned rasterLimit) {
+    unsigned dpiOverride, unsigned rasterLimit, const AcrylicSettings* localSettings, float surfaceOpacity) {
+    surfaceOpacity = std::clamp(surfaceOpacity, 0.f, 1.f);
+    if (surfaceOpacity == 0.f) return;
     if (!window || !std::isfinite(bounds.x) || !std::isfinite(bounds.y) || !std::isfinite(radius) ||
         !std::isfinite(innerRadius) || !std::isfinite(bounds.width) || !std::isfinite(bounds.height) ||
         bounds.width <= 0 || bounds.height <= 0) return;
@@ -458,7 +460,8 @@ void PaintAcrylic(WidgetCanvas& canvas, HWND window, std::uint32_t scope,
     const RECT clip{static_cast<LONG>(std::floor(left)), static_cast<LONG>(std::floor(top)),
         static_cast<LONG>(std::ceil(left + width)), static_cast<LONG>(std::ceil(top + height))};
     auto& runtime = Runtime();
-    const auto inputs = runtime.Prepare(window, scope, clip);
+    auto inputs = runtime.Prepare(window, scope, clip);
+    if (localSettings) inputs.settings = *localSettings;
     const bool hasWallpaper = std::any_of(inputs.displays.begin(), inputs.displays.begin() + inputs.displayCount,
         [](const auto& display) { return display.image != nullptr; });
     const auto effectiveRasterLimit = rasterLimit ? std::clamp(rasterLimit, 1u, 8192u) : PaneLimit;
@@ -471,8 +474,8 @@ void PaintAcrylic(WidgetCanvas& canvas, HWND window, std::uint32_t scope,
             runtime.Remember(window, key, image);
         } catch (...) {}
     }
-    if (!image || !canvas.ImageFrame(image, bounds)) {
-        const float alpha = std::max(1.f / 255.f, key.settings.opacity / 100.f);
+    if (!image || !canvas.ImageFrame(image, bounds, surfaceOpacity)) {
+        const float alpha = surfaceOpacity * std::max(1.f / 255.f, key.settings.opacity / 100.f);
         if (innerRadius > 0) canvas.AnnularSector(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2,
             innerRadius, radius, 0, 359.999f, key.settings.color, alpha);
         else canvas.Rounded(bounds, radius, key.settings.color, alpha);

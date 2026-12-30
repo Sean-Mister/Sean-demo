@@ -2,11 +2,12 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <cwctype>
 
 namespace lume::performance {
 // Port of original widgets/performance-metrics.js. Group by LUID + physical
 // engine, summing process instances; adding separate engines overstates usage.
-std::optional<double> GpuUsage(const std::optional<std::vector<GpuEngine>>& engines) {
+std::optional<double> GpuUsage(const std::optional<std::vector<GpuEngine>>& engines, const std::wstring& adapter) {
     if (!engines) return {};
     std::map<std::wstring, double> totals;
     double busiest = 0;
@@ -14,11 +15,26 @@ std::optional<double> GpuUsage(const std::optional<std::vector<GpuEngine>>& engi
         if (!std::isfinite(engine.usage) || engine.usage < 0) continue;
         const auto start = engine.name.find(L"_luid_");
         if (start == std::wstring::npos) continue;
-        auto& total = totals[engine.name.substr(start)];
+        auto name = engine.name.substr(start);
+        std::transform(name.begin(), name.end(), name.begin(), [](wchar_t ch) { return std::towlower(ch); });
+        if (!adapter.empty()) {
+            auto needle = adapter;
+            std::transform(needle.begin(), needle.end(), needle.begin(), [](wchar_t ch) { return std::towlower(ch); });
+            if (name.find(needle) != 0) continue;
+        }
+        auto& total = totals[name];
         total = std::min(100.0, total + engine.usage);
         busiest = std::max(busiest, total);
     }
     return busiest;
+}
+std::optional<double> GpuUsage(const std::optional<std::vector<GpuEngine>>& engines) {
+    return GpuUsage(engines, {});
+}
+void RecordReading(std::vector<double>& history, std::optional<double> value) {
+    if (!value || !std::isfinite(*value)) return;
+    history.push_back(*value);
+    if (history.size() > 60) history.erase(history.begin(), history.begin() + (history.size() - 60));
 }
 Snapshot CreateSnapshot(const RawSample& current, const RawSample* previous) {
     Snapshot result;

@@ -112,6 +112,8 @@ bool IslandController::Start() {
     if (preferencesPath_.empty()) return false;
     try {
         shell::DynamicIslandSessionOptions options;
+        options.wechatAttention = attention_;
+        options.openTopControls = controls_;
         options.preferencesPath = preferencesPath_;
         options.displayDefaults = Defaults();
         options.toolsDefaults.clipboardEnabled = false;
@@ -440,6 +442,11 @@ bool IslandController::SetUpdateNoticesEnabled(bool enabled) {
 
 bool IslandController::ShowUpdateNotice(const std::string& version) {
     return UpdateNoticesEnabled() && session_->ShowUpdateNotice(version);
+}
+
+void IslandController::SetStatusHandlers(std::function<void(bool)> attention, std::function<void(RECT)> controls) {
+    attention_ = std::move(attention);
+    controls_ = std::move(controls);
 }
 
 }  // namespace lume::remake

@@ -1,5 +1,6 @@
 #include "platform/windows/dynamic_island/notification_receiver.h"
 #include "platform/windows/dynamic_island/notification_text.h"
+#include "platform/windows/dynamic_island/lvzhou_popup.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dynamic_island/qq_notification_signal.h"
 #include "platform/windows/dynamic_island/qq_tray_activation.h"
@@ -7,9 +8,13 @@
 #include <appmodel.h>
 #include <dwmapi.h>
 #include <tlhelp32.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <uiautomation.h>
 #include <shldisp.h>
 #include <wrl/client.h>
 #include <winrt/base.h>
+#include <tlhelp32.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.ApplicationModel.h>
@@ -36,7 +41,8 @@ using Access = UserNotificationListenerAccessStatus;
 constexpr std::size_t MaxPending = 16, MaxBaseline = 1024;
 constexpr UINT WakeMessage = WM_APP + 0x361;
 bool Same(const NotificationReceiverOptions& a, const NotificationReceiverOptions& b) {
-    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.preview == b.preview;
+    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.preview == b.preview && a.codex==b.codex && a.lvzhou==b.lvzhou &&
+           a.figma==b.figma && a.feishu==b.feishu && a.wecom==b.wecom;
 }
 bool PackageIdentity() {
     UINT32 length = 0;
@@ -58,9 +64,77 @@ std::wstring Executable(HWND window) {
     CloseHandle(process);
     return ok ? std::wstring(path, length) : std::wstring{};
 }
+int StatusApp(std::wstring_view path) {
+    if(path.empty())return -1;
+    const auto name=Lower(path.substr(path.find_last_of(L"\\/")+1));
+    if(name==L"weixin.exe" || name==L"wechat.exe")return 0;
+    if(name==L"chatgpt.exe" && Lower(path).find(L"\\openai.codex_")!=std::wstring::npos)return 1;
+    if(name==L"lvzhou3.0.exe")return 2;
+    if(name==L"figma.exe")return 4;
+    if(name==L"feishu.exe" || name==L"lark.exe")return 5;
+    if(name==L"wxwork.exe")return 6;
+    return name==L"qq.exe"?3:-1;
+}
+static bool Watching(const NotificationReceiverOptions& o,int index){
+    return o.enabled && (index==0?o.wechat:index==1?o.codex:index==2?o.lvzhou:index==3?o.qq:index==4?o.figma:index==5?o.feishu:index==6 && o.wecom);
+}
+using BadgeReadings=std::array<int,StatusKeys.size()>;
+BadgeReadings PublicBadges(const NotificationReceiverOptions& options,bool apartment){
+    struct Read {BadgeReadings result{}; NotificationReceiverOptions enabled;};
+    Read sample;sample.result.fill(-1);sample.enabled=options;
+    // Use only the shell-visible title of a matched app. Never inspect its UI
+    // tree or conversation content, or retain a title in logs or preferences.
+    EnumWindows([](HWND h,LPARAM param)->BOOL{
+        if(GetWindow(h,GW_OWNER) || (!IsWindowVisible(h) && !IsIconic(h)))return TRUE;
+        auto& data=*reinterpret_cast<Read*>(param);
+        const int index=StatusApp(Executable(h));
+        if(Watching(data.enabled,index)){
+            wchar_t title[256]{};
+            if(GetWindowTextW(h,title,256)>0)
+                data.result[index]=std::max(data.result[index],PublishedBadge(title));
+        }
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&sample));
+    if(!apartment)return sample.result;
+    // Windows 11 may publish the count only on the notification-area icon.
+    // Query only Explorer's NotifyItemIcon elements, on this background worker.
+    winrt::com_ptr<IUIAutomation> ui;
+    if(FAILED(CoCreateInstance(__uuidof(CUIAutomation8),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(ui.put()))))
+        return sample.result;
+    if(auto limits=ui.try_as<IUIAutomation2>()){limits->put_ConnectionTimeout(200);limits->put_TransactionTimeout(250);}
+    VARIANT id{};id.vt=VT_BSTR;id.bstrVal=SysAllocString(L"NotifyItemIcon");
+    winrt::com_ptr<IUIAutomationCondition> byId;
+    ui->CreatePropertyCondition(UIA_AutomationIdPropertyId,id,byId.put());VariantClear(&id);
+    if(!byId)return sample.result;
+    HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);
+    for(auto h:{tray?FindWindowExW(tray,nullptr,L"Windows.UI.Composition.DesktopWindowContentBridge",nullptr):nullptr,
+                FindWindowW(L"TopLevelWindowForOverflowXamlIsland",nullptr)}){
+        if(!h)continue;
+        winrt::com_ptr<IUIAutomationElement> root;winrt::com_ptr<IUIAutomationElementArray> buttons;
+        if(FAILED(ui->ElementFromHandle(h,root.put()))||!root||
+           FAILED(root->FindAll(TreeScope_Descendants,byId.get(),buttons.put()))||!buttons)continue;
+        int n=0;buttons->get_Length(&n);
+        for(int i=0;i<std::min(n,64);++i){
+            winrt::com_ptr<IUIAutomationElement> button;
+            if(FAILED(buttons->GetElement(i,button.put()))||!button)continue;
+            BSTR name=nullptr;button->get_CurrentName(&name);
+            const auto text=Lower(name?name:L"");SysFreeString(name);
+            int k=(text.find(L"微信")==0 && text.find(L"微信输入法")!=0)||text.find(L"wechat")==0?0:
+                text.find(L"codex")==0?1:text.find(L"绿舟")==0?2:text.find(L"qq")==0?3:
+                text.find(L"figma")==0?4:text.find(L"飞书")==0||text.find(L"lark")==0?5:
+                text.find(L"企业微信")==0||text.find(L"wecom")==0?6:-1;
+            if(Watching(options,k))sample.result[k]=std::max(sample.result[k],PublishedBadge(text));
+        }
+    }
+    return sample.result;
+}
 bool ApplicationWindow(HWND window, std::string_view source) {
     if (!IsWindow(window) || GetAncestor(window, GA_ROOT) != window) return false;
     const auto path = Executable(window);
+    if(source=="codex")return StatusApp(path)==1;
+    if(source=="lvzhou")return StatusApp(path)==2;
+    for(std::size_t i=4;i<StatusKeys.size();++i)
+        if(source==StatusSources[i])return StatusApp(path)==static_cast<int>(i);
     if (source == "wechat") return IsWeChatExecutablePath(path);
     return source == "qq" && IsQQExecutablePath(path);
 }
@@ -228,6 +302,63 @@ bool IsQQNotificationSource(std::wstring_view identity) {
     // products, arbitrary Tencent identities and display names are excluded.
     return identity == L"QQ";
 }
+static std::wstring LvzhouHelperPath() {
+    PWSTR base = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) return {};
+    std::wstring path(base);
+    CoTaskMemFree(base);
+    return path + L"\\Programs\\lvzhou3.0\\xz_helper.exe";
+}
+// Only ask about the root window class. Qt may expose the widget type or
+// only its generic native class. Exclude known non-message widgets.
+static bool LvzhouMessageWidget(HWND window, LvzhouPopupWatch::Match match) {
+    const bool fallback = match != LvzhouPopupWatch::Match::WidgetOnly;
+    winrt::com_ptr<IUIAutomation> ui;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(ui.put())))) return fallback;
+    if (auto limits = ui.try_as<IUIAutomation2>()) {
+        limits->put_ConnectionTimeout(150);
+        limits->put_TransactionTimeout(150);
+    }
+    winrt::com_ptr<IUIAutomationElement> root;
+    if (FAILED(ui->ElementFromHandle(window, root.put())) || !root) return fallback;
+    BSTR cls = nullptr;
+    if (FAILED(root->get_CurrentClassName(&cls)) || !cls) return fallback;
+    const bool message = LvzhouPopupWatch::MessageClass(cls, match);
+    SysFreeString(cls);
+    return message;
+}
+static StatusNumbers ScanStatusApps(DWORD* helper, const std::wstring& helperPath, DWORD* parent=nullptr){
+    StatusNumbers active{};
+    DWORD session=0;
+    if(!ProcessIdToSessionId(GetCurrentProcessId(),&session))return active;
+    HANDLE list=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(list==INVALID_HANDLE_VALUE)return active;
+    PROCESSENTRY32W entry{}; entry.dwSize=sizeof(entry);
+    for(BOOL ok=Process32FirstW(list,&entry);ok;ok=Process32NextW(list,&entry)){
+        if (helper && !_wcsicmp(entry.szExeFile, L"xz_helper.exe")) {
+            DWORD owner = 0;
+            if (ProcessIdToSessionId(entry.th32ProcessID, &owner) && session == owner &&
+                LvzhouPopupWatch::MatchesProcess(entry.th32ProcessID, helperPath)) {
+                *helper = entry.th32ProcessID;
+                if (parent) *parent = entry.th32ParentProcessID;
+            }
+        }
+        int i=StatusApp(entry.szExeFile);
+        if(!_wcsicmp(entry.szExeFile,L"chatgpt.exe")){
+            HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ProcessID);
+            if(!p)continue;
+            wchar_t path[2048]; DWORD size=2048;
+            if(QueryFullProcessImageNameW(p,0,path,&size))i=StatusApp({path,size});
+            CloseHandle(p);
+        }
+        DWORD other=0;
+        if(i>=0 && ProcessIdToSessionId(entry.th32ProcessID,&other) && session==other)active[i]=1;
+    }
+    CloseHandle(list);
+    return active;
+}
+StatusNumbers RunningStatusApps() { return ScanStatusApps(nullptr, {}); }
 bool IsQQExecutablePath(std::wstring_view path) {
     if (path.empty() || path.size() > 32767) return false;
     const auto slash = path.find_last_of(L"\\/");
@@ -328,6 +459,9 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     ULONGLONG lastWechat = 0, lastWechatToast = 0, lastQQ = 0;
     ULONGLONG pendingWechatAttentionDue = 0;
     std::string pendingWechatAttentionId;
+    std::array<ULONGLONG,StatusKeys.size()> lastSignal{};
+    std::array<StatusCounter,StatusKeys.size()> badges{};
+    StatusNumbers signals{};
     std::deque<std::string> failures;
     // These objects are confined to the existing receiver thread.
     QQNotificationSignal qqSignal;
@@ -362,6 +496,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             wakePosted = PostMessageW(wakeTarget, wakeTargetMessage, wakeTargetCookie, 0) != FALSE;
     }
     void Queue(ReceivedIslandNotification notice) {
+        if(notice.source=="qq" && !qqAttention){badges[3].Signal();++signals[3];}
         const bool empty = pending.empty();
         if (pending.size() == MaxPending) pending.pop_front();
         pending.push_back(std::move(notice));
@@ -387,22 +522,38 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         }), pending.end());
         if (pending.empty()) wakePosted = false;
     }
+    LvzhouArrivals lvzhouArrivals;
+    bool SignalLvzhou(bool popup) {
+        constexpr auto index = StatusKeys.find('l');
+        const auto now = GetTickCount64();
+        std::lock_guard lock(mutex);
+        if (stopped || !Watching(options, index) || (popup && !wakeTarget)) return false;
+        if (!lvzhouArrivals.Accept(popup, now)) return true;
+        badges[index].Signal();
+        ++signals[index];
+        Queue({"lvzhou", "lvzhou:attention:" + std::to_string(signals[index]), {}, {}});
+        return true;
+    }
     void Attention(HWND window) {
         NotificationReceiverOptions current;
         bool allowQQ;
         { std::lock_guard lock(mutex); current = options; allowQQ = qqAttention; }
         if (!current.enabled) return;
-        const bool qq = current.qq && allowQQ && ApplicationWindow(window, "qq");
-        if (!qq && (!current.wechat || !ApplicationWindow(window, "wechat"))) return;
+        const int index=StatusApp(Executable(window));
+        if(!Watching(current,index) || (index==3 && !allowQQ) || GetAncestor(window,GA_ROOT)!=window)return;
+        if (index == StatusKeys.find('l')) { SignalLvzhou(false); return; }
+        const bool qq=index==3;
         // An attention event means only that the app requested attention. It
         // is not a message count and provides no access to chat text.
         const auto now = GetTickCount64();
         std::lock_guard lock(mutex);
-        if (stopped || !options.enabled || (qq ? !options.qq || !qqAttention : !options.wechat)) return;
+        if(stopped || !Watching(options,index) || (qq && !qqAttention))return;
         if (qq && options.preview && qqAccessAllowed) { dirty = true; return; }
-        auto& last = qq ? lastQQ : lastWechat;
-        if (last && now - last < 30000) return;
+        auto& last=lastSignal[index];
+        if (last && now - last < (qq ? 30000 : 3000)) return;
         last = now;
+        badges[index].Signal();++signals[index];
+        if(!qq && index!=0)return;
         const auto source = qq ? "qq" : "wechat";
         // The Shell hook may report the same event after Windows already
         // delivered its readable Toast. Keep it active as a fallback, but
@@ -480,7 +631,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         }
         return operation.Status() == winrt::Windows::Foundation::AsyncStatus::Completed;
     }
-    static ReceivedIslandNotification Notice(UserNotification const& notification, std::string_view source,
+    static ReceivedIslandNotification Notice(winrt::Windows::UI::Notifications::UserNotification const& notification, std::string_view source,
                                                std::uint32_t id, std::int64_t created, bool preview) {
         ReceivedIslandNotification notice{std::string(source), std::string(source) + ":" + std::to_string(id) + ":" + std::to_string(created), {}, {}};
         if (preview) {
@@ -512,7 +663,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     }
     // A single delivery gate for events, the timestamp fast path and snapshots.
     // In particular, do not consume a key while Windows is still filling in text.
-    void DeliverToast(UserNotification const& notification, std::string_view source,
+    void DeliverToast(winrt::Windows::UI::Notifications::UserNotification const& notification, std::string_view source,
                       std::uint32_t id, std::int64_t created, std::uint64_t expected,
                       QQNotificationDeduplicator& seen) {
         const bool qq = source == "qq";
@@ -687,25 +838,29 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         winrt::event_token subscription{}; bool subscribed = false, eventsUnavailable = false;
         QQNotificationDeduplicator qqDeduplicator, wechatDeduplicator;
         HWND attentionWindow = nullptr;
+        LvzhouPopupWatch lvzhou;
+        const auto helperPath = LvzhouHelperPath();
+        ULONGLONG nextCornerCheck = 0;
         std::uint64_t observed = ~std::uint64_t{0};
-        ULONGLONG nextRead = 0, nextAttentionAttempt = 0;
+        ULONGLONG nextRead = 0, nextAttentionAttempt = 0, nextBadgeRead=0;
         auto channel = QQNotificationChannel::Disabled;
         for (;;) {
             NotificationReceiverOptions current; std::uint64_t expected; std::int64_t listenSince;
             {
                 std::unique_lock lock(mutex);
-                if (!options.enabled || (!options.qq && !options.wechat)) {
+                if (!options.enabled || !options.Any()) {
                     // Tear down before sleeping as well as after a pump. A
                     // disable can arrive between the last pump and this lock.
                     lock.unlock();
                     qqSignal.Close();
+                    lvzhou.Stop();
                     if (attentionWindow) { DeregisterShellHookWindow(attentionWindow); DestroyWindow(attentionWindow); attentionWindow = nullptr; }
                     if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
                     listener = nullptr;
                     const auto now = winrt::clock::now().time_since_epoch().count();
                     qqDeduplicator.Reset(now); wechatDeduplicator.Reset(now);
                     lock.lock();
-                    wake.wait(lock, [this] { return stopped || (options.enabled && (options.qq || options.wechat)); });
+                    wake.wait(lock, [this] { return stopped || (options.enabled && options.Any()); });
                 }
                 if (stopped) break;
                 current = options; expected = generation; listenSince = listeningSince;
@@ -716,8 +871,10 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                 qqSignal.Close();
                 qqPairs = {};
                 latestToastId = 0; latestToastTime = qqPreviewRequested = latestQQPreview = 0;
-                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastWechatToast = lastQQ = 0;
+                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastWechatToast = lastQQ = 0; nextBadgeRead=0; lastSignal={};
                 eventsUnavailable = false;
+                lvzhouArrivals = {};
+                if (!current.lvzhou) lvzhou.Stop();
                 failures.clear();
             }
             FlushWechatAttention();
@@ -866,11 +1023,8 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                 }
                 }
             }
-            // Keep the Shell hook active even when the listener is connected:
-            // a client can have toast access without actually publishing
-            // Windows toasts. Recent verified WeChat toasts suppress duplicate
-            // Shell flashes in Attention().
-            const bool attentionWanted = current.wechat ||
+            const bool attentionWanted = current.wechat || current.codex || current.lvzhou ||
+                current.figma || current.feishu || current.wecom ||
                 (current.qq && channel == QQNotificationChannel::Attention);
             if (attentionWanted) {
                 if (!attentionWindow && GetTickCount64() >= nextAttentionAttempt) {
@@ -901,6 +1055,36 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                     }
                 }
             }
+            if(current.Any() && GetTickCount64()>=nextBadgeRead){
+                DWORD helper = 0, parent = 0;
+                const auto running = ScanStatusApps(current.lvzhou ? &helper : nullptr, helperPath, &parent);
+                if (!running[StatusKeys.find('l')]) helper = 0;
+                if (helper != lvzhou.Pid()) {
+                    lvzhou.Stop();
+                    if (helper && lvzhou.Bind(helper, helperPath, [this](HWND w, LvzhouPopupWatch::Match match) {
+                        if (!LvzhouMessageWidget(w, match) || !SignalLvzhou(true)) return false;
+                        diag::Log("island-receiver", "lvzhou popup routed");
+                        return true;
+                    }, parent, helperPath.substr(0, helperPath.find_last_of(L'\\')+1) + L"lvzhou3.0.exe"))
+                        diag::Log("island-receiver", "lvzhou helper attached, corner recheck active");
+                }
+                const auto numbers=PublicBadges(current,apartment);
+                std::lock_guard lock(mutex);
+                if(expected==generation)for(std::size_t k=0;k<badges.size();++k){
+                    if(!running[k])badges[k]={};
+                    else badges[k].Update(numbers[k]);
+                }
+                nextBadgeRead=GetTickCount64()+3000;
+            }
+            if (current.lvzhou && GetTickCount64() >= nextCornerCheck) {
+                lvzhou.Recheck();
+                nextCornerCheck = GetTickCount64() + 350;
+            }
+            const int active=StatusApp(Executable(GetForegroundWindow()));
+            if(Watching(current,active)){
+                std::lock_guard lock(mutex);
+                if(expected==generation)badges[active].Clear();
+            }
             // Shell notifications are event driven. The five-second QQ sync
             // repairs a missed change event and rechecks permission revocation.
             DWORD waitMilliseconds = 500;
@@ -917,7 +1101,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             }
             // Disabling must destroy listeners before going back to idle.
             bool inactive;
-            { std::lock_guard lock(mutex); inactive = !options.enabled || (!options.qq && !options.wechat); }
+            { std::lock_guard lock(mutex); inactive = !options.enabled || !options.Any(); }
             if (inactive) {
                 qqSignal.Close();
                 if (attentionWindow) { DeregisterShellHookWindow(attentionWindow); DestroyWindow(attentionWindow); attentionWindow = nullptr; }
@@ -931,6 +1115,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         if (attentionWindow) { DeregisterShellHookWindow(attentionWindow); DestroyWindow(attentionWindow); }
         if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} }
         listener = nullptr;
+        lvzhou.Stop();
         if (apartment) winrt::uninit_apartment();
         { std::lock_guard lock(mutex); pending.clear(); notificationEvents.clear(); state.qqRealtime = false; wakePosted = false; done = true; }
         wake.notify_all(); threadId = 0;
@@ -943,6 +1128,7 @@ void IslandNotificationReceiver::Configure(NotificationReceiverOptions next) {
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->stopped || Same(impl_->options, next)) return;
+        for(std::size_t i=0;i<StatusKeys.size();++i)if(!Watching(next,static_cast<int>(i)))impl_->badges[i]={};
         impl_->options = next; ++impl_->generation; impl_->pending.clear(); impl_->notificationEvents.clear(); impl_->wakePosted = false; impl_->qqAttention = false;
         impl_->pendingWechatAttentionDue = 0; impl_->pendingWechatAttentionId.clear();
         impl_->removedNotificationIds.clear(); impl_->removedNotificationOrder.clear();
@@ -968,7 +1154,11 @@ bool IslandNotificationReceiver::RequestAccess() {
     return false;
 }
 NotificationReceiverState IslandNotificationReceiver::Snapshot() const {
-    std::lock_guard lock(impl_->mutex); return impl_->state;
+    std::lock_guard lock(impl_->mutex);
+    auto state=impl_->state;
+    state.signals=impl_->signals;
+    for(std::size_t i=0;i<state.badges.size();++i)state.badges[i]=impl_->badges[i].Value();
+    return state;
 }
 std::vector<ReceivedIslandNotification> IslandNotificationReceiver::Drain() {
     std::lock_guard lock(impl_->mutex);
@@ -979,17 +1169,22 @@ std::vector<ReceivedIslandNotification> IslandNotificationReceiver::Drain() {
     return result;
 }
 bool IslandNotificationReceiver::OpenApp(std::string_view source, NotificationOpenOrigin origin) {
-    if (source != "qq" && source != "wechat") return false;
+    const auto app=std::find(StatusSources.begin(),StatusSources.end(),source);
+    if(app==StatusSources.end())return false;
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->stopped) return false;
         if (origin == NotificationOpenOrigin::Popup &&
-            (!impl_->options.enabled || (source == "qq" ? !impl_->options.qq : !impl_->options.wechat))) return false;
+            !Watching(impl_->options, static_cast<int>(app - StatusSources.begin()))) return false;
     }
     AppWindowSearch search{source};
     EnumWindows(AppWindowSearch::Visit, reinterpret_cast<LPARAM>(&search));
     if (search.best) return search.Restore();
     return origin == NotificationOpenOrigin::History && ApplicationAbsent(source) && OpenInstalledApp(source);
+}
+void IslandNotificationReceiver::ClearBadge(char key) {
+    const auto i=StatusKeys.find(key);
+    if(i!=StatusKeys.npos){std::lock_guard lock(impl_->mutex);impl_->badges[i].Clear();}
 }
 void IslandNotificationReceiver::Shutdown() {
     if (!impl_ || !worker_.joinable()) return;

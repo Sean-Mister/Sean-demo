@@ -117,6 +117,41 @@ inline thread_local bool balancedIdle=false;
 inline thread_local bool balancedPolicyIdle=false;
 inline thread_local std::function<bool(const Context&)> balancedPolicy;
 inline thread_local bool fullscreenProtection=true;
+// A narrow status strip is hidden whenever a maximized window covers its display.
+inline bool StatusCovered(const RECT& area,const Context& state){
+    if(std::any_of(state.fullscreen.begin(),state.fullscreen.end(),
+        [&](const RECT& monitor){return Intersects(area,monitor);}))return true;
+    MONITORINFO monitor{};monitor.cbSize=sizeof(monitor);
+    if(!GetMonitorInfoW(MonitorFromRect(&area,MONITOR_DEFAULTTONULL),&monitor))return false;
+    struct Scan { MONITORINFO& screen; bool covered; } scan{monitor,false};
+    EnumWindows([](HWND w,LPARAM data)->BOOL{
+        if(!IsWindowVisible(w) || IsIconic(w))return TRUE;
+        auto& current=*reinterpret_cast<Scan*>(data);
+        const auto ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
+        if(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT))return TRUE;
+        RECT bounds{};
+        if(!GetWindowRect(w,&bounds) || !Intersects(bounds,current.screen.rcMonitor))return TRUE;
+        const bool maximized=IsZoomed(w) && MonitorFromWindow(w,MONITOR_DEFAULTTONULL)==
+            MonitorFromRect(&current.screen.rcMonitor,MONITOR_DEFAULTTONULL);
+        InflateRect(&bounds,2,2);
+        if(!maximized && !Covers(bounds,current.screen.rcWork))return TRUE;
+        DWORD hidden=0;
+        if(SUCCEEDED(DwmGetWindowAttribute(w,DWMWA_CLOAKED,&hidden,sizeof(hidden))) && hidden)return TRUE;
+        if(ShellDesktop(w))
+            return w==GetShellWindow() || FindWindowExW(w,nullptr,L"SHELLDLL_DefView",nullptr)?FALSE:TRUE;
+        if(ShellSurface(w))return TRUE;
+        if(!maximized){
+            RECT frame{};
+            if(SUCCEEDED(DwmGetWindowAttribute(w,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame)))){
+                InflateRect(&frame,2,2);
+                if(!Covers(frame,current.screen.rcWork))return TRUE;
+            }
+        }
+        current.covered=true;
+        return FALSE;
+    },reinterpret_cast<LPARAM>(&scan));
+    return scan.covered;
+}
 inline bool ProtectedOnDisplays(const RECT& bounds, const Context& state, bool hideFullscreen = true) {
     return state.allDisplays || ((hideFullscreen || state.exclusive) &&
         std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
@@ -138,6 +173,7 @@ struct Entry {
     bool aboveApplications = false, hideFullscreen = true;
     bool contentOccluded = false;
     bool fullscreenBypass = false;
+    bool sourceAlert = false;
 };
 inline thread_local std::unordered_map<HWND, Entry> windows;
 inline const Entry* IslandPolicy(const Entry& entry) {
@@ -202,6 +238,7 @@ inline bool Blocked(HWND window, const Entry& entry, const Context& state, const
     RECT bounds{}; if(proposed)bounds=*proposed;else GetWindowRect(window, &bounds);
     if (IsRectEmpty(&bounds) && entry.owner) GetWindowRect(entry.owner, &bounds);
     const auto* island=IslandPolicy(entry);
+    if(entry.kind==Kind::Island && entry.sourceAlert)return false;
     if (balancedIdle && entry.kind!=Kind::Editor) return true;
     // The island exposes its own fullscreen switch. Desktop capture policy
     // must not turn that explicit choice off along with ordinary widgets.
@@ -394,10 +431,11 @@ inline bool Register(HWND window, Kind kind, HWND owner = nullptr, bool aboveApp
     if (enabled) { context = ReadContext(); Apply(window); }
     return true;
 }
-inline void ConfigureIsland(HWND window,bool aboveApplications,bool hideFullscreen) {
+inline void ConfigureIsland(HWND window,bool aboveApplications,bool hideFullscreen,bool sourceAlert=false) {
     const auto found=windows.find(window);
     if(found==windows.end()||found->second.kind!=Kind::Island)return;
     found->second.aboveApplications=aboveApplications;found->second.hideFullscreen=hideFullscreen;
+    found->second.sourceAlert=sourceAlert;
     if(enabled){context=ReadContext();Apply(window);}
 }
 inline void ConfigurePopupOverlay(HWND window,bool aboveApplications) {

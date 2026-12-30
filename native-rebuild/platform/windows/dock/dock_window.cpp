@@ -5,6 +5,7 @@
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/dock_spring.h"
 #include "platform/windows/dock/dock_reflection.h"
+#include "platform/windows/dock/dock_icon_tile.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/dock/dock_popup_bounds.h"
 #include "platform/windows/dock/frame_clock.h"
@@ -78,7 +79,7 @@ void StartGlyph(WidgetCanvas& canvas, WidgetRect r) {
                            0, blues[row][column]);
 }
 // Control center, drawn like the launchpad glyph: two white sliders whose
-// knobs sit at opposite ends, on the Dock itself without a tile.
+// knobs sit at opposite ends.
 void ControlCenterGlyph(WidgetCanvas& canvas, WidgetRect r) {
     const float w = r.width * .74f, track = r.width * .23f, x = r.x + (r.width - w) / 2, knob = track * .72f, inset = (track - knob) / 2;
     const float top = r.y + r.height * .2f, bottom = r.y + r.height * .57f;
@@ -152,6 +153,9 @@ struct DockWindow::Impl {
     bool paintPending=false;
     DockAppearance look;
     unsigned monitorDpi = 96;  // dpi is this times the icon scale
+    // A weak key prevents the tile cache from keeping obsolete Shell art alive.
+    using IconPtr = std::shared_ptr<const WidgetBitmap>;
+    std::map<std::weak_ptr<const WidgetBitmap>, IconPtr, std::owner_less<>> tiles;
     // Reflections cached per icon bitmap (keyed by identity, dropped with it).
     std::map<const WidgetBitmap*, std::pair<std::weak_ptr<const WidgetBitmap>, std::shared_ptr<const WidgetBitmap>>> mirrors;
     struct GlyphKey {
@@ -695,6 +699,9 @@ struct DockWindow::Impl {
         if (!dock::ValidEdge(look.edge)) look.edge = dock::Edge::Bottom;
         look.reflectionRatio = std::clamp(look.reflectionRatio, 0, 100);
         look.reflectionTransparency = std::clamp(look.reflectionTransparency, 0, 100);
+        look.dividerLength = std::clamp(look.dividerLength, 0, 100);
+        look.dividerTransparency = std::clamp(look.dividerTransparency, 0, 100);
+        look.dividerColor = std::clamp(look.dividerColor, 0, 0xffffff);
         look.iconScale = std::clamp(look.iconScale, 50, 200);
         if (!dock::ValidPosition(look.position)) look.position = dock::DefaultPosition;
         if (!dock::ValidPositionMode(look.positionMode)) look.positionMode = dock::PositionCenter;
@@ -817,6 +824,8 @@ struct DockWindow::Impl {
     bool Paint() {
         if (!icons || !visible || !iconCanvas) return false;
         if (!LayerOpacity()) return true;
+        for (auto it=tiles.begin(); it!=tiles.end();)
+            it=it->first.expired() ? tiles.erase(it) : std::next(it);
         if (look.reflection) {
             for (auto it = mirrors.begin(); it != mirrors.end();)
                 it = it->second.first.expired() ? mirrors.erase(it) : std::next(it);
@@ -980,15 +989,29 @@ struct DockWindow::Impl {
                                  0x296582, opacity * .8f, size * .055f);
         }
     }
+    void AttentionBadge(const dock::Item& item, WidgetRect r) {
+        if (!ports.wechatAttention || !ports.wechatAttention()) return;
+        const auto& path = !item.runningProgram.empty() ? item.runningProgram :
+                           !item.target.empty() ? item.target : item.path;
+        const auto file=path.substr(path.find_last_of("/\\")+1);
+        if (_stricmp(file.c_str(),"Weixin.exe") && _stricmp(file.c_str(),"WeChat.exe")) return;
+        const auto d=r.width*.22f, x=r.x+r.width*.88f, y=r.y+r.height*.12f;
+        iconCanvas->Ellipse({x-d*.62f,y-d*.62f,d*1.24f,d*1.24f},0xffffff);
+        iconCanvas->Ellipse({x-d*.5f,y-d*.5f,d,d},0xff354d);
+    }
     void DrawItem(std::size_t i) {
         const auto& item = items[i];
         auto& m = motion[Key(item)];
         const float bottom = Headroom + BarHeight - IconBottom;
         if (item.kind == dock::Kind::Separator) {
             const float x = barLeft + Visual(i);
-            // Nearly the height of the glass, as on macOS.
-            const auto rule = Physical({x + .5f, Headroom + 12, 0.f, BarHeight - 24});
-            iconCanvas->Line(rule.x, rule.y, rule.x + rule.width, rule.y + rule.height, 0xffffff, .7f, 2);
+            // Centre the rule in Dock coordinates before rotating to the screen edge.
+            // Its slot stays intact even when the user hides the stroke.
+            if (!look.dividerLength || look.dividerTransparency == 100) return;
+            const float length = (BarHeight - 24.f) * (look.dividerLength / 100.f);
+            const auto rule = Physical({x + .5f, Headroom + (BarHeight - length) * .5f, 0.f, length});
+            iconCanvas->Line(rule.x, rule.y, rule.x + rule.width, rule.y + rule.height,
+                             static_cast<unsigned>(look.dividerColor), (100 - look.dividerTransparency) / 100.f, 2);
             return;
         }
         const float size = IconSize * m.scale.value;
@@ -1018,25 +1041,34 @@ struct DockWindow::Impl {
             else if (snapshot) iconCanvas->ImageBitmap(snapshot, box);
             if (cover || snapshot || (found != thumbnails.end() && found->second.visible)) {
                 const float badge = size * BadgeSize;
-                if (const auto icon = Icon(item))
-                    iconCanvas->ImageBitmap(icon, {box.x + box.width - badge * .78f, box.y + box.height - badge * .86f, badge, badge});
+                const WidgetRect app{box.x + box.width - badge * .78f, box.y + box.height - badge * .86f, badge, badge};
+                if (const auto icon = Icon(item)) iconCanvas->ImageBitmap(icon, app);
+                AttentionBadge(item,app);
                 return;
             }
             // Fall back to the app icon if DWM cannot supply a thumbnail.
         }
         if (item.kind == dock::Kind::Launchpad || item.kind == dock::Kind::SystemTray || item.kind == dock::Kind::NotificationArea) {
-            if (item.kind == dock::Kind::Launchpad) LaunchpadGlyph(*iconCanvas, r);
-            else if (item.kind == dock::Kind::SystemTray) ControlCenterGlyph(*iconCanvas, r);
-            else NotificationAreaGlyph(*iconCanvas, r);
-            DrawReflection(SpecialGlyph(item.kind, size), left, bottom, size, i);
+            if (const auto bitmap = Icon(item)) { iconCanvas->ImageBitmap(bitmap, r); DrawReflection(bitmap, left, bottom, size, i); }
+            else {
+                const auto face = DockTileFace(r);
+                iconCanvas->Rounded(face, face.width * DockTileRadius, 0x202125);
+                if (item.kind == dock::Kind::Launchpad) LaunchpadGlyph(*iconCanvas, face);
+                else if (item.kind == dock::Kind::SystemTray) ControlCenterGlyph(*iconCanvas, face);
+                else NotificationAreaGlyph(*iconCanvas, face);
+                DrawReflection(SpecialGlyph(item.kind, size), left, bottom, size, i);
+            }
         }
         else if (item.kind == dock::Kind::StartMenu) {
-            StartGlyph(*iconCanvas, r);
+            const auto face = DockTileFace(r);
+            iconCanvas->Rounded(face, face.width * DockTileRadius, 0xfcfcfd);
+            StartGlyph(*iconCanvas, face);
             DrawReflection(SpecialGlyph(item.kind, size), left, bottom, size, i);
         }
         else if (item.kind == dock::Kind::Collection) {
             const bool target = i == collectTarget || (!dropCollection.empty() && item.path == dropCollection);
-            iconCanvas->Rounded(r, size * .22f, 0xffffff, target ? .28f : frosted ? .16f : .10f);
+            const auto face = DockTileFace(r);
+            iconCanvas->Rounded(face, face.width * DockTileRadius, target ? 0x475b78 : 0x222329);
             const float mini = size * .29f, margin = size * .14f, pitch = size * .43f;
             for (std::size_t n = 0; n < item.previewPaths.size() && n < 4; ++n) {
                 const WidgetRect slot{r.x + margin + static_cast<float>(n % 2) * pitch,
@@ -1050,12 +1082,19 @@ struct DockWindow::Impl {
             iconCanvas->ImageBitmap(bitmap, r);
             DrawReflection(bitmap, left, bottom, size, i);
         }
-        else iconCanvas->Rounded(r, size * .22f, 0xffffff, .14f);
+        else iconCanvas->Rounded(DockTileFace(r), DockTileFace(r).width * DockTileRadius, 0x202125);
+        if (i != dragged) AttentionBadge(item,r);
         if (item.running && i != dragged)
             iconCanvas->Rounded(Physical({left + size / 2 - 2, bottom + 6, 4, 4}), 2, 0xffffff, .85f);
     }
     std::shared_ptr<const WidgetBitmap> Icon(const dock::Item& item) {
-        return ports.icon ? ports.icon(item) : nullptr;
+        const auto source = ports.icon ? ports.icon(item) : nullptr;
+        if (!source) return nullptr;
+        const auto found = tiles.find(source);
+        if (found != tiles.end()) return found->second;
+        auto tile = MakeDockIconTile(*source);
+        if (tile.pixels.empty()) return nullptr;
+        return tiles.emplace(source, std::make_shared<const WidgetBitmap>(std::move(tile))).first->second;
     }
     std::shared_ptr<const WidgetBitmap> SpecialGlyph(dock::Kind kind, float size) {
         if (!look.reflection || look.reflectionRatio <= 0 || look.reflectionTransparency >= 100 ||
@@ -1579,7 +1618,7 @@ struct DockWindow::Impl {
         if (!ghostCanvas->Begin(width, height, dpi)) return;
         const WidgetRect r{(width - size) / 2, labelHeight + labelGap, size, size};
         if (const auto bitmap = Icon(item)) ghostCanvas->ImageBitmap(bitmap, r, removing ? .8f : 1.f);
-        else ghostCanvas->Rounded(r, size * .22f, 0xffffff, .14f);
+        else ghostCanvas->Rounded(DockTileFace(r), DockTileFace(r).width * DockTileRadius, 0x202125);
         if (organizerDrop || removing) {
             const std::wstring label = organizerDrop ? dock_ui::Text(L"添加到收纳", L"新增至收納", L"Add to collection") :
                 item.kind == dock::Kind::Running ? dock_ui::Text(L"关闭窗口", L"關閉視窗", L"Close window") : dock_ui::Text(L"移除图标", L"移除圖示", L"Remove icon");
@@ -1972,6 +2011,8 @@ struct DockWindow::Impl {
         }
         iconCanvas.reset();
         barCanvas.reset();
+        tiles.clear();
+        mirrors.clear();
         motion.clear();
         layoutX.clear();
         order.clear();

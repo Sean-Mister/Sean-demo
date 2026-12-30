@@ -39,6 +39,8 @@ public:
     void SetEnglish(bool english);
     void SetLanguage(std::string_view language);
     void SetNotificationAreaReveal(std::function<void()> reveal);
+    void SetWeChatAttention(bool attention);
+    void OpenTopControls(RECT anchor);
     bool Enabled() const;
     bool Running() const;
     HWND Handle() const;

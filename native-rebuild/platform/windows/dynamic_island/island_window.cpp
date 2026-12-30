@@ -1,4 +1,5 @@
 #include "platform/windows/dynamic_island/island_window.h"
+#include "platform/windows/dynamic_island/island_status_strip.h"
 #include "platform/windows/dynamic_island/compact_widgets.h"
 #include "platform/windows/dynamic_island/island_clock_card.h"
 #include "platform/windows/dynamic_island/island_desktop_cards.h"
@@ -378,6 +379,7 @@ struct IslandWindow::Impl {
         std::function<std::wstring()> voiceCaption{};
         std::function<void()> shown{};
         bool update = false;
+        char sourceKey=0;
     };
     std::optional<Notice> notice;
     bool notificationDetail = false;
@@ -578,7 +580,10 @@ struct IslandWindow::Impl {
         if (!homeSelectedExplicitly&&!Workspace() && !HasMedia() && page == IslandPage::Music && !reminders.empty()) page = IslandPage::Reminder;
         if(copyFeedback){width.target=236;height.target=34;}
         else if (notificationDetail && notice) { width.target = PageWidth; height.target = PageHeight; }
-        else if (notice && !expanded) { width.target = NoticeWidth; height.target = NoticeHeight; }
+        else if (notice && !expanded) {
+            width.target=notice->sourceKey?228.f:NoticeWidth;
+            height.target=notice->sourceKey?44.f:NoticeHeight;
+        }
         else if (expanded && page == IslandPage::Reminder) { width.target = PageWidth; height.target = ReminderHeight; }
         else if (expanded && page == IslandPage::History) { width.target = ToolPanelWidth(HistoryWidth); height.target = HistoryHeight; }
         else if (expanded && ToolPage()) { width.target = ToolPanelWidth(); height.target = ToolHeight; }
@@ -2214,6 +2219,20 @@ struct IslandWindow::Impl {
         if (!notice || alpha <= .01f) return;
         auto& c = *canvas;
         const float cy = h / 2;
+        if(notice->sourceKey){
+            if(w<100 || h<29)return;
+            c.Offset(0,cy-17);
+            IslandStatusStrip::Glyph(c,notice->sourceKey,26);
+            c.Offset(0,0);
+            c.Ellipse({32,cy-13,6,6},0xff394e,alpha);
+            const float remaining=w-59;
+            const auto name=StatusLabel(notice->sourceKey,view.english);
+            const auto label=view.english?L"New message":L"有新消息";
+            const float textWidth=c.MeasureText(label,12.f);
+            c.Text(name,{46,cy-12,remaining-textWidth-5,24},14.f,0xffffff,alpha,true);
+            c.Text(label,{w-16-textWidth,cy-11,textWidth+2,22},12.f,0xffffff,.75f*alpha);
+            return;
+        }
         if (notice->transient && notice->voiceCaption) {
             if (!notice->icon || !c.ImageBitmap(notice->icon, {18, cy - 22, 44, 44}, alpha))
                 c.AnnularSector(40, cy, 0, 22, 0, 360, 0x83e6c5, alpha);
@@ -2365,12 +2384,37 @@ struct IslandWindow::Impl {
         }
         return notificationDisplayStatus=="ready";
     }
+    bool SourceAlert()const{return notice && notice->sourceKey;}
+    bool SourceScreen()const{
+        MONITORINFO monitor{sizeof(monitor)};
+        return hwnd && prefs.enabled && ReadMonitor(monitor) &&
+               window_layer::StatusCovered(monitor.rcMonitor,window_layer::ReadContext()) &&
+               (!notificationAllowed || notificationAllowed());
+    }
+    // Only a fixed app key crosses this boundary. No title, sender, message
+    // content, history or app-provided image is drawn above a fullscreen app.
+    bool ShowSourceAlert(char key,std::function<void()> activate){
+        if(StatusKeys.find(key)==StatusKeys.npos || !SourceScreen() || expanded || notificationDetail ||
+            copyFeedback || (notice && notice->sourceKey!=key))return false;
+        if(SourceAlert()){
+            SetTimer(hwnd,NoticeTimer,4200,nullptr);
+            return true;
+        }
+        Notice item{};
+        item.id="status-"+std::string(1,key);
+        item.transient=true;item.sourceKey=key;item.durationMs=4200;
+        item.coalesceKey="status";item.activate=std::move(activate);
+        notice=std::move(item);
+        suppressed=false;
+        ArmNotice();
+        return SourceAlert();
+    }
     void SyncNoticeLayer() {
         const bool next = copyFeedback || (notice && notice->transient);
         if (transientLayer == next) return;
         transientLayer = next;
         if (!hwnd) return;
-        window_layer::ConfigureIsland(hwnd, AboveApplications(), transientLayer || display.hideFullscreen);
+        window_layer::ConfigureIsland(hwnd, AboveApplications(), transientLayer || display.hideFullscreen,SourceAlert());
         if (AboveApplications()) {
             RemovePropW(hwnd, lume::window_ids::DesktopWidgetProp);
             desktop_level::Forget(hwnd);
@@ -2490,8 +2534,14 @@ struct IslandWindow::Impl {
         }
         if(notice->transient)diag::Log("island-notifications","capsule-end type="+
             (notice->coalesceKey.empty()?std::string("reminder"):notice->coalesceKey));
+        const bool source=SourceAlert();
         notice.reset();
         if (hwnd) KillTimer(hwnd, NoticeTimer);
+        if(source){
+            SyncNoticeLayer();
+            suppressed=FullscreenInFront();
+            if(suppressed){Settle();return;}
+        }
         if (all) queued.clear();
         while (!queued.empty() && queued.front().transient &&
                (queued.front().expiresAt <= GetTickCount64() || !NotificationsAllowed())) queued.pop_front();
@@ -2913,7 +2963,7 @@ struct IslandWindow::Impl {
             NotificationDetailView(w, h, detailAlpha);
             return FinishShape();
         }
-        if (notice && !expanded) { NoticeView(w, h, std::clamp((h - CompactHeight) / (NoticeHeight - CompactHeight), 0.f, 1.f)); return FinishShape(); }
+        if (notice && !expanded) { NoticeView(w, h, SourceAlert()?1.f:std::clamp((h - CompactHeight) / (NoticeHeight - CompactHeight), 0.f, 1.f)); return FinishShape(); }
         // A tucked island exposes only its empty edge, never artwork or lyrics.
         const float revealed=1-std::clamp(tuck.x*1.4f,0.f,1.f);
         const float compactAlpha=std::clamp(1 - e * 3, 0.f, 1.f)*revealed;
@@ -2990,6 +3040,10 @@ struct IslandWindow::Impl {
         return window_layer::balancedIdle || window_layer::ProtectedOnDisplays(area,window_layer::ReadContext(),display.hideFullscreen)||window_layer::Suppressed(hwnd);
     }
     void CheckForeground() {
+        if(SourceAlert()){
+            if(!SourceScreen())DismissNotice();
+            return;
+        }
         const bool hasNotifications = (notice && notice->transient) ||
             std::any_of(queued.begin(), queued.end(), [](const Notice& item) { return item.transient; });
         if (hasNotifications && !NotificationsAllowed()) ClearNotifications();
@@ -3028,7 +3082,7 @@ struct IslandWindow::Impl {
         calendarInfo.clear();
         if (hwnd) {
             if (popupChanged) ReconcileAutoPopup();
-            window_layer::ConfigureIsland(hwnd,AboveApplications(),transientLayer || display.hideFullscreen);
+            window_layer::ConfigureIsland(hwnd,AboveApplications(),transientLayer || display.hideFullscreen,SourceAlert());
             SyncFileIcons();
             CheckForeground();Animate();return true;
         }
@@ -3896,7 +3950,7 @@ struct IslandWindow::Impl {
                 return 0;
             case NoticeTimer:
                 KillTimer(hwnd, NoticeTimer);
-                if (self->hovered && self->notice) SetTimer(hwnd, NoticeTimer, 2500, nullptr);  // Keep the capsule while it is being read.
+                if (self->hovered && self->notice && !self->SourceAlert()) SetTimer(hwnd, NoticeTimer, 2500, nullptr);  // Keep the capsule while it is being read.
                 else self->DismissNotice();
                 return 0;
             case IdleTimer:
@@ -4185,6 +4239,10 @@ bool IslandWindow::RefreshNotification(const std::string& id, const std::wstring
     }
     return std::any_of(impl_->queued.begin(), impl_->queued.end(), update);
 }
+bool IslandWindow::ShowSourceAlert(char key,std::function<void()> activate){
+    return impl_->ShowSourceAlert(key,std::move(activate));
+}
+void IslandWindow::ClearSourceAlert(){if(impl_->SourceAlert())impl_->DismissNotice();}
 void IslandWindow::ClearNotifications() { impl_->ClearNotifications(); }
 HWND IslandWindow::Handle() const { return impl_->hwnd; }
 bool IslandWindow::Expanded() const { return impl_->expanded; }

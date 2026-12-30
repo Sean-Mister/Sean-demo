@@ -194,6 +194,12 @@ void DockController::SetLanguage(std::string_view language) {
 void DockController::SetNotificationAreaReveal(std::function<void()> reveal) {
     revealNotificationArea_ = std::move(reveal);
 }
+void DockController::SetWeChatAttention(bool attention) {
+    if (session_) session_->SetWeChatAttention(attention);
+}
+void DockController::OpenTopControls(RECT anchor) {
+    if (session_) session_->OpenTopControls(anchor);
+}
 
 bool DockController::Enabled() const { return Snapshot().enabled; }
 bool DockController::Running() const { return session_ && session_->Running(); }

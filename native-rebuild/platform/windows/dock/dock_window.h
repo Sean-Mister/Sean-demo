@@ -29,6 +29,9 @@ struct DockAppearance {
     int iconSpacing = dock::DefaultIconSpacing;
     std::optional<DisplayMonitor> monitor;
     bool animation = false;
+    int dividerLength = dock::DefaultDividerLength;
+    int dividerColor = dock::DefaultDividerColor;
+    int dividerTransparency = dock::DefaultDividerTransparency;
 };
 struct DockSystemTrayStatus {
     std::wstring time;
@@ -72,6 +75,7 @@ struct DockWindowPorts {
     bool publishSlots = true;
     // Queue an internal drop onto the bin. Completion arrives on the Dock UI thread.
     std::function<bool(const dock::Item& source, const dock::Item& bin)> recycleItem;
+    std::function<bool()> wechatAttention;
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the

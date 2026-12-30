@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 #include <fstream>
+#include <mutex>
 namespace lume::platform::windows {
 namespace {
 using namespace weather;
@@ -347,9 +348,12 @@ private:
 };
 }
 WeatherCachePort LocalWeatherCache(std::filesystem::path directory) {
+    // An open reader can briefly prevent the other monitor's atomic replace.
+    static std::mutex localCache;
     return {
         [directory](WeatherCacheKind kind, std::size_t bound) -> std::optional<std::string> {
             if (directory.empty()) return {};
+            std::lock_guard<std::mutex> guard(localCache);
             bound = std::min(bound, Limit(kind));
             std::ifstream input(directory / Filename(kind), std::ios::binary);
             if (!input) return {};
@@ -380,6 +384,7 @@ WeatherCachePort LocalWeatherCache(std::filesystem::path directory) {
             bool success = WriteFile(handle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
                 written == text.size() && FlushFileBuffers(handle);
             if (!CloseHandle(handle)) success = false;
+            std::lock_guard<std::mutex> guard(localCache);
             if (success) success = MoveFileExW(temporary.c_str(), target.c_str(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
             if (!success) DeleteFileW(temporary.c_str());

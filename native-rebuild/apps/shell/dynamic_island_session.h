@@ -82,6 +82,8 @@ struct DynamicIslandSessionOptions {
     std::function<void(bool)> reminderVoice;
     std::function<float()> reminderVoiceLevel;
     std::function<std::optional<unsigned>()> reminderVoicePosition;
+    std::function<void(bool)> wechatAttention;
+    std::function<void(RECT)> openTopControls;
     // A host may supply its own first-run settings without changing other editions.
     platform::windows::IslandDisplay displayDefaults;
     IslandNotificationSettings notificationDefaults;

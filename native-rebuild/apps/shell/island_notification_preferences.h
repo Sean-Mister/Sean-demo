@@ -26,6 +26,8 @@ struct IslandNotificationSettings {
     bool messagesWeChat = false;
     bool messagePreview = false;
     bool updateEnabled = true;
+    // Ordered status shortcuts. A leading '-' hides the row without losing the layout.
+    std::string topStrip = "wdlgexc";
 };
 
 // Page preferences only. Reading or saving these settings never grants access,

@@ -209,6 +209,8 @@ public:
     // Briefly appears above ordinary applications, without activation or a
     // permanent layering change. Returns false while notifications are blocked.
     bool ShowNotification(const IslandNotification&);
+    bool ShowSourceAlert(char key,std::function<void()> activate);
+    void ClearSourceAlert();
     bool RefreshNotification(const std::string& id, const std::wstring& title, const std::wstring& body);
     // Clears both visible and queued notification content immediately.
     void ClearNotifications();

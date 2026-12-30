@@ -83,6 +83,7 @@ public:
     // Reconcile the actual player pause state with the session's current policy.
     // An alive video whose timeline stops advancing is a recoverable failure.
     bool EnsurePlayback(std::uint64_t displayId, bool paused);
+    void UpdateWindowClock(std::uint64_t displayId, bool enabled);
     // Actor-only, bounded diagnostic readback; contains no media path or token.
     std::string PlaybackDiagnostics(std::uint64_t displayId);
     // The atomic must outlive this controller; only its value may change across
