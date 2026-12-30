@@ -3,6 +3,8 @@
 /runtime-*/
 /dist/
 /.worktrees/
+/__pycache__/
+*.pyc
 /baseline-build.log
 /native-rebuild/ui/assets/fonts/
 *.pfx
