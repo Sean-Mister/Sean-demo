@@ -23,7 +23,7 @@ const text={
     supportChecks:'启动自检',supportChecking:'正在检查…',supportCheckOk:'正常',supportCheckProblem:'异常',supportCheckUnknown:'未知',supportFix:'建议：',
     supportHelp:'解决方式请查看',supportDocument:'官方bug解决文档',
     supportDone:'已保存到桌面：{file}，请把这个文件发给我们。',supportFailed:'生成失败：{error}',supportUnavailable:'当前无法生成诊断报告。',
-    language:'语言',languageDescription:'选择 Lume 的显示语言。',
+    language:'语言',languageDescription:'选择 Sean-demo 的显示语言。',
     interfaceScale:'界面缩放',interfaceScaleRatio:'缩放比例',
     interfaceScaleDescription:'等比例调整管理界面的窗口、文字和控件大小，默认 75%。',
     pauseWhenFullscreen:'其他应用全屏时',pauseWhenFocused:'其他应用获得焦点时',pauseOnBattery:'使用电池供电时',
@@ -32,21 +32,21 @@ const text={
     perDisplay:'每个屏幕分别判断',allDisplays:'任一屏幕触发时暂停全部屏幕',
     algorithmForeground:'前台应用',algorithmAll:'所有应用',algorithmGrid:'Grid 网格',
     performanceDescription:'设置动态壁纸在全屏应用、系统电源状态和不同屏幕下的播放策略。',
-    autostartLabel:'开机时自动启动 Lume',
-    dataFolder:'用户数据目录',dataFolderDescription:'更改后，完全退出 Lume 再启动即可迁移设置、待办等数据。',
-    dataFolderPending:'完全退出 Lume 再启动后，设置、待办等数据将迁移到：{path}',
+    autostartLabel:'开机时自动启动 Sean-demo',
+    dataFolder:'用户数据目录',dataFolderDescription:'更改后，完全退出 Sean-demo 再启动即可迁移设置、待办等数据。',
+    dataFolderPending:'完全退出 Sean-demo 再启动后，设置、待办等数据将迁移到：{path}',
     dataFolderCancel:'重新选择当前目录可取消迁移。',
     'data-directory-invalid':'请选择有效文件夹，不能选择磁盘根目录或与当前目录互相包含的文件夹。',
     'data-directory-unwritable':'无法写入所选目录，请选择有写入权限的文件夹。',
-    'data-directory-unavailable':'原数据目录暂时不可用，本次使用备用目录。请检查原目录所在的磁盘，完全退出 Lume 后再启动。',
+    'data-directory-unavailable':'原数据目录暂时不可用，本次使用备用目录。请检查原目录所在的磁盘，完全退出 Sean-demo 后再启动。',
     'data-directory-conflict':'目标目录已有同名数据，请选择空文件夹。',
     'data-directory-save':'无法保存目录更改，请重试。',
     'data-move':'数据迁移失败，仍在使用原目录。请重新选择文件夹。',
-    wallpaperFolder:'壁纸下载目录',wallpaperFolderDescription:'下次启动 Lume 后，新下载的壁纸会保存到这里，已有壁纸不会移动。',
+    wallpaperFolder:'壁纸下载目录',wallpaperFolderDescription:'下次启动 Sean-demo 后，新下载的壁纸会保存到这里，已有壁纸不会移动。',
     changeFolder:'更改…',
-    autostartDescription:'登录 Windows 后自动启动 Lume。',version:'版本',checkUpdate:'检查更新',
+    autostartDescription:'登录 Windows 后自动启动 Sean-demo。',version:'版本',checkUpdate:'检查更新',
     downloadUpdate:'下载并安装',installUpdate:'立即安装',loading:'正在读取设置...',saving:'正在保存...',
-    checking:'正在检查更新...',current:'已是最新版本',available:'发现兼容的新版本',incompatible:'此更新与当前版本不兼容，不能直接安装。',
+    checking:'正在检查上游更新...',current:'上游版本已是最新',available:'上游有新版本；需先合并定制代码再安装',incompatible:'上游架构已变化；需先合并定制代码再安装。',
     downloading:'正在下载更新',ready:'更新已下载，可以安装',installing:'正在启动安装程序...',error:'检查或更新失败，请重试。',
     save:'保存失败，已恢复此前设置，请重试。',network:'网络连接失败，请稍后重试。',startupError:'开机启动设置保存失败，请重试。',
     unavailable:'宿主未连接，设置未保存。',unsupported:'此操作暂不可用。',failure:'操作失败，请重试。',
@@ -55,7 +55,7 @@ const text={
     startupRollback:'开机启动设置恢复失败，请重试。',updateDisabled:'此版本暂不支持下载或安装更新。',
     startupConflict:'检测到其他安装目录或未知启动项，未作更改。',
     updateInvalid:'更新信息验证失败，不能安装。',updateTimeout:'检查更新超时，请重试。',updateCancelled:'已取消检查更新。',
-    diagnosticDescription:'Lume 会自动记录各模块的错误状态；你只需在需要时补充现象，再复制或导出诊断摘要。',
+    diagnosticDescription:'Sean-demo 会自动记录各模块的错误状态；你只需在需要时补充现象，再复制或导出诊断摘要。',
     diagnosticPrivacy:'运行摘要自动保存在本机，复制或导出后由你决定是否分享，不会自动上传。窗口和运行状态不能证明每个像素都已正确显示。',
     diagnosticSummary:'问题描述（可选）',diagnosticSummaryPlaceholder:'如果愿意，可以补充你看到的现象',
     diagnosticCopy:'复制诊断摘要',diagnosticExport:'导出诊断包',
@@ -70,7 +70,7 @@ const text={
   },
   en:{
     settings:'Settings',categories:'Settings categories',back:'Back',general:'General',performance:'Performance',user:'User settings',autostart:'Startup',updateReminders:'Update reminders',diagnostics:'Diagnostics & maintenance',support:'Report a problem',about:'About',agreement:'User agreement',
-    supportDescription:'If a component does not show, materials stop working, the taskbar misbehaves, the wallpaper stutters or Lume crashes, create a diagnostic report and send it to us so the cause can be found directly.',
+    supportDescription:'If a component does not show, materials stop working, the taskbar misbehaves, the wallpaper stutters or Sean-demo crashes, create a diagnostic report and send it to us so the cause can be found directly.',
     supportPrivacy:'The report contains system and graphics information, component states, runtime logs and crash records. It never includes passwords, sign-in credentials or your location. It is saved on your desktop and you decide who receives it.',
     supportCreate:'Create diagnostic report',supportLogs:'Open log folder',supportWorking:'Creating the diagnostic report…',
     supportCopy:'Copy diagnostic info',supportCopying:'Collecting diagnostic info…',supportCopied:'Diagnostic info copied. Paste it into a comment or chat.',
@@ -86,22 +86,22 @@ const text={
     perDisplay:'Handle each display separately',allDisplays:'Pause all displays when any display triggers',
     algorithmForeground:'Foreground app',algorithmAll:'All apps',algorithmGrid:'Grid',
     performanceDescription:'Choose how dynamic wallpapers respond to fullscreen apps, system power state and multiple displays.',
-    autostartLabel:'Start Lume with Windows',
-    dataFolder:'User data folder',dataFolderDescription:'After changing the folder, fully quit and restart Lume to move your settings, tasks and related data.',
+    autostartLabel:'Start Sean-demo with Windows',
+    dataFolder:'User data folder',dataFolderDescription:'After changing the folder, fully quit and restart Sean-demo to move your settings, tasks and related data.',
     dataFolderPending:'Once you fully quit and restart Lume, your settings, tasks and related data will move to: {path}',
     dataFolderCancel:'Select the current folder again to cancel the move.',
     'data-directory-invalid':'Choose a valid folder other than a drive root, a parent of the current folder or a folder inside it.',
-    'data-directory-unwritable':'Lume cannot write to this folder. Choose a folder with write access.',
-    'data-directory-unavailable':'Your configured data folder is temporarily unavailable. Lume is using a fallback folder for this session. Check the original drive, then fully quit and restart Lume.',
+    'data-directory-unwritable':'Sean-demo cannot write to this folder. Choose a folder with write access.',
+    'data-directory-unavailable':'Your configured data folder is temporarily unavailable. Sean-demo is using a fallback folder for this session. Check the original drive, then fully quit and restart Lume.',
     'data-directory-conflict':'The destination already contains data with the same name. Choose an empty folder.',
     'data-directory-save':'Could not save the folder change. Please try again.',
-    'data-move':'The move failed. Lume is still using the original folder. Please choose a folder again.',
+    'data-move':'The move failed. Sean-demo is still using the original folder. Please choose a folder again.',
     wallpaperFolder:'Wallpaper folder',wallpaperFolderDescription:'After you restart Lume, new wallpapers will download here. Existing wallpapers will stay where they are.',
     changeFolder:'Change…',
-    autostartDescription:'Start Lume automatically when you sign in to Windows.',version:'Version',checkUpdate:'Check for updates',
+    autostartDescription:'Start Sean-demo automatically when you sign in to Windows.',version:'Version',checkUpdate:'Check for updates',
     downloadUpdate:'Download and install',installUpdate:'Install now',loading:'Loading settings...',saving:'Saving...',
-    checking:'Checking for updates...',current:'You are up to date',available:'A compatible update is available',
-    incompatible:'This update is incompatible and cannot be installed directly.',downloading:'Downloading update',
+    checking:'Checking upstream updates...',current:'Upstream version is current',available:'Upstream update available; merge custom code before installing',
+    incompatible:'Upstream architecture changed; merge custom code before installing.',downloading:'Downloading update',
     ready:'Update downloaded and ready to install',installing:'Starting the installer...',error:'The update failed. Please try again.',
     save:'Could not save. Your previous settings have been restored.',network:'Network connection failed. Please try again.',
     startupError:'Could not save the startup setting. Please try again.',unavailable:'The host is disconnected. Settings were not saved.',
@@ -113,7 +113,7 @@ const text={
     updateDisabled:'Downloading and installing updates is not supported in this version.',
     updateInvalid:'Update verification failed. The update cannot be installed.',updateTimeout:'The update check timed out. Please try again.',
     updateCancelled:'Update check cancelled.',
-    diagnosticDescription:'Lume records module health and error states automatically. Add a note only if you want, then copy or export the redacted summary.',
+    diagnosticDescription:'Sean-demo records module health and error states automatically. Add a note only if you want, then copy or export the redacted summary.',
     diagnosticPrivacy:'Runtime summaries are stored locally. You choose whether to share an export; nothing is uploaded automatically. Window and runtime state cannot prove every pixel is rendered correctly.',
     diagnosticSummary:'Additional description (optional)',diagnosticSummaryPlaceholder:'Add what you saw if you want to provide more context',
     diagnosticCopy:'Copy diagnostic summary',diagnosticExport:'Export diagnostic package',
@@ -242,9 +242,10 @@ export function mountApplicationSettings(host,{bridge,onBack=()=>{},onLanguage=(
     <div class="application-settings__diagnostics-evidence" data-diagnostic-evidence></div>
     </div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
-    <div class="application-settings__brand"><div class="application-settings__logo">${LUME_LOGO}</div><div class="application-settings__brand-name">LumeDesktop</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 1.1.7</div>
-    <div class="application-settings__update-actions">${['checkUpdate','downloadUpdate','installUpdate'].map(action=>`<button type="button" data-settings-action="${action}">${action==='checkUpdate'?REFRESH_ICON:`<span class="application-settings__glyph" aria-hidden="true">${action==='downloadUpdate'?'&#xE896;':'&#xE74E;'}</span>`}<span data-settings-text="${action}"></span></button>`).join('')}</div>
+    <div class="application-settings__brand"><div class="application-settings__logo">${LUME_LOGO}</div><div class="application-settings__brand-name">Sean-demo</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.3</div>
+    <button type="button" data-settings-action="checkUpdate" data-settings-text="checkUpdate"></button>
+    <p class="application-settings__release-link"><a href="https://github.com/Sean-Mister/Sean-demo/releases/latest" target="_blank" rel="noopener noreferrer">Sean-demo 发布页面</a></p>
     <div data-update-status role="status" aria-live="polite"></div><progress data-update-progress max="100" hidden></progress></div>
     <div class="application-settings__copyright">Copyright 2026 LumeDesktop · <button type="button" class="application-settings__legal" data-settings-legal data-settings-text="agreement"></button></div><div class="application-settings__legal-text" data-settings-legal-text hidden></div></div></div>
     <p class="application-settings__message" data-settings-message role="status" aria-live="polite"></p></section>`;
@@ -315,6 +316,7 @@ export function mountApplicationSettings(host,{bridge,onBack=()=>{},onLanguage=(
     const u=state.update,updateBusy=busy || ['checking','downloading','installing'].includes(u.status);
     for(const action of ['checkUpdate','downloadUpdate','installUpdate']) {
       const button=$(`[data-settings-action="${action}"]`);
+      if(!button)continue;
       button.hidden=action==='downloadUpdate'?u.status!=='available':action==='installUpdate'?u.status!=='ready':false;
       syncSettingsControlBusy(button,updateBusy);
     }

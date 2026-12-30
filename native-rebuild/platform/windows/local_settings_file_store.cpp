@@ -169,7 +169,21 @@ std::string GetTodayTodoPreferencesPath(){return PreferencesPath(L"today-todo-pr
 std::string GetWeatherPreferencesPath() { return PreferencesPath(L"weather-preferences.json"); }
 std::string GetOrganizerPreferencesPath() { return PreferencesPath(L"organizer-preferences.json"); }
 std::string GetRadialPreferencesPath() { return PreferencesPath(L"radial-preferences.json"); }
-std::string GetDockPreferencesPath() { return PreferencesPath(L"dock-preferences.json"); }
+std::string GetDockPreferencesPath() {
+    // Stock builds reject unknown keys. Seed a separate file once to keep rollback lossless.
+    const auto custom = PreferencesPath(L"dock-divider-preferences.json");
+    if (custom.empty()) return {};
+    const auto target = std::filesystem::u8path(custom);
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec) && !std::filesystem::exists(target.wstring() + L".bak", ec)) {
+        const auto original = DataRootWide() / L"dock-preferences.json";
+        if (std::filesystem::exists(original, ec)) {
+            if (!CopyFileW(original.c_str(), target.c_str(), TRUE) && GetLastError() != ERROR_FILE_EXISTS) return {};
+            CopyFileW((original.wstring() + L".bak").c_str(), (target.wstring() + L".bak").c_str(), TRUE);
+        }
+    }
+    return custom;
+}
 std::string GetDynamicIslandPreferencesPath() { return PreferencesPath(L"dynamic-island-preferences.json"); }
 std::string GetDesktopIconsPreferencesPath() { return PreferencesPath(L"desktop-icons-preferences.json"); }
 std::string GetTaskbarPreferencesPath() { return PreferencesPath(L"taskbar-state.json"); }

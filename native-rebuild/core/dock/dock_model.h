@@ -19,6 +19,8 @@ inline constexpr int Columns = 7, Rows = 3, PageSize = Columns * Rows;
 // Appearance values are integer DIPs/percentages so the settings page can
 // adjust them one unit at a time.
 inline constexpr int MinIconScale = 50, MaxIconScale = 120, DefaultIconScale = 100;
+// Length is relative to the original inset rule, colour is 0xRRGGBB.
+inline constexpr int DefaultDividerLength = 65, DefaultDividerColor = 0xffffff, DefaultDividerTransparency = 30;
 inline constexpr int DefaultAnimationDurationMs = 400;
 inline constexpr int DefaultReflectionRatio = 50, DefaultReflectionTransparency = 50;
 inline constexpr int MinPosition = 0, MaxPosition = 100, DefaultPosition = 50;
@@ -55,6 +57,28 @@ struct Collection {
     std::string id, title;
     std::vector<std::string> paths;  // normalized local paths; hidden from the flat launchpad
 };
+// Launchpad appearance and navigation are independent of the bar and its popups.
+struct LaunchpadStyle {
+    // 0 inherits Dock, 1 solid colour, 2 acrylic, 3 frosted, 4 liquid glass.
+    int padMaterial = 2;
+    int padColor = 0x10141c;
+    int padTransparency = 12;
+    int padIntensity = 52;
+    int padBlur = 60;
+    int padGrain = 6;
+    int padCategories = 1;
+    int padReverse = 0;
+    bool Valid() const noexcept {
+        return padMaterial >= 0 && padMaterial <= 4 &&
+               padColor >= 0 && padColor <= 16777215 &&
+               padTransparency >= 0 && padTransparency <= 100 &&
+               padIntensity >= 0 && padIntensity <= 100 &&
+               padBlur >= 0 && padBlur <= 100 &&
+               padGrain >= 0 && padGrain <= 100 &&
+               padCategories >= 0 && padCategories <= 1 &&
+               padReverse >= 0 && padReverse <= 1;
+    }
+};
 struct Preferences {
     bool enabled = false;
     bool frosted = false;
@@ -63,6 +87,9 @@ struct Preferences {
     bool reflection = false;   // mirrored icons below the row
     int reflectionRatio = DefaultReflectionRatio;
     int reflectionTransparency = DefaultReflectionTransparency;
+    int dividerLength = DefaultDividerLength;
+    int dividerColor = DefaultDividerColor;
+    int dividerTransparency = DefaultDividerTransparency;
     bool systemTray = false;   // retired status strip; kept only so old files round-trip
     bool controlCenter = true; // Lume control center at the right edge
     bool showNotificationArea = true;
@@ -84,6 +111,7 @@ struct Preferences {
     int positionOffset = DefaultPositionOffset; // percentage of the half-width toward center
     int bottomOffset = DefaultBottomOffset;  // extra distance above the default bottom margin, in DIPs
     int iconSpacing = DefaultIconSpacing;  // DIPs before iconScale is applied
+    LaunchpadStyle panel;
     int launchpadScale=DefaultLaunchpadScale;
     int launchpadIconScale=DefaultLaunchpadIconScale;
     bool launchpadMaximized = false;      // the launchpad fills the work area above the Dock

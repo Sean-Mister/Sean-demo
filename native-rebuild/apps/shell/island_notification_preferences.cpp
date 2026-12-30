@@ -35,6 +35,7 @@ Json Encode(const Preferences& value) {
     Json result = Json::object();
     for (const auto& field : Flags) result[field.key] = value.*field.member;
     for (const auto& field : Numbers) result[field.key] = value.*field.member;
+    result["topStrip"] = value.topStrip;
     result["sleepTime"] = value.sleepTime;
     result["offWorkTime"] = value.offWorkTime;
     result["offWorkStyle"] = value.offWorkStyle;
@@ -49,6 +50,16 @@ bool Set(Preferences& next, const std::string& key, const Json& value) {
         if (!value.is_number_integer() || value < field.minimum || value > field.maximum) return false;
         next.*field.member = value.get<int>(); return true;
     }
+    if (key == "topStrip") {
+        if (!value.is_string()) return false;
+        const auto order=value.get<std::string>();
+        const std::size_t first=!order.empty() && order.front()=='-' ? 1 : 0;
+        if (order.size()<=first || order.size()>first+13) return false;
+        for (auto i=first;i<order.size();++i)
+            if (std::string_view("wdlqgexfvbnsc").find(order[i])==std::string_view::npos ||
+                order.find(order[i])!=i) return false;
+        next.topStrip=order; return true;
+    }
     if (key == "offWorkStyle") {
         if (!value.is_string() || (value != "default" && value != "squidward")) return false;
         next.offWorkStyle = value.get<std::string>(); return true;
@@ -61,7 +72,7 @@ bool Set(Preferences& next, const std::string& key, const Json& value) {
 bool DecodeCurrent(const Json& json, Preferences& result) {
     if (!json.is_object()) return false;
     const bool legacy = !json.contains("updateEnabled");
-    if (json.size() != Flags.size() + Numbers.size() + (legacy ? 2 : 3)) return false;
+    if (json.size() != Flags.size() + Numbers.size() + (legacy ? 2 : 3) + (json.contains("topStrip") ? 1 : 0)) return false;
     for (const auto& field : Flags)
         if (!json.contains(field.key) && !(legacy && field.member == &Preferences::updateEnabled)) return false;
     for (const auto& field : Numbers) if (!json.contains(field.key)) return false;

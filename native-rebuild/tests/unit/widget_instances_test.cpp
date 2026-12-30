@@ -54,6 +54,26 @@ int main() {
     std::error_code error;
     std::filesystem::remove_all(root, error);
     std::filesystem::create_directories(root);
+    {
+        const auto bound = (root / "display-almanac.json").u8string();
+        Fixture f(instance,bound);
+        f.group.Restore();
+        f.group.HandlePage(PageCommand::AlmanacEnable);
+        f.group.Create();
+        std::ofstream(std::filesystem::u8path(bound + ".instance-1.json.display")) << "100021";
+        f.group.SyncDisplays({100020,100021});
+        f.group.HandlePage(Instance(2));
+        HWND extra=f.group.Selected().Handle();
+        Expect(extra && extra!=f.group.Handle() && IsWindowVisible(extra),"secondary widget mounted");
+        f.group.SyncDisplays({100020});
+        Expect(!IsWindow(extra) && IsWindowVisible(f.group.Handle()),"disconnect only removes the bound copy");
+        f.group.SyncDisplays({100020,100022});
+        Expect(&f.group.Selected()==f.group.operator->(),"replacement display cannot take its slot");
+        f.group.SyncDisplays({100020,100021});
+        f.group.HandlePage(Instance(2));
+        Expect(f.group.Selected().Handle()!=f.group.Handle() && IsWindowVisible(f.group.Selected().Handle()),"widget restored on reconnect");
+        f.group.Shutdown();
+    }
     const auto path = (root / "almanac.json").u8string();
     const auto second = std::filesystem::u8path(path + ".instance-1.json");
     {
@@ -281,7 +301,7 @@ int main() {
         reply = clocks.HandlePage(PageCommand::ClockSimple);
         Expect(reply && clocks.Selected().Snapshot().style == "simple" && clocks->Snapshot().style == "welfare", "a style chosen for the second leaves the first alone");
         // The page's size slider moves in single percents; sizes are kept in tens.
-        reply = clocks.HandlePage(static_cast<PageCommand>(static_cast<int>(PageCommand::ClockScaleFirst) + 137 - 50));
+        reply = clocks.HandlePage(lume::ui::ParsePageCommand(L"v1|clock|scale|137"));
         Expect(reply && clocks.Selected().Snapshot().Active().scale == 140 && clocks->Snapshot().Active().scale == 100, "and so does its size");
         Expect(saved.size() == 2 && saved[clockPath].style == "welfare", "each time widget saved its own settings");
         reply = clocks.HandlePage(PageCommand::ClockDisable, clocks.Handle());

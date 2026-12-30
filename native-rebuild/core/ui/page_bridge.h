@@ -223,6 +223,18 @@ enum class PageCommand {
     MomentsScaleFirst, MomentsScaleLast = MomentsScaleFirst + 250,
     PomodoroScaleFirst, PomodoroScaleLast = PomodoroScaleFirst + 250,
     CountdownScaleFirst, CountdownScaleLast = CountdownScaleFirst + 250,
+    DockDividerLengthFirst, DockDividerLengthLast = DockDividerLengthFirst + 100,
+    DockDividerTransparencyFirst, DockDividerTransparencyLast = DockDividerTransparencyFirst + 100,
+    DockDividerColorFirst, DockDividerColorLast = DockDividerColorFirst + 0xffffff,
+    DockPadMaterialFirst, DockPadMaterialLast = DockPadMaterialFirst + 4,
+    DockPadColorFirst, DockPadColorLast = DockPadColorFirst + 16777215,
+    DockPadTransparencyFirst, DockPadTransparencyLast = DockPadTransparencyFirst + 100,
+    DockPadIntensityFirst, DockPadIntensityLast = DockPadIntensityFirst + 100,
+    DockPadBlurFirst, DockPadBlurLast = DockPadBlurFirst + 100,
+    DockPadGrainFirst, DockPadGrainLast = DockPadGrainFirst + 100,
+    DockPadCategoriesFirst, DockPadCategoriesLast = DockPadCategoriesFirst + 1,
+    DockPadReverseFirst, DockPadReverseLast = DockPadReverseFirst + 1,
+    DockPadReset,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

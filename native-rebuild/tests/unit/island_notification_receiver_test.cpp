@@ -1,5 +1,6 @@
 #include "platform/windows/dynamic_island/notification_receiver.h"
 #include <windows.h>
+#include "platform/windows/dynamic_island/lvzhou_popup.h"
 #include <appmodel.h>
 #include <chrono>
 #include <cstring>
@@ -64,6 +65,24 @@ HWND FindWindowForProcess(DWORD processId, const wchar_t* className) {
     return search.found;
 }
 LRESULT CALLBACK FixtureProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_APP + 73) {
+        WNDCLASSW type{};
+        type.hInstance = GetModuleHandleW(nullptr);
+        type.lpfnWndProc = DefWindowProcW;
+        type.lpszClassName = wparam==1 ? L"Qt5154QWindowToolSaveBits" : L"Qt5154QWindowToolTipSaveBits";
+        RegisterClassW(&type);
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const int width = MulDiv(wparam==2 ? 345 : 340, GetDpiForSystem(), 96);
+        const int height = MulDiv(wparam==2 ? 71 : 106, GetDpiForSystem(), 96);
+        HWND popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
+            type.lpszClassName, L"", WS_POPUP, work.right-width-4, work.bottom-height-4,
+            width, height, nullptr, nullptr, type.hInstance, nullptr);
+        SetLayeredWindowAttributes(popup, 0, 0, LWA_ALPHA);
+        ShowWindow(popup, SW_HIDE);
+        ShowWindow(popup, SW_SHOWNOACTIVATE);
+        return reinterpret_cast<LRESULT>(popup);
+    }
     if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(window, message, wparam, lparam);
 }
@@ -114,6 +133,53 @@ void SendAttention(HWND receiver, HWND source) {
 }
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--attention-fixture") == 0) return FixtureMain();
+    {
+        LvzhouArrivals arrivals;
+        Check(arrivals.Accept(false, 100) && !arrivals.Accept(true, 130));
+        Check(arrivals.Accept(true, 220) && !arrivals.Accept(false, 350));
+        Check(arrivals.Accept(false, 5000));
+        Check(LvzhouPopupWatch::MessageClass(L"NativeMsgWidget"));
+        Check(!LvzhouPopupWatch::MessageClass(L"FileInformBox"));
+        Check(!LvzhouPopupWatch::MessageClass(L"TrayMessageBox"));
+        AttentionFixture helper; helper.Start(L"xz_helper.exe");
+        LvzhouPopupWatch watch;
+        unsigned hits = 0;
+        using Match = LvzhouPopupWatch::Match;
+        Check(!LvzhouPopupWatch::MessageClass(L"FileInformBox",Match::Card));
+        Check(!LvzhouPopupWatch::MessageClass(L"TrayMessageBox",Match::Card));
+        Check(!LvzhouPopupWatch::MessageClass(L"QTipLabel",Match::Card));
+        Check(LvzhouPopupWatch::MessageClass(L"NativeMsgWidget",Match::WidgetOnly));
+        Check(!LvzhouPopupWatch::MessageClass(L"QWidget",Match::WidgetOnly));
+        auto receive = [&](HWND, Match match) {
+            if (!LvzhouPopupWatch::MessageClass(L"QWidget",match)) return false;
+            ++hits; return true;
+        };
+        Check(!watch.Bind(helper.process.dwProcessId, helper.executable + L".other", receive));
+        Check(watch.Bind(helper.process.dwProcessId, helper.executable, receive));
+        auto show = [&](int message) {
+            return reinterpret_cast<HWND>(SendMessageW(helper.window, WM_APP + 73, message, 0));
+        };
+        const auto tooltip = show(false);
+        Check(IsWindowVisible(tooltip) && LvzhouPopupWatch::Classify(tooltip) == Match::WidgetOnly);
+        const auto first = show(true);
+        Eventually([&] { return hits == 1 && !IsWindowVisible(first); });
+        const auto second = show(true);
+        Eventually([&] { return hits == 2 && !IsWindowVisible(second); });
+        Check(IsWindowVisible(tooltip));
+        Check(LvzhouPopupWatch::CardShape(MulDiv(518,96,144),MulDiv(107,96,144),7,7));
+        Check(!LvzhouPopupWatch::CardShape(345,71,350,7));
+        Check(!LvzhouPopupWatch::CardShape(165,165,7,7));
+        const auto card = show(2);
+        Check(IsWindowVisible(card));
+        watch.Recheck(); // No message pump: exercise the missed-SHOW recovery.
+        Eventually([&] { return hits == 3 && !IsWindowVisible(card); });
+        watch.Recheck();
+        Check(hits==3 && IsWindowVisible(tooltip));
+        watch.Stop();
+        const auto original = show(true);
+        PumpMessages();
+        Check(IsWindowVisible(original) && hits == 3);
+    }
     Check(IsQQNotificationSource(L"QQ"));
     for (const auto* source : {L"", L"qq", L"QQMusic", L"Tencent.QQMusic", L"NotQQ", L"QQ.exe", L"QQ "})
         Check(!IsQQNotificationSource(source));
@@ -210,6 +276,20 @@ int main(int argc, char** argv) {
         receiver.Configure({});
         Eventually([&] { return FindWindowForProcess(GetCurrentProcessId(), L"LumeIslandNotificationReceiver") == nullptr; });
         Check(receiver.Snapshot().qq == "disabled" && receiver.Snapshot().wechat == "disabled");
+    }
+    {
+        AttentionFixture fixture; fixture.Start(L"lvzhou3.0.exe");
+        receiver.Configure({true, false, false, false, false, true});
+        HWND hook = nullptr;
+        Eventually([&] { hook = FindWindowForProcess(GetCurrentProcessId(), L"LumeIslandNotificationReceiver"); return hook; });
+        SendAttention(hook, fixture.window);
+        SendAttention(hook, fixture.window);
+        const auto notices = receiver.Drain();
+        Check(notices.size() == 1 && notices[0].source == "lvzhou" && notices[0].body.empty());
+        Check(receiver.Snapshot().signals[2] == 1 && receiver.Snapshot().badges[2] == 1);
+        receiver.Configure({});
+        Eventually([&] { return !FindWindowForProcess(GetCurrentProcessId(), L"LumeIslandNotificationReceiver"); });
+        Check(receiver.Snapshot().badges[2] == 0);
     }
     {
         // The application source is an isolated, hidden test child. No real

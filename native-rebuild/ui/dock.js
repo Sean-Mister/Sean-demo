@@ -10,6 +10,9 @@ const systemTrayAvailable=true;
 
 const materials=()=>[['liquid-glass',t('液态玻璃','Liquid glass')],['frosted-glass',t('磨砂玻璃','Frosted glass')],['acrylic',t('亚克力材质','Acrylic')],['none',t('无材质','No material')]];
 export const dockAnimationDurationDefault=400;
+export const dockPanelDefaults={padMaterial:2,padColor:1053724,padTransparency:12,padIntensity:52,padBlur:60,padGrain:6,padCategories:1,padReverse:0};
+const padLimits={padMaterial:4,padColor:16777215,padTransparency:100,padIntensity:100,padBlur:100,padGrain:100,padCategories:1,padReverse:1};
+export const dockDividerDefaults={dividerLength:65,dividerColor:0xffffff,dividerTransparency:30};
 export const dockReflectionDefaults={reflectionRatio:50,reflectionTransparency:50};
 export const dockSummonShortcutDefault=2093;
 export const dockSummonModeDefault='shortcut';
@@ -23,6 +26,8 @@ const busy=state=>['loading','saving'].includes(state.dockStatus);
 const count=value=>Number.isSafeInteger(value)&&value>=0&&value<=1000;
 const rangeControl=(id,label,value,min,max,unit,disabled)=>{
   const key={'dock-animation-duration':'animationDuration','dock-icon-scale':'iconScale','dock-bottom-offset':'bottomOffset','dock-icon-spacing':'iconSpacing',
+    'dock-pad-transparency':'padTransparency','dock-pad-intensity':'padIntensity','dock-pad-blur':'padBlur','dock-pad-grain':'padGrain',
+    'dock-divider-length':'dividerLength','dock-divider-transparency':'dividerTransparency',
     'dock-reflection-ratio':'reflectionRatio','dock-reflection-transparency':'reflectionTransparency',
     'dock-position-offset':'positionOffset','dock-launchpad-scale':'launchpadScale','dock-launchpad-icon-scale':'launchpadIconScale'}[id];
   return settingsRange(id,label,Number(value),min,max,unit,disabled,'dock',key);
@@ -30,6 +35,48 @@ const rangeControl=(id,label,value,min,max,unit,disabled)=>{
 const animationOptions=()=>[['animation',t('启用神灯动画','Enable Genie animation'),false],
   ['animateRestore',t('还原与最大化动画','Restore and maximize'),true],
   ['animateLaunch',t('应用打开动画','App opening'),true],['animateClose',t('窗口关闭动画','Window closing'),true]];
+function launchpadPanel(dock,disabled){
+  const p={...dockPanelDefaults,...dock};
+  const hex='#'+p.padColor.toString(16).padStart(6,'0');
+  const options=[t('跟随 Dock','Follow Dock'),t('纯色','Solid'),t('亚克力','Acrylic'),t('磨砂玻璃','Frosted glass'),t('液态玻璃','Liquid glass')];
+  const row=body=>`<div class="setting-row">${body}</div>`;
+  const flag=(label,key)=>row(`<label>${label}</label>${toggle(!!p[key],label,'dock-'+key,disabled)}`);
+  return settingsGroup(
+    row(`<label for="dock-pad-material">${t('背景材质','Background material')}</label><select id="dock-pad-material" ${disabled?'disabled':''}>${options.map((label,i)=>`<option value="${i}" ${i===p.padMaterial?'selected':''}>${label}</option>`).join('')}</select>`)+
+    `<div data-pad-fill${p.padMaterial?'':' hidden'}>`+
+    row(`<label for="dock-pad-color">${t('底色','Base color')}</label><div class="dock-divider-picker"><output for="dock-pad-color">${hex.toUpperCase()}</output><input class="glass-settings__color" type="color" id="dock-pad-color" value="${hex}" ${disabled?'disabled':''}></div>`)+
+    row(rangeControl('dock-pad-transparency',t('背景透明度','Background transparency'),p.padTransparency,0,100,'%',disabled))+'</div>',
+    t('启动台背景','Launchpad background'))+
+    `<div data-pad-acrylic${p.padMaterial===2?'':' hidden'}>`+settingsGroup(
+    row(rangeControl('dock-pad-intensity',t('色调浓度','Tint intensity'),p.padIntensity,0,100,'%',disabled))+
+    row(rangeControl('dock-pad-blur',t('壁纸模糊','Wallpaper blur'),p.padBlur,0,100,'%',disabled))+
+    row(rangeControl('dock-pad-grain',t('颗粒强度','Grain strength'),p.padGrain,0,100,'%',disabled)),t('亚克力材质','Acrylic'))+'</div>'+
+    settingsGroup(flag(t('显示分类栏','Show categories'),'padCategories')+
+      flag(t('反转左右滑动方向','Reverse horizontal swipe'),'padReverse')+
+      `<p>${t('双指左右滑动翻页。分类只筛选启动台，不移动桌面文件。','Swipe horizontally with two fingers to turn pages. Categories filter the launchpad without moving desktop files.')}</p>`,
+      t('分类与翻页','Categories and paging'))+
+    settingsReset('dock-pad-reset',disabled,{title:t('重置启动台背景、分类和翻页设置','Reset background, categories and swipe settings')});
+}
+function dividerGroup(dock,disabled){
+  const {dividerLength,dividerColor,dividerTransparency}={...dockDividerDefaults,...dock};
+  const hex='#'+dividerColor.toString(16).padStart(6,'0');
+  const preview=`<span class="dock-divider-sample" aria-hidden="true"><i style="height:${dividerLength}%;background:${hex};opacity:${1-dividerTransparency/100}"></i></span>`;
+  return settingsGroup(
+    `<div class="setting-row">${rangeControl('dock-divider-length',t('长度','Length'),dividerLength,0,100,'%',disabled)}</div>`+
+    `<div class="setting-row"><label for="dock-divider-color">${t('颜色','Color')}</label><div class="dock-divider-picker">${preview}<output for="dock-divider-color">${hex.toUpperCase()}</output><input class="glass-settings__color" type="color" id="dock-divider-color" value="${hex}" ${disabled?'disabled':''}></div></div>`+
+    `<div class="setting-row">${rangeControl('dock-divider-transparency',t('透明度','Transparency'),dividerTransparency,0,100,'%',disabled)}</div>`,
+    t('分割线','Divider'));
+}
+export function previewDockDivider(root){
+  const picker=root.querySelector('#dock-divider-color');
+  if(!picker)return;
+  const group=picker.closest('.dock-divider-picker');
+  group.querySelector('output').textContent=picker.value.toUpperCase();
+  const line=group.querySelector('i');
+  line.style.height=root.querySelector('#dock-divider-length').value+'%';
+  line.style.backgroundColor=picker.value;
+  line.style.opacity=String(1-Number(root.querySelector('#dock-divider-transparency').value)/100);
+}
 function animationGroup(dock,disabled){
   const row=([key,label,fallback])=>`<div class="setting-row"><label>${label}</label>${toggle(dock[key]??fallback,label,'dock-'+key,disabled||key!=='animation'&&!dock.animation)}</div>`;
   const [master,...options]=animationOptions();
@@ -41,7 +88,7 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadRemoved','positionMode','positionOffset'];
+  const optional=[...Object.keys(padLimits),'dividerColor','dividerLength','dividerTransparency','screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
@@ -50,7 +97,9 @@ export function validDockState(message) {
     (message.screen===undefined||inRange(message.screen,0,64))&&
     (message.screenCount===undefined||inRange(message.screenCount,0,64))&&
     (!Object.hasOwn(message,'screenNames')||validScreenNames(message.screenNames,message.screenCount))&&
-    ['reflectionRatio','reflectionTransparency'].every(key=>!Object.hasOwn(message,key)||inRange(message[key],0,100))&&
+    Object.entries(padLimits).every(([key,max])=>!Object.hasOwn(message,key)||inRange(message[key],0,max))&&
+    (!Object.hasOwn(message,'dividerColor')||inRange(message.dividerColor,0,16777215))&&
+    ['dividerLength','dividerTransparency','reflectionRatio','reflectionTransparency'].every(key=>!Object.hasOwn(message,key)||inRange(message[key],0,100))&&
     (!Object.hasOwn(message,'summonEnabled')||typeof message.summonEnabled==='boolean')&&
     (!Object.hasOwn(message,'summonMode')||validDockSummonMode(message.summonMode))&&
     (!Object.hasOwn(message,'summonHotkeyRegistered')||typeof message.summonHotkeyRegistered==='boolean')&&
@@ -210,8 +259,7 @@ const positionLabels=edge=>verticalDock(edge)?[t('垂直位置','Vertical positi
 const edgeOffsetLabel=edge=>edge==='bottom'?t('距底部上移','Raise from bottom'):t('距屏幕边缘','Distance from edge');
 
 export function dockPage(state,tab='dock') {
-  if(tab==='launchpad')tab='settings';
-  if(!['dock','settings','details'].includes(tab))tab='dock';
+  if(!['dock','launchpad','settings','details'].includes(tab))tab='dock';
   const title=t('Dock栏美化','Dock');
   const description=t('启动台与常用应用','Launchpad and favourite apps');
   const disabled=busy(state);
@@ -225,9 +273,14 @@ export function dockPage(state,tab='dock') {
   const edge=state.dock.edge??'bottom';
   const [positionLabel,firstOffset,lastOffset]=positionLabels(edge);
   const positionOptions=[['center',t('居中','Center')],['left',firstOffset],['right',lastOffset]];
+  const launchpadSize=()=>
+    settingsGroup(`<div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
+    `<div class="setting-row">${rangeControl('dock-launchpad-scale',t('启动台大小','Launchpad size'),state.dock.launchpadScale??100,60,140,'%',launchpadDisabled)}</div>`+
+    `<div class="setting-row">${rangeControl('dock-launchpad-icon-scale',t('启动台图标大小','Launchpad icon size'),state.dock.launchpadIconScale??100,50,120,'%',launchpadDisabled)}</div>`,t('启动台','Launchpad'));
   const body=tab==='dock'?
     appearance(`<div class="setting-row">${rangeControl('dock-icon-scale',t('图标大小','Icon size'),state.dock.iconScale,50,120,'%',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-icon-spacing',t('图标间距','Icon spacing'),state.dock.iconSpacing??10,4,24,' px',disabled)}</div>`)+
+    dividerGroup(state.dock,disabled)+
     settingsGroup(`<div class="setting-row"><label for="dock-edge">${t('Dock栏位置','Dock position')}</label><select id="dock-edge" aria-label="${t('Dock栏位置','Dock position')}" ${disabled?'disabled':''}>${dockEdges().map(([value,label])=>`<option value="${value}" ${edge===value?'selected':''}>${label}</option>`).join('')}</select></div>`+
     `<div class="setting-row dock-position-row"><span class="setting-row__label" id="dock-position-label">${positionLabel}</span><div class="island-appearance__segments" id="dock-position-mode" role="group" aria-labelledby="dock-position-label">${positionOptions.map(([value,label])=>
       `<button type="button" data-dock-position="${value}" aria-pressed="${positionMode===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
@@ -236,14 +289,13 @@ export function dockPage(state,tab='dock') {
     settingsGroup(`<div class="setting-row"><label>${reflectionLabel}</label>${toggle(state.dock.reflection,reflectionLabel,'dock-reflection',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-reflection-ratio',t('倒影比例','Reflection ratio'),state.dock.reflectionRatio??dockReflectionDefaults.reflectionRatio,0,100,'%',reflectionDisabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-reflection-transparency',t('透明度比例','Transparency'),state.dock.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,0,100,'%',reflectionDisabled)}</div>`,reflectionLabel):
+    tab==='launchpad'?launchpadPanel(state.dock,disabled)+launchpadSize():
     tab==='settings'?
     settingsGroup(`<div class="setting-row dock-material-row"><span class="setting-row__label" id="dock-material-label">${materialLabel}</span><div class="island-appearance__segments" id="dock-material" role="group" aria-labelledby="dock-material-label">${materials().map(([value,label])=>
       `<button type="button" data-dock-material="${value}" aria-pressed="${state.dock.material===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('材质','Material'))+
     glassSettingsSection('dock')+
     animationGroup(state.dock,disabled)+
-    settingsGroup(`<div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
-    `<div class="setting-row">${rangeControl('dock-launchpad-scale',t('启动台大小','Launchpad size'),state.dock.launchpadScale??100,60,140,'%',launchpadDisabled)}</div>`+
-    `<div class="setting-row">${rangeControl('dock-launchpad-icon-scale',t('启动台图标大小','Launchpad icon size'),state.dock.launchpadIconScale??100,50,120,'%',launchpadDisabled)}</div>`,t('启动台','Launchpad'))+
+    launchpadSize()+
     settingsGroup(`<div class="setting-row dock-display-row"><span id="dock-screen-label">${t('显示策略','Display policy')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-screen-label" data-dock-screens="${state.dock.screenCount??1}">${screenButtons(state.dock,disabled)}</div></div>`+
     settingsScreenName(state.dock)+
     `<p data-dock-screen-unavailable ${disconnected(state.dock)?'':'hidden'}>${t('所选屏幕未连接，暂在主屏显示','The selected screen is disconnected. Showing on the primary screen for now.')}</p>`+
@@ -260,7 +312,7 @@ export function dockPage(state,tab='dock') {
     `<p>${t('启动台显示桌面上的图标（桌面本身不变），可以搜索，也可以用“添加”加入文件和文件夹。将运行区图标拖过分隔线，松开即可固定到应用区的对应位置。也可以右键固定或移除图标。','The launchpad shows your desktop icons (the desktop itself is unchanged); search them or use Add for files and folders. Drag a running app across the divider and drop it where you want to pin it. You can also right-click to pin or unpin.')}</p></div>`;
   return settingsFrame({title,description,tab,body,status:dockStatus(state),error:state.dockStatus==='error',
     scope:'dock',backLabel:t('返回桌面美化','Back to desktop styles'),
-    pageTitle:title,navigationPages:[['dock',t('Dock','Dock')],['settings',t('设置','Settings')],['details',t('详情','Details')]]});
+    pageTitle:title,navigationPages:[['dock',t('Dock','Dock')],['launchpad',t('启动台','Launchpad')],['settings',t('设置','Settings')],['details',t('详情','Details')]]});
 }
 
 export function syncDockControls(root,state) {
@@ -308,6 +360,27 @@ export function syncDockControls(root,state) {
   const syncRange=(id,value,min,max,unit,inactive=disabled)=>{
     syncSettingsRange(root,id,Number(value),min,max,unit,inactive);
   };
+  const pad=root.querySelector('#dock-pad-material');
+  if(pad){
+    const p={...dockPanelDefaults,...state.dock};
+    pad.value=String(p.padMaterial);pad.disabled=disabled;
+    root.querySelector('[data-pad-fill]').hidden=!p.padMaterial;
+    root.querySelector('[data-pad-acrylic]').hidden=p.padMaterial!==2;
+    const picker=root.querySelector('#dock-pad-color');
+    picker.disabled=disabled;
+    picker.value='#'+p.padColor.toString(16).padStart(6,'0');
+    picker.previousElementSibling.textContent=picker.value.toUpperCase();
+    for(const key of ['padCategories','padReverse']){
+      const button=root.querySelector('[data-action="dock-'+key+'"]');
+      button.classList.toggle('checked',!!p[key]);button.setAttribute('aria-checked',String(!!p[key]));
+      syncSettingsControlBusy(button,disabled);
+    }
+    syncSettingsControlBusy(root.querySelector('[data-action="dock-pad-reset"]'),disabled);
+    syncRange('dock-pad-transparency',p.padTransparency,0,100,'%');
+    syncRange('dock-pad-intensity',p.padIntensity,0,100,'%');
+    syncRange('dock-pad-blur',p.padBlur,0,100,'%');
+    syncRange('dock-pad-grain',p.padGrain,0,100,'%');
+  }
   const animationControls=root.querySelector('[data-dock-animation-options]');
   if(animationControls)animationControls.hidden=!state.dock.animation;
   for(const [key,,fallback] of animationOptions()){
@@ -322,6 +395,14 @@ export function syncDockControls(root,state) {
   syncRange('dock-position-offset',state.dock.positionOffset??0,0,50,'%');
   syncRange('dock-bottom-offset',state.dock.bottomOffset??0,0,160,' px');
   syncRange('dock-icon-spacing',state.dock.iconSpacing??10,4,24,' px');
+  syncRange('dock-divider-length',state.dock.dividerLength??dockDividerDefaults.dividerLength,0,100,'%');
+  syncRange('dock-divider-transparency',state.dock.dividerTransparency??dockDividerDefaults.dividerTransparency,0,100,'%');
+  const color=root.querySelector('#dock-divider-color');
+  if(color){
+    color.disabled=disabled;
+    color.value='#'+(state.dock.dividerColor??dockDividerDefaults.dividerColor).toString(16).padStart(6,'0');
+    previewDockDivider(root);
+  }
   syncRange('dock-reflection-ratio',state.dock.reflectionRatio??dockReflectionDefaults.reflectionRatio,0,100,'%',disabled||!state.dock.reflection);
   syncRange('dock-reflection-transparency',state.dock.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,0,100,'%',disabled||!state.dock.reflection);
   const launchpadEnabled=state.dock.launchpadEnabled??true;

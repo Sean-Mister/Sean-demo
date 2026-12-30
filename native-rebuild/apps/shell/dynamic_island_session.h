@@ -71,6 +71,8 @@ struct DynamicIslandSessionOptions {
     std::function<void(bool)> reminderVoice;
     std::function<float()> reminderVoiceLevel;
     std::function<std::optional<unsigned>()> reminderVoicePosition;
+    std::function<void(bool)> wechatAttention;
+    std::function<void(RECT)> openTopControls;
 };
 
 class DynamicIslandSession final {

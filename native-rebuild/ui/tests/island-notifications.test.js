@@ -14,7 +14,7 @@ const legacyPreferences=(values={},offWork=true)=>{
   const p={...defaultIslandNotificationPreferences(),careEnabled:false,weatherEnabled:false,messagesEnabled:false,
     waterEnabled:true,standEnabled:true,weatherSevere:true,weatherRain:true,weatherTemperatureDrop:true,...values};
   delete p.offWorkStyle;
-  delete p.updateEnabled;
+  delete p.updateEnabled;delete p.topStrip;
   if(!offWork){delete p.offWorkEnabled;delete p.offWorkTime;}
   return p;
 };
@@ -26,7 +26,7 @@ test('update reminders default on while other notifications remain opt-in',()=>{
   const p=initialState().islandNotifications.preferences;
   for(const [key,value] of Object.entries(p))if(typeof value==='boolean')assert.equal(value,key==='updateEnabled',key);
   assert.equal(p.offWorkTime,'18:00');assert.equal(p.offWorkStyle,'default');
-  assert.equal(Object.keys(p).length,19);
+  assert.equal(Object.keys(p).length,20);
   for(const key of ['careEnabled','weatherEnabled','messagesEnabled'])assert.equal(Object.hasOwn(p,key),false);
   assert.ok(validHostMessage(snapshot()));
   assert.equal(validIslandNotificationState(snapshot({}, {receiving:true})),false);
@@ -39,7 +39,7 @@ test('legacy eighteen and twenty-field snapshots migrate only effective enabled 
     const source=snapshot({}, {preferences:p});
     assert.equal(Object.keys(p).length,offWork?20:18);assert.ok(validHostMessage(source));
     const state=reduce(initialState(),{type:'host',message:source}),migrated=state.islandNotifications.preferences;
-    assert.equal(state.islandNotificationsStatus,'ready');assert.equal(Object.keys(migrated).length,19);
+    assert.equal(state.islandNotificationsStatus,'ready');assert.equal(Object.keys(migrated).length,20);
     assert.equal(migrated.updateEnabled,true);
     for(const key of ['waterEnabled','standEnabled','sleepEnabled'])assert.equal(migrated[key],careEnabled,key);
     assert.equal(migrated.offWorkEnabled,offWork&&careEnabled);
@@ -167,4 +167,11 @@ test('notification pages omit permission controls and ignore stale access clicks
   state=reduce(state,{type:'host',message:connected({}, {revision:1})});handlers.get('click')(event);
   state=reduce(state,{type:'host',message:snapshot({}, {runtime:runtime(),revision:2})});handlers.get('click')(event);
   assert.equal(sent.length,0);unmount();assert.equal(handlers.size,0);
+});
+
+test('status icons validate order and accept the previous notification profile',()=>{
+  const old=snapshot();delete old.preferences.topStrip;
+  assert.ok(validHostMessage(old));
+  for(const topStrip of ['w','-cnw','wqfvbnsc'])assert.ok(validHostMessage(snapshot({topStrip})));
+  for(const topStrip of ['','-','ww','wfz','c-q',false])assert.equal(validHostMessage(snapshot({topStrip})),false);
 });

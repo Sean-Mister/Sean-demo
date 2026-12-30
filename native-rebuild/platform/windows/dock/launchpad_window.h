@@ -50,7 +50,7 @@ public:
         int columns = 7, rows = 3;
         WidgetRect panel, search, add, grid, previous, next, page, back, maximize;
     };
-    enum class HitKind { None, Item, Add, Previous, Next, Back, Maximize };
+    enum class HitKind { None, Item, Add, Previous, Next, Back, Maximize, Category };
     struct HitResult {
         HitKind kind = HitKind::None;
         int index = -1;
@@ -66,7 +66,8 @@ public:
     void Hide();
     bool Visible() const;
     // Re-reads entries, keeping the query and clamping the page.
-    void Refresh();
+    void Refresh(bool resetFilters = false);
+    void SetPanelStyle(const dock::LaunchpadStyle&);
     void SetFrosted(bool);
     void SetMaterial(bool frosted, bool transparent, bool acrylic = false);
     bool SetAppearance(int panelScale,int iconScale);

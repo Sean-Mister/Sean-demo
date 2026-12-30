@@ -1,4 +1,5 @@
 #include "platform/windows/dock/launchpad_window.h"
+#include "core/dock/launchpad_navigation.h"
 #include <objbase.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -76,7 +77,7 @@ void SaveFrame(LaunchpadWindow& pad,const wchar_t* name){
     Check(static_cast<bool>(file),"retained foreground preview is written completely");
 }
 }
-int main(){
+int main(int argc, char** argv){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     std::vector<Entry> flat{{"collection:c1","收纳",true,true,"c1"}},members;
@@ -136,6 +137,62 @@ int main(){
         inCollection=false;window->SetCollection("","");window->Refresh();return true;
     };
     LaunchpadWindow pad(GetModuleHandleW(nullptr),ports);window=&pad;
+    if(argc>1 && std::string(argv[1])=="--panel"){
+        flat.insert(flat.begin()+2,{"C:\\Fixture\\brief.PDF","Brief",false});
+        for(int i=27;i<48;++i)flat.push_back({"C:\\Fixture\\app"+std::to_string(i)+".exe","App "+std::to_string(i),false});
+        lume::dock::LaunchpadStyle style;
+        pad.SetPanelStyle(style);
+        Check(pad.Show({},false,lume::dock::Edge::Bottom,false,true),"open acrylic launchpad");
+        original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(pad.Handle(),GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(Procedure)));
+        pad.Settle();Pump(200);pad.Settle();
+        auto grid=Layout(pad);
+        using lume::dock::Category;
+        constexpr int tabs=static_cast<int>(Category::Count);
+        static_assert(tabs==7);
+        const auto width=grid.panel.width,step=std::min(81.f,(width-52.f)/tabs);
+        const auto choose=[&](Category tab){
+            Click(pad,{width/2+step*(static_cast<int>(tab)-(tabs-1)*.5f)-5,76,10,10});pad.Settle();
+        };
+        SaveFrame(pad,L"panel.bmp");
+        Check(pad.Page()==0 && pad.Pages()>=3,"initial page");
+        for(int i=0;i<10;++i)SendMessageW(pad.Handle(),WM_MOUSEHWHEEL,MAKEWPARAM(0,19),0);
+        Check(pad.Page()==1,"one swipe, one page");
+        SendMessageW(pad.SearchHandle(),WM_MOUSEHWHEEL,MAKEWPARAM(0,-120),0);
+        Check(pad.Page()==0,"reverse over edit control");
+        choose(Category::Documents);
+        Check(pad.Pages()==1 && pad.PageEntries().size()==1 && pad.PageEntries()[0].name=="Brief","only documents");
+        SetWindowTextW(pad.SearchHandle(),L"App");Pump(50);
+        Check(pad.PageEntries().empty(),"search respects category");
+        SetWindowTextW(pad.SearchHandle(),L"");Pump(50);
+        choose(Category::Apps);
+        Check(pad.PageEntries().size()>2 && pad.PageEntries()[0].name=="App 0","apps exclude other categories");
+        grid.grid.y+=22;grid.grid.height-=22;
+        Drag(pad,LaunchpadWindow::Cell(grid,0),LaunchpadWindow::Cell(grid,1));
+        Check(flat.size()==50 && flat[0].collection && flat[1].name=="App 1" && flat[2].name=="Brief" &&
+              flat[3].name=="App 0","reorder while preserving hidden slots");
+        choose(Category::Collections);
+        Check(pad.PageEntries().size()==1 && pad.PageEntries()[0].collection,"collections only");
+        Click(pad,LaunchpadWindow::Cell(grid,0));pad.Settle();
+        Check(inCollection && pad.PageEntries().size()>1,"all collection members remain visible");
+        pad.SetCollection("","");inCollection=false;pad.Settle();pad.Refresh();
+        Check(pad.PageEntries().size()==1 && pad.PageEntries()[0].collection,"restore category on back");
+        pad.Refresh(true);pad.Settle();
+        Check(pad.Pages()>=3 && pad.Page()==0,"adding a collection reveals all items");
+        // A background change leaves the icon layer opaque.
+        style.padTransparency=100;pad.SetPanelStyle(style);pad.SetMaterial(false,false,true);pad.Settle();
+        const auto transparentFrame=pad.ContentSnapshot();
+        const auto corner=transparentFrame.pixels[transparentFrame.width*transparentFrame.height/2+16]>>24;
+        Check(corner<5 && std::any_of(transparentFrame.pixels.begin(),transparentFrame.pixels.end(),
+              [](auto pixel){return (pixel>>24)==255;}),"fully transparent background retains opaque icons");
+        style.padMaterial=1;style.padTransparency=0;
+        pad.SetPanelStyle(style);pad.SetMaterial(false,true,false);pad.Settle();
+        const auto solidFrame=pad.ContentSnapshot();
+        Check((solidFrame.pixels[solidFrame.width*solidFrame.height/2+16]>>24)==255,"solid background opaque");
+        style.padReverse=1;pad.SetPanelStyle(style);
+        SendMessageW(pad.Handle(),WM_MOUSEHWHEEL,MAKEWPARAM(0,-120),0);
+        Check(pad.Page()==1,"reverse option");
+        pad.Stop();CoUninitialize();std::cout<<"PASS launchpad gestures, search, categories and sorting\n";return 0;
+    }
     Check(pad.Show({},true),"launchpad opens");
     original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(pad.Handle(),GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(Procedure)));
     pad.Settle();auto layout=Layout(pad);

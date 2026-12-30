@@ -4,6 +4,8 @@
 #include "core/ui/page_bridge.h"
 #include "platform/windows/material/glass_scope.h"
 #include <array>
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -14,6 +16,13 @@
 #include <vector>
 
 namespace lume::shell {
+// A display-bound extra keeps its normal per-widget file. Leave its slot
+// reserved while the display is absent so it cannot land on the laptop.
+inline bool WidgetDisplayOffline(const std::string& path,const std::vector<std::uint64_t>& connected){
+    std::uint64_t id=0;
+    std::ifstream file(std::filesystem::u8path(path+".display"));
+    return (file>>id) && id && std::find(connected.begin(),connected.end(),id)==connected.end();
+}
 // The widgets of one kind on the desktop. The first is the one the component
 // list switches on and off; the others are added with 新建 in a widget's
 // right-click menu and are gone again once closed. Each keeps its own
@@ -74,6 +83,27 @@ public:
     const Session& Selected() const { return *items_[Shown()]; }
     HWND Handle() const { return items_[0]->Handle(); }
 
+    void SyncDisplays(const std::vector<std::uint64_t>& connected){
+        if(path_.empty())return;
+        for(std::size_t index=1;index<Limit;++index){
+            const bool offline=WidgetDisplayOffline(Path(index),connected);
+            if(offline==offline_[index])continue;
+            offline_[index]=offline;
+            if(!loaded_)continue;
+            if(offline){
+                if(selected_==index)selected_=0;
+                if(items_[index]){items_[index]->Shutdown();items_[index].reset();}
+            }else{
+                items_[index]=Created(index);
+                items_[index]->Restore();
+                if(paused_[index] && enabled_(*items_[0])){
+                    Page(*items_[index],enable_,owner_?owner_():nullptr,0);
+                    paused_[index]=false;SavePaused();
+                }
+                if(!Active(index))items_[index].reset();
+            }
+        }
+    }
     bool Restore() {
         const bool ok = items_[0]->Restore();
         if (!loaded_) {
@@ -81,7 +111,7 @@ public:
             LoadPaused();
             std::error_code error;
             for (std::size_t index = 1; index < Limit; ++index) {
-                if (path_.empty() || !std::filesystem::exists(std::filesystem::u8path(Path(index)), error)) continue;
+                if (offline_[index] || path_.empty() || !std::filesystem::exists(std::filesystem::u8path(Path(index)), error)) continue;
                 items_[index] = Created(index);
                 items_[index]->Restore();
                 // A closed widget's file stays until its slot is reused.
@@ -151,7 +181,7 @@ public:
     void Create() {
         for (std::size_t index = 1; index < Limit; ++index) {
             // A paused widget keeps its slot: it comes back with the kind.
-            if (Active(index) || paused_[index]) continue;
+            if (offline_[index] || Active(index) || paused_[index]) continue;
             // Never the widget whose menu is open: that one is on the desktop.
             items_[index].reset();
             Forget(index);
@@ -218,7 +248,7 @@ private:
         if (!enabled_(*items_[0])) Page(*items_[0], enable_, owner_ ? owner_() : nullptr, 0);
         bool any = false;
         for (std::size_t index = 1; index < Limit; ++index) {
-            if (!paused_[index]) continue;
+            if (offline_[index] || !paused_[index]) continue;
             any = true; paused_[index] = false;
             // After a restart a paused widget has no session yet; its file is still there.
             if (!items_[index]) { items_[index] = Created(index); items_[index]->Restore(); }
@@ -297,7 +327,7 @@ private:
     std::function<void()> changed_;
     std::size_t announced_ = 0;
     std::array<std::unique_ptr<Session>, Limit> items_;
-    std::array<bool, Limit> paused_{};
+    std::array<bool, Limit> paused_{},offline_{};
     std::size_t selected_ = 0;
     bool loaded_ = false;
 };

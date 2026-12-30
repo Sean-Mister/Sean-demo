@@ -29,7 +29,7 @@ import {
 } from "./pages.js";
 import {updateClockPreview} from './clock.js';
 import {mountRadialShortcut} from './radial.js';
-import {mountDockSummonShortcut,syncDockControls} from './dock.js';
+import {mountDockSummonShortcut,syncDockControls,previewDockDivider} from './dock.js';
 import {islandStatus,syncIslandControls,validIslandHoverDelay,previewIslandHoverDelay} from './dynamic-island.js';
 import {createComponentSettingsController} from './component-settings.js';
 import {createComponentSettingsCommands} from './component-settings-commands.js';
@@ -757,6 +757,11 @@ content.addEventListener("click", (event) => {
     if(button.dataset.dockMaterial!==state.dock.material)request('dock','material',button.dataset.dockMaterial);
   } else if (button.dataset.dockPosition) {
     if(button.dataset.dockPosition!==state.dock.positionMode)request('dock','positionMode',button.dataset.dockPosition);
+  } else if (button.dataset.action==='dock-pad-reset') {
+    request('dock','padReset');
+  } else if (['dock-padCategories','dock-padReverse'].includes(button.dataset.action)) {
+    const key=button.dataset.action.slice(5);
+    request('dock',key,state.dock[key]?0:1);
   } else if (componentCommands.action(button.dataset.action)) return;
   else if (button.dataset.action === "music-toggle" || button.dataset.musicAction === "desktop-enabled")
     musicDesktopController.setEnabled(!musicDesktopState.enabled);
@@ -804,6 +809,7 @@ document.addEventListener("keydown",event=>{
   }
 });
 content.addEventListener("input", (event) => {
+  if(event.target.id.startsWith('dock-divider-'))previewDockDivider(content);
   if(event.target.matches('[data-island-hover-delay]')){
     if(event.target.disabled||event.target.getAttribute('aria-disabled')==='true')syncIslandControls(content,state);
     else previewIslandHoverDelay(event.target,event.target.valueAsNumber);
@@ -822,6 +828,20 @@ content.addEventListener("submit", (event) => {
   else if (query) dispatch({ type: "navigate", view: "search", query });
 });
 content.addEventListener("change", (event) => {
+  if(event.target.id==='dock-pad-material'){
+    const value=event.target.value;
+    if(event.target.disabled||!/^[0-4]$/.test(value)){syncDockControls(content,state);return;}
+    if(Number(value)!==state.dock.padMaterial)request('dock','padMaterial',Number(value));
+    return;
+  }
+  if(['dock-divider-color','dock-pad-color'].includes(event.target.id)){
+    const key=event.target.id==='dock-pad-color'?'padColor':'dividerColor';
+    const value=event.target.value;
+    if(event.target.disabled||!/^#[0-9a-f]{6}$/i.test(value)){syncDockControls(content,state);return;}
+    const rgb=Number.parseInt(value.slice(1),16);
+    if(rgb!==state.dock[key])request('dock',key,rgb);
+    return;
+  }
   if(event.target.id==='dock-edge'){
     const edge=event.target.value;
     if(event.target.disabled||!['top','bottom','left','right'].includes(edge)){syncDockControls(content,state);return;}

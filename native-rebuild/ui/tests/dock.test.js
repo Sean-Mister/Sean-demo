@@ -86,11 +86,23 @@ test('Dock pairs screen labels with models from the host and clears stale names'
   assert.doesNotMatch(dockPage(old,'settings'),/Dell|BenQ/);
 });
 
+test('divider controls follow the saved color, length and transparency',()=>{
+  const message=snapshot({dividerLength:42,dividerColor:0x0080fa,dividerTransparency:74});
+  assert.ok(validHostMessage(message));
+  const state=reduce(initialState(),{type:'host',message});
+  const page=dockPage(state);
+  assert.match(page,/id="dock-divider-length"[^>]*value="42"/);
+  assert.match(page,/id="dock-divider-transparency"[^>]*value="74"/);
+  assert.match(page,/id="dock-divider-color" value="#0080fa"/);
+  for(const fields of [{dividerLength:101},{dividerTransparency:-1},{dividerColor:0x1000000},{dividerColor:'#ffee11'}])
+    assert.equal(validDockState({...message,...fields}),false);
+});
+
 test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,dividerLength:65,dividerColor:0xffffff,dividerTransparency:30,padMaterial:2,padColor:1053724,padTransparency:12,padIntensity:52,padBlur:60,padGrain:6,padCategories:1,padReverse:0,showRunning:true,runningPreview:false,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -214,7 +226,13 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.match(dock,/id="dock-reflection-transparency"[^>]+value="50"[^>]+disabled/);
   assert.doesNotMatch(dock,/id="dock-material"|data-action="dock-reset"|id="dock-launchpad-scale"/);
   assert.match(settings,/id="dock-material"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"[\s\S]*id="dock-screen-label"/);
-  assert.equal(dockPage(state,'launchpad'),settings);
+  const panel=dockPage(state,'launchpad');
+  assert.match(panel,/id="dock-pad-material"/);
+  assert.match(panel,/id="dock-pad-color" value="#10141c"/);
+  assert.match(panel,/id="dock-pad-blur"[^>]+value="60"/);
+  assert.doesNotMatch(panel,/id="dock-material"/);
+  for(const values of [{padColor:16777216},{padTransparency:-1},{padReverse:true},{padMaterial:5},{padGrain:101}])
+    assert.equal(validDockState(snapshot(values)),false);
   assert.equal(validDockState(snapshot({launchpadEnabled:0})),false);
   assert.equal(reduce(initialState(),{type:'host',message:snapshot({launchpadEnabled:false})}).dock.launchpadEnabled,false);
   const toggle=page=>page.match(/<[^>]*data-action="dock-system-tray"[^>]*>/)?.[0]||'';
@@ -228,11 +246,11 @@ test('Dock sidebar has distinct localized navigation and the generated icon fami
   try {
     for(const language of ['zh-CN','en']){
       setLanguage(language);
-      for(const tab of ['dock','settings','details']){
+      for(const tab of ['dock','launchpad','settings','details']){
         const html=dockPage(state,tab);
         const nav=html.match(/<nav[^>]*role="tablist"[^>]*>([\s\S]*?)<\/nav>/)?.[1]||'';
         assert.deepEqual([...nav.matchAll(/data-tab="([^"]+)"/g)].map(match=>match[1]),
-          ['dock','settings','details']);
+          ['dock','launchpad','settings','details']);
         assert.deepEqual([...nav.matchAll(/aria-selected="true" data-tab="([^"]+)"/g)].map(match=>match[1]),[tab]);
         for(const [key,icon] of [['dock','dock'],['settings','settings']]){
           const button=nav.match(new RegExp(`<button[^>]*data-tab="${key}"[^>]*>([\\s\\S]*?)<\\/button>`))?.[1]||'';
@@ -241,7 +259,7 @@ test('Dock sidebar has distinct localized navigation and the generated icon fami
         }
         assert.match(nav,/data-tab="settings"[^>]*>[\s\S]*settings-(?:default|selected)-24\.png[\s\S]*data-tab="details"/,
           'the existing settings gear remains immediately above Details');
-        assert.doesNotMatch(nav,/data-tab="launchpad"/);
+        assert.match(nav,/data-tab="launchpad"/);
         assert.doesNotMatch(nav,language==='en'?/Control center/:/控制中心/);
       }
     }

@@ -14,3 +14,9 @@ LumeSetup-*.exe
 *.p12
 .env
 .env.local
+
+Sean-demo-Setup-*.exe
+Sean-demo-stage*/
+
+/runtime/
+/dist/

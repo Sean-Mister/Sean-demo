@@ -232,6 +232,7 @@ struct DockSession::Impl {
     std::array<ArtworkSlot, static_cast<std::size_t>(Artwork::Count)> artwork;
     std::filesystem::path artworkDirectory;
     std::shared_ptr<std::atomic_bool> iconNotificationPending=std::make_shared<std::atomic_bool>(false);
+    bool wechatAttention=false;
     std::vector<std::unique_ptr<DockWindow>> docks;
     std::vector<DisplayMonitor> screens, projected;
     ULONGLONG checkedScreens = 0;
@@ -265,7 +266,7 @@ struct DockSession::Impl {
                     const HWND window = options.managerWindow();
                     std::vector<dock::ProgramWindow> result;
                     if (window && IsWindowVisible(window))
-                        result.push_back({target, "Lume", reinterpret_cast<std::uint64_t>(window), IsIconic(window) != FALSE});
+                        result.push_back({target, "Sean-demo", reinterpret_cast<std::uint64_t>(window), IsIconic(window) != FALSE});
                     return result;
                 }
                 return dock_sources::ProgramWindowsFor(target);
@@ -279,7 +280,7 @@ struct DockSession::Impl {
                 // Running entries represent windows; only explicit pins are
                 // real references the user can drag to the Recycle Bin.
                 return item.kind == dock::Kind::Pinned && QueueRecycle(slot, {item.path}, bin.path);
-            }};
+            }, [this]{return wechatAttention;}};
     }
     std::vector<DisplayMonitor> ReadScreens() const {
         return options.monitors ? options.monitors() : ConnectedDisplayMonitors();
@@ -526,6 +527,20 @@ struct DockSession::Impl {
         if (!files.Rename(temporary, path)) return failed();
         return true;
     }
+    struct PanelMaterial { bool frosted, transparent, acrylic; };
+    static PanelMaterial LaunchpadMaterial(const dock::Preferences& value) {
+        switch (value.panel.padMaterial) {
+        case 1: return {false, true, false};   // solid foreground fill, no glass behind it
+        case 2: return {false, false, true};
+        case 3: return {true, false, false};
+        case 4: return {false, false, false};
+        default: return {value.frosted, value.transparent, value.acrylic};
+        }
+    }
+    void PrepareLaunchpad() {
+        const auto m = LaunchpadMaterial(prefs);
+        launchpad.Prepare(ActiveDock().ScreenBounds(), m.frosted, prefs.edge, m.transparent, m.acrylic);
+    }
     static DockAppearance Look(const dock::Preferences& value) {
         DockAppearance look;
         look.frosted = value.frosted;
@@ -535,6 +550,9 @@ struct DockSession::Impl {
         look.reflection = value.reflection;
         look.reflectionRatio = value.reflectionRatio;
         look.reflectionTransparency = value.reflectionTransparency;
+        look.dividerLength = value.dividerLength;
+        look.dividerColor = value.dividerColor;
+        look.dividerTransparency = value.dividerTransparency;
         look.iconScale = value.iconScale;
         look.position = value.position;
         look.positionMode = value.positionMode;
@@ -548,6 +566,9 @@ struct DockSession::Impl {
         value.frosted = value.transparent = value.acrylic = value.reflection = false;
         value.reflectionRatio = dock::DefaultReflectionRatio;
         value.reflectionTransparency = dock::DefaultReflectionTransparency;
+        value.dividerLength = dock::DefaultDividerLength;
+        value.dividerColor = dock::DefaultDividerColor;
+        value.dividerTransparency = dock::DefaultDividerTransparency;
         value.showRunning = true;
         value.animation = false;
         value.animateRestore = value.animateLaunch = value.animateClose = true;
@@ -563,6 +584,7 @@ struct DockSession::Impl {
         value.positionOffset = dock::DefaultPositionOffset;
         value.bottomOffset = dock::DefaultBottomOffset;
         value.iconSpacing = dock::DefaultIconSpacing;
+        value.panel = {};
         value.launchpadScale=dock::DefaultLaunchpadScale;
         value.launchpadIconScale=dock::DefaultLaunchpadIconScale;
         value.launchpadMaximized = false;
@@ -590,12 +612,22 @@ struct DockSession::Impl {
             {"reflection", prefs.reflection}, {"showRunning", prefs.showRunning}, {"runningPreview", prefs.runningPreview},
             {"animation",prefs.animation},{"animateRestore",prefs.animateRestore},{"animateLaunch",prefs.animateLaunch},
             {"animateClose",prefs.animateClose},{"animationDuration",prefs.animationDuration}, {"iconScale", prefs.iconScale},
+            {"dividerLength", prefs.dividerLength}, {"dividerColor", prefs.dividerColor},
+            {"dividerTransparency", prefs.dividerTransparency},
             {"reflectionRatio", prefs.reflectionRatio}, {"reflectionTransparency", prefs.reflectionTransparency},
             {"systemTray", dock::SystemTrayAvailable && prefs.controlCenter},
             {"showNotificationArea", prefs.showNotificationArea},
             {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
             {"summonHotkeyRegistered",summonHotkeyRegistered},
+            {"padMaterial",prefs.panel.padMaterial},
+            {"padColor",prefs.panel.padColor},
+            {"padTransparency",prefs.panel.padTransparency},
+            {"padIntensity",prefs.panel.padIntensity},
+            {"padBlur",prefs.panel.padBlur},
+            {"padGrain",prefs.panel.padGrain},
+            {"padCategories",prefs.panel.padCategories},
+            {"padReverse",prefs.panel.padReverse},
             {"launchpadScale",prefs.launchpadScale},{"launchpadIconScale",prefs.launchpadIconScale},
             {"launchpadMaximized",prefs.launchpadMaximized},{"launchpadRemoved",prefs.removed.size()},
             {"position", prefs.position},
@@ -730,7 +762,7 @@ struct DockSession::Impl {
         // and collections on the left.
         const bool managerOpen = managerVisible && managerVisible();
         if (managerOpen && options.managerWindow && !lumePath.empty())
-            running.push_back({lumePath, "Lume", false, reinterpret_cast<std::uint64_t>(options.managerWindow())});
+            running.push_back({lumePath, "Sean-demo", false, reinterpret_cast<std::uint64_t>(options.managerWindow())});
         auto next = dock::DockItemsFor(prefs, targets, running, pathKey, lumePath, managerOpen, collectionTargets);
         for (auto& item : next)
             if (item.kind == dock::Kind::Lume) item.running = managerOpen;
@@ -987,7 +1019,7 @@ struct DockSession::Impl {
         if (self && message == WM_TIMER && w == PrepareTimer) {
             KillTimer(hwnd, PrepareTimer);
             if (!self->gameIdle && self->Running() && self->prefs.launchpadEnabled) {
-                self->launchpad.Prepare(self->ActiveDock().ScreenBounds(), self->prefs.frosted, self->prefs.edge, self->prefs.transparent, self->prefs.acrylic);
+                self->PrepareLaunchpad();
                 self->UpdateIcons();
             }
             return 0;
@@ -1023,7 +1055,9 @@ struct DockSession::Impl {
         ready = true;
         if (!Refresh(true)) return false;
         if (value.launchpadEnabled) {
-            launchpad.SetMaterial(value.frosted, value.transparent, value.acrylic);
+            const auto panelMaterial = LaunchpadMaterial(value);
+            launchpad.SetPanelStyle(value.panel);
+            launchpad.SetMaterial(panelMaterial.frosted, panelMaterial.transparent, panelMaterial.acrylic);
             collectionPopup.SetMaterial(value.frosted, value.transparent, value.acrylic);
             if (!launchpad.SetAppearance(value.launchpadScale, value.launchpadIconScale)) {
                 diag::Log("dock", "launchpad appearance failed");
@@ -1200,7 +1234,8 @@ struct DockSession::Impl {
         if (!prefs.launchpadEnabled || !ActiveDock().Visible()) return false;
         collectionPopup.Hide();
         if (launchpad.Visible()) { launchpad.Hide(); return true; }
-        if (launchpad.Show(ActiveDock().ScreenBounds(), prefs.frosted, prefs.edge, prefs.transparent, prefs.acrylic)) return true;
+        const auto panelMaterial = LaunchpadMaterial(prefs);
+        if (launchpad.Show(ActiveDock().ScreenBounds(), panelMaterial.frosted, prefs.edge, panelMaterial.transparent, panelMaterial.acrylic)) return true;
         error = "launchpad"; Changed(false);
         return false;
     }
@@ -1292,7 +1327,11 @@ struct DockSession::Impl {
                 item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
             ActiveDock().RecordAppClick(index, target);
             if (!dock_sources::ActivateProgram(target,prefs.animation)) {
-                if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
+                const auto codexPackage=target.find("\\OpenAI.Codex_")!=std::string::npos &&
+                    target.find("\\ChatGPT.exe")!=std::string::npos;
+                if (codexPackage) ShellExecuteW(nullptr,L"open",
+                    L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App",nullptr,nullptr,SW_SHOWNORMAL);
+                else if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
                 else OpenDesktopApplication(OrganizerWide(item.path));
             }
             SetTimer(helper, SettleTimer, 600, nullptr);
@@ -1678,7 +1717,7 @@ struct DockSession::Impl {
         if (onDock && dock::PinCollection(next, id, pathKey) != dock::Change::Changed) return;
         if (!Apply(std::move(next))) { Changed(false); return; }
         Changed(true);
-        launchpad.Refresh();
+        launchpad.Refresh(!onDock);  // Reveal the new first tile even from a filtered page.
     }
     void DeleteCollection(const std::string& id) {
         auto next = prefs;
@@ -1852,7 +1891,7 @@ struct DockSession::Impl {
         if (change == dock::Change::Limit) { error = "limit"; Changed(false); return; }
         if (change != dock::Change::Changed) return;
         Update(next);
-        launchpad.Refresh();
+        launchpad.Refresh(true);
         UpdateIcons();
     }
     std::optional<std::wstring> HandlePage(ui::PageCommand command) {
@@ -1904,6 +1943,35 @@ struct DockSession::Impl {
         }
         if (command >= PageCommand::DockPositionOffsetFirst && command <= PageCommand::DockPositionOffsetLast) {
             next.positionOffset = numeric - static_cast<int>(PageCommand::DockPositionOffsetFirst);
+            const bool saved = Apply(next); return State(saved, saved);
+        }
+        if (command >= PageCommand::DockPadMaterialFirst && command <= PageCommand::DockPadReset) {
+            if (command <= PageCommand::DockPadMaterialLast)
+                next.panel.padMaterial = numeric - static_cast<int>(PageCommand::DockPadMaterialFirst);
+            else if (command <= PageCommand::DockPadColorLast)
+                next.panel.padColor = numeric - static_cast<int>(PageCommand::DockPadColorFirst);
+            else if (command <= PageCommand::DockPadTransparencyLast)
+                next.panel.padTransparency = numeric - static_cast<int>(PageCommand::DockPadTransparencyFirst);
+            else if (command <= PageCommand::DockPadIntensityLast)
+                next.panel.padIntensity = numeric - static_cast<int>(PageCommand::DockPadIntensityFirst);
+            else if (command <= PageCommand::DockPadBlurLast)
+                next.panel.padBlur = numeric - static_cast<int>(PageCommand::DockPadBlurFirst);
+            else if (command <= PageCommand::DockPadGrainLast)
+                next.panel.padGrain = numeric - static_cast<int>(PageCommand::DockPadGrainFirst);
+            else if (command <= PageCommand::DockPadCategoriesLast)
+                next.panel.padCategories = numeric - static_cast<int>(PageCommand::DockPadCategoriesFirst);
+            else if (command <= PageCommand::DockPadReverseLast)
+                next.panel.padReverse = numeric - static_cast<int>(PageCommand::DockPadReverseFirst);
+            else next.panel = {};
+            const bool saved = Apply(next); return State(saved, saved);
+        }
+        if (command >= PageCommand::DockDividerLengthFirst && command <= PageCommand::DockDividerColorLast) {
+            if (command <= PageCommand::DockDividerLengthLast)
+                next.dividerLength = numeric - static_cast<int>(PageCommand::DockDividerLengthFirst);
+            else if (command <= PageCommand::DockDividerTransparencyLast)
+                next.dividerTransparency = numeric - static_cast<int>(PageCommand::DockDividerTransparencyFirst);
+            else
+                next.dividerColor = numeric - static_cast<int>(PageCommand::DockDividerColorFirst);
             const bool saved = Apply(next); return State(saved, saved);
         }
         if (command >= PageCommand::DockReflectionRatioFirst && command <= PageCommand::DockReflectionRatioLast) {
@@ -2012,6 +2080,18 @@ bool DockSession::Running() const { return impl_->Running(); }
 HWND DockSession::Handle() const { return impl_->ActiveDock().Handle(); }
 void DockSession::SetGameIdle(bool idle) { impl_->SetGameIdle(idle); }
 void DockSession::Refresh() { impl_->Refresh(); }
+void DockSession::SetWeChatAttention(bool on) {
+    if (impl_->wechatAttention==on || impl_->stopped) return;
+    impl_->wechatAttention=on;
+    for (auto& target:impl_->docks) if(target->Visible()) target->RequestPaint();
+}
+void DockSession::OpenTopControls(RECT anchor) {
+    if (impl_->stopped) return;
+    if (impl_->ActiveDock().Handle())
+        impl_->controlCenter.Toggle(impl_->instance, impl_->ActiveDock().Handle(), anchor,
+                                    impl_->ControlCenterLook(), dock::Edge::Top);
+    else ShellExecuteW(nullptr,L"open",L"ms-settings:",nullptr,nullptr,SW_SHOWNORMAL);
+}
 bool DockSession::ToggleLaunchpad() { return impl_->ToggleLaunchpad(); }
 const dock::Preferences& DockSession::Snapshot() const { return impl_->prefs; }
 void DockSession::Shutdown() { impl_->Shutdown(); }

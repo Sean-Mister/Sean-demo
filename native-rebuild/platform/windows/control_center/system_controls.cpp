@@ -344,7 +344,7 @@ HWND Win10Chevron() {
     // IsWindowVisible also tests the parent, which Lume may have hidden.
     return button && (GetWindowLongPtrW(button,GWL_STYLE)&WS_VISIBLE) ? button : nullptr;
 }
-// Windows 11: the chevron is the leftmost SystemTray.NormalButton and, unlike
+// Windows 11: the chevron is the leftmost NormalButton or AccentButton and, unlike
 // app icons, has no Image child. Language independent.
 com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     // Explorer creates the overflow lazily. Its absence before the first click
@@ -362,9 +362,13 @@ com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     VARIANT name;
     VariantInit(&name);
     name.vt = VT_BSTR;name.bstrVal = SysAllocString(L"SystemTray.NormalButton");
-    com_ptr<IUIAutomationCondition> byClass, image;
-    automation->CreatePropertyCondition(UIA_ClassNamePropertyId, name, byClass.put());
+    com_ptr<IUIAutomationCondition> byClass, normal, accent, image;
+    automation->CreatePropertyCondition(UIA_ClassNamePropertyId, name, normal.put());
     VariantClear(&name);
+    name.vt=VT_BSTR;name.bstrVal=SysAllocString(L"SystemTray.AccentButton");
+    automation->CreatePropertyCondition(UIA_ClassNamePropertyId,name,accent.put());
+    VariantClear(&name);
+    if(normal && accent)automation->CreateOrCondition(normal.get(),accent.get(),byClass.put());
     VARIANT type;
     VariantInit(&type);
     type.vt = VT_I4;type.lVal = UIA_ImageControlTypeId;
@@ -392,7 +396,14 @@ com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
         for(const auto& [left,button]:candidates){
             if(GetTickCount64()-started>=700)break;
             com_ptr<IUIAutomationElement> child;
-            if(FAILED(button->FindFirst(TreeScope_Descendants,image.get(),child.put()))||child)continue;
+            BSTR label=nullptr;button->get_CurrentName(&label);
+            const std::wstring text=label?label:L"";SysFreeString(label);
+            const bool chevron=text.find(L"隐藏的图标")!=std::wstring::npos ||
+                text.find(L"隐藏图标")!=std::wstring::npos || text.find(L"hidden icons")!=std::wstring::npos ||
+                text.find(L"Hidden icons")!=std::wstring::npos;
+            BSTR id=nullptr;button->get_CurrentAutomationId(&id);
+            const bool appButton=id && wcscmp(id,L"NotifyItemIcon")==0;SysFreeString(id);
+            if(appButton || (!chevron && (FAILED(button->FindFirst(TreeScope_Descendants,image.get(),child.put()))||child)))continue;
             com_ptr<IUIAutomationInvokePattern> invoke;
             if(SUCCEEDED(button->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(invoke.put())))&&invoke)return invoke;
         }

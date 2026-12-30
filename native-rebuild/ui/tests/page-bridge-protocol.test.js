@@ -28,7 +28,7 @@ const dropMessages = ['v1|wallpaper|dropFiles', 'v1|music|dropFiles'];
 const hostAccepts = message => exact.has(message) || numeric.some(({prefix, min, max}) => {
   if (!message.startsWith(prefix)) return false;
   const digits = message.slice(prefix.length);
-  if (!/^(0|[1-9]\d{0,3})$/.test(digits)) return false;
+  if (!/^(0|[1-9]\d{0,7})$/.test(digits)) return false;
   const value = Number(digits);
   if (value < min || value > max) return false;
   if (prefix === 'v1|dock|summonShortcut|') return hostSummonShortcut(value);
@@ -69,16 +69,18 @@ test('every exact host command can be sent by the page', () => {
 test('numeric ranges agree at and beyond both ends', () => {
   for (const {prefix, min, max} of numeric) {
     // Per-style settings carry an extra word: v1|spectrum|blocks|barWidth|9.
+    // The style selects emit strings; numeric sliders emit numbers.
+    const asControlValue = ['v1|pomodoro|style|','v1|countdown|style|','v1|moments|style|'].includes(prefix) ? String : Number;
     const words = prefix.split('|').slice(1, -1);
     if (words[0] === 'radial' || prefix === 'v1|dock|summonShortcut|') continue;  // checked value by value below
     for (const value of [min, max]) {
-      const message=pageSends([...words, value]);
+      const message=pageSends([...words, asControlValue(value)]);
       if(prefix==='v1|dynamicIsland|expandedLayout|') {
         assert.equal(message!==null,validExpandedLayout(value),prefix+value);
         if(message!==null)assert.equal(hostAccepts(message),true,message);
       } else assert.equal(message,prefix+value,prefix+value);
     }
-    for (const value of [min - 1, max + 1]) assert.equal(pageSends([...words, value]), null, prefix + value);
+    for (const value of [min - 1, max + 1]) assert.equal(pageSends([...words, asControlValue(value)]), null, prefix + value);
   }
 });
 
@@ -136,7 +138,9 @@ test('settings page controls use the host ranges', () => {
   const expect = (where, prefix, min, max) => found.push({where, prefix, actual: [Number(min), Number(max)]});
   const dock = read('dock.js'), organizer = read('organizer.js'), minimize = read('minimize.js'),
     icons = read('desktop-icons.js'), controls = read('component-settings-commands.js');
-  const dockKey = {'dock-icon-scale': 'iconScale', 'dock-bottom-offset': 'bottomOffset', 'dock-icon-spacing': 'iconSpacing',
+  const dockKey = {'dock-animation-duration':'animationDuration','dock-icon-scale': 'iconScale', 'dock-bottom-offset': 'bottomOffset', 'dock-icon-spacing': 'iconSpacing',
+    'dock-pad-transparency':'padTransparency','dock-pad-intensity':'padIntensity','dock-pad-blur':'padBlur','dock-pad-grain':'padGrain',
+    'dock-divider-length':'dividerLength','dock-divider-transparency':'dividerTransparency',
     'dock-position-offset': 'positionOffset', 'dock-reflection-ratio': 'reflectionRatio', 'dock-reflection-transparency': 'reflectionTransparency',
     'dock-launchpad-scale': 'launchpadScale', 'dock-launchpad-icon-scale': 'launchpadIconScale'};
   for (const m of dock.matchAll(/rangeControl\('([\w-]+)',t\([^)]*\),[^,]+,(\d+),(\d+),/g))

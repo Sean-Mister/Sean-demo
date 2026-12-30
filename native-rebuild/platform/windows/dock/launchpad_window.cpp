@@ -1,5 +1,6 @@
 #include "platform/windows/material/acrylic_background.h"
 #include "platform/windows/dock/launchpad_window.h"
+#include "core/dock/launchpad_navigation.h"
 #include "platform/windows/dock/dock_popup_bounds.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/lume_window_ids.h"
@@ -289,6 +290,34 @@ struct LaunchpadWindow::Impl {
     COLORREF matte = 0;
     ULONG watch = 0;
     int page = 0, hover = -1;
+    // Standalone windows follow Show() and LayoutFor() until a profile is supplied.
+    dock::LaunchpadStyle panelStyle = [] {
+        dock::LaunchpadStyle style;
+        style.padMaterial = 0;
+        style.padCategories = 0;
+        return style;
+    }();
+    dock::PageGesture swipe;
+    dock::Category category = dock::Category::All;
+    std::map<std::string, dock::Category> categories;
+    int categoryPress = -1;
+    // When the lens is translucent, keep icons in the foreground surface.
+    // The combined glass timeline would fade them with the background.
+    bool SeparateGlass() const {
+        return !compact && panelStyle.padMaterial >= 3 && panelStyle.padTransparency > 0;
+    }
+    bool CategoryBar() const { return panelStyle.padCategories && !compact && !collectionView; }
+    bool Filtered() const { return CategoryBar() && category != dock::Category::All; }
+    static constexpr int CategoryCount = static_cast<int>(dock::Category::Count);
+    WidgetRect CategoryBox(int i) const {
+        const float step = std::min(81.f, (width - 52.f) / CategoryCount);
+        return {(width - step * CategoryCount) / 2 + step * i + 1, Full() ? 96.f : 68.f, step - 2, 26.f};
+    }
+    void Wheel(bool across, int delta) {
+        if (!visible || modal || composing || renaming || collectionClosing || dragged >= 0 || pressed >= 0) return;
+        const int step = swipe.Feed(across, delta, GetTickCount(), panelStyle.padReverse != 0);
+        if (step) Turn(step);
+    }
     HitKind hoverKind = HitKind::None;
     std::string query;
     std::wstring typed;  // keys pressed before the search field appears
@@ -638,7 +667,18 @@ struct LaunchpadWindow::Impl {
     Impl(HINSTANCE i, LaunchpadPorts p, Presentation presentation)
         : compact(presentation == Presentation::CollectionPopup), instance(i), ports(std::move(p)) {}
     ~Impl() { Stop(); }
-    Layout CurrentLayout() const { return compact ? PopupLayoutFor(width, height) : LayoutFor(width, height, collectionView,iconScale,Full()); }
+    Layout CurrentLayout() const {
+        auto layout = compact ? PopupLayoutFor(width, height) : LayoutFor(width, height, collectionView,iconScale,Full());
+        if (CategoryBar()) {
+            const float inset = Full() ? 24.f : 22.f;
+            layout.grid.y += inset;
+            layout.grid.height = std::max(60.f, layout.grid.height - inset);
+            const float icon = IconSize * static_cast<float>(std::clamp(iconScale, 50, 120)) / 100;
+            layout.rows = std::clamp(static_cast<int>(layout.grid.height / (icon + (Full() ? 64 : 38))),
+                                     1, Full() ? MaximizedRows : dock::Rows);
+        }
+        return layout;
+    }
     WidgetRect TitleField() const { return compact ? CurrentLayout().search : WidgetRect{width / 2 - 120, height - 44, 240, 30}; }
     bool SearchReady() const {
         return visible && !closing && !renaming && !presenceMoving && !collectionMoving && !collectionClosing &&
@@ -816,6 +856,12 @@ struct LaunchpadWindow::Impl {
     }
     void Filter() {
         shown = ports.filter ? ports.filter(all, query) : all;
+        if (Filtered()) {
+            shown.erase(std::remove_if(shown.begin(), shown.end(), [&](const auto& entry) {
+                const auto found = categories.find(entry.path);
+                return found == categories.end() || found->second != category;
+            }), shown.end());
+        }
         page = std::clamp(page, 0, Pages() - 1);
         hover = -1;
     }
@@ -825,6 +871,16 @@ struct LaunchpadWindow::Impl {
         // pointer; apply it once the drag ends.
         if (dragged >= 0) { refreshPending = true; return; }
         all = ports.entries ? ports.entries() : std::vector<dock::Entry>{};
+        categories.clear();
+        if (CategoryBar()) {
+            for (const auto& entry : all) {
+                // Resolve directories once per inventory refresh, never on a keypress or animation frame.
+                const auto attrs = entry.collection ? INVALID_FILE_ATTRIBUTES :
+                    GetFileAttributesW(OrganizerWide(entry.path).c_str());
+                categories[entry.path] = dock::ClassifyEntry(entry.path, entry.collection,
+                    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            }
+        }
         Filter();
     }
     void SetCollectionView(std::string id, std::string title) {
@@ -865,7 +921,7 @@ struct LaunchpadWindow::Impl {
                 ? nullptr : std::make_shared<const WidgetBitmap>(std::move(blurred));
             collectionExpand = {0, 0};
             collectionFrom = {width / 2, height / 2, 1, 1};
-            const auto mainLayout = LayoutFor(width, height, false,iconScale);
+            const auto mainLayout = CurrentLayout();
             const auto entries = PageEntries();
             for (std::size_t i = 0; i < entries.size(); ++i) {
                 if (!entries[i].collection || entries[i].collectionId != id) continue;
@@ -1131,7 +1187,7 @@ struct LaunchpadWindow::Impl {
         openingPainted = false;
         // Reopened while still closing on the glass: continue from where the close
         // is now, on a fresh opening timeline (the close's must not play on).
-        const bool resume = !transparent && !acrylic && !prepareOnly && closing && closeStage && !reducedMotion &&
+        const bool resume = !transparent && !acrylic && !SeparateGlass() && !prepareOnly && closing && closeStage && !reducedMotion &&
                             material.State() == WidgetMaterialState::Ready;
         // Continue from the state the glass shows at the next refresh, not from the
         // springs here, which trail the screen by a frame or two.
@@ -1140,7 +1196,10 @@ struct LaunchpadWindow::Impl {
         timeline.clear();
         timelineSprings.clear();
         closeStage = pendingClose = false;
+        swipe = {};
+        categoryPress = -1;
         if (!closing) {
+            category = dock::Category::All;
             query.clear();
             typed.clear();
             page = 0;
@@ -1170,7 +1229,7 @@ struct LaunchpadWindow::Impl {
         // With warm glass the stage starts now, during the invisible hold, so its
         // one-off set-up (content upload, buffers, sampled scene) never costs a
         // frame of the visible motion.
-        stage = !transparent && !acrylic && !started && !closing && material.State() == WidgetMaterialState::Ready;
+        stage = !transparent && !acrylic && !SeparateGlass() && !started && !closing && material.State() == WidgetMaterialState::Ready;
         stageForeground = stageHandoff = false;
         if (resume) started = stage = true;  // the glass is live: no hold
         presenceMoving = !started || resume;
@@ -1229,7 +1288,7 @@ struct LaunchpadWindow::Impl {
         FinishDragDiagnostics("hidden");
         if (tracingDrag) FlushDragDiagnostics();
         stage = stageForeground = stageHandoff = false;
-        closeStage = !transparent && !acrylic && !reducedMotion && window && material.State() == WidgetMaterialState::Ready;
+        closeStage = !transparent && !acrylic && !SeparateGlass() && !reducedMotion && window && material.State() == WidgetMaterialState::Ready;
         closeStageFrames = 0;
         // The close timeline is built in Compose, right before it reaches the glass:
         // the paint below can take a frame or two, and a close timed from here would
@@ -1355,7 +1414,7 @@ struct LaunchpadWindow::Impl {
             if (!status.failed && !status.frameReady && now < holdUntil) return true;
             started = true;
             if (!stage) {
-                stage = !transparent && !acrylic && !reducedMotion && !preparing && material.State() == WidgetMaterialState::Ready;
+                stage = !transparent && !acrylic && !SeparateGlass() && !reducedMotion && !preparing && material.State() == WidgetMaterialState::Ready;
                 stageForeground = stageHandoff = false;
             }
             if (stage) BuildTimeline(false);
@@ -1412,7 +1471,17 @@ struct LaunchpadWindow::Impl {
         const auto layout = CurrentLayout();
         if(acrylic){
             const POINT origin{final.left,final.top};
-            PaintAcrylic(*canvas,window,glass_scope::Dock,{0,0,width,height},Radius(),&origin);
+            if (!compact && panelStyle.padMaterial == 2) {
+                const AcrylicSettings pane{static_cast<unsigned>(panelStyle.padColor),
+                    static_cast<unsigned>(panelStyle.padIntensity), static_cast<unsigned>(panelStyle.padBlur),
+                    static_cast<unsigned>(panelStyle.padGrain)};
+                PaintAcrylic(*canvas, window, glass_scope::None, {0,0,width,height}, Radius(), &origin, 0, 0, 0,
+                             &pane, (100 - panelStyle.padTransparency) / 100.f);
+            } else PaintAcrylic(*canvas,window,glass_scope::Dock,{0,0,width,height},Radius(),&origin);
+        } else if (!compact && panelStyle.padMaterial != 0) {
+            const float amount = (100 - panelStyle.padTransparency) / 100.f;
+            canvas->Rounded({0,0,width,height}, Radius(), static_cast<unsigned>(panelStyle.padColor),
+                            amount * (panelStyle.padMaterial == 1 ? 1.f : .32f));
         }
         if (collectionView && !compact) {
             if (collectionSharp) canvas->ImageFrame(collectionSharp, {0, 0, width, height}, 1 - alpha);
@@ -1476,10 +1545,26 @@ struct LaunchpadWindow::Impl {
                 else canvas->Text(collectionView ? L"搜索当前收纳" : L"搜索桌面项目", text, 14 * s, 0xffffff, .55f * alpha);
             }
         }
+        if (CategoryBar()) {
+            static constexpr const wchar_t* names[] = {
+                L"全部", L"应用", L"文件夹", L"文档", L"图片", L"收纳", L"其他"
+            };
+            static_assert(std::size(names) == CategoryCount);
+            const auto a = CategoryBox(0), b = CategoryBox(CategoryCount - 1);
+            canvas->Rounded({a.x - 4, a.y - 3, b.x + b.width - a.x + 8, a.height + 6}, 16, 0x080a10, .36f);
+            for (int i = 0; i < CategoryCount; ++i) {
+                auto box = CategoryBox(i);
+                const bool selected = static_cast<int>(category) == i;
+                if (selected || (hoverKind == HitKind::Category && hover == i))
+                    canvas->Rounded(box, 13, 0xffffff, selected ? .92f : .13f);
+                canvas->Text(names[i], box, std::min(13.f, box.width / 3.4f), selected ? 0x171922 : 0xffffff,
+                             selected ? 1.f : .91f, false, WidgetTextAlign::Center);
+            }
+        }
         // Items; the dragged one floats above the rest.
         const auto items = PageEntries();
         if (items.empty())
-            canvas->Text(!query.empty() ? L"没有找到匹配的项目" : collectionView ? L"这个收纳还是空的" : L"桌面上没有项目",
+            canvas->Text(!query.empty() ? L"没有找到匹配的项目" : collectionView ? L"这个收纳还是空的" : Filtered() ? L"这个分类下暂无项目" : L"桌面上没有项目",
                          R(layout.grid), 15 * s, 0xffffff, .6f, false, WidgetTextAlign::Center);
         int floating = -1;
         for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1656,7 +1741,7 @@ struct LaunchpadWindow::Impl {
         p.size = sizeof(p);
         p.owner = window;
         p.frosted = frosted;
-        p.studioScope = lume::platform::windows::glass_scope::Dock; // Part of the Dock: one glass with it.
+        p.studioScope = !compact && panelStyle.padMaterial != 0 ? glass_scope::None : glass_scope::Dock;
         // Frosted: exactly the desktop widgets' material profile, so the
         // launchpad and the widgets cannot drift apart. Liquid glass ignores
         // the profile.
@@ -1743,6 +1828,8 @@ struct LaunchpadWindow::Impl {
                 p.timelineStart = timelineStart;
             }
         }
+        if (SeparateGlass() && !glassContent)
+            p.opacity *= (100 - panelStyle.padTransparency) / 100.f;
         SubmitMaterial(material, p, lastMaterial);
         return true;
     }
@@ -1911,7 +1998,14 @@ struct LaunchpadWindow::Impl {
             for (const auto& path : order)
                 for (const auto& entry : shown)
                     if (entry.path == path) { arranged.push_back(entry); break; }
-            all = arranged;
+            if (Filtered()) {
+                // Keep the slots of items in other categories exactly where they were.
+                std::size_t index = 0;
+                for (auto& item : all)
+                    if (categories.at(item.path) == category && index < arranged.size()) item = arranged[index++];
+                order.clear();
+                for (const auto& item : all) order.push_back(item.path);
+            } else all = std::move(arranged);
             Filter();
             if (ports.arrange) ports.arrange(order);
         }
@@ -2167,7 +2261,9 @@ struct LaunchpadWindow::Impl {
         // Enter/Escape were handled on key-down. Their queued characters must
         // not edit the restored search text after ending an inline rename.
         if (message == WM_CHAR && (w == L'\r' || w == VK_ESCAPE)) return 0;
-        if (message == WM_MOUSEWHEEL) { self->Turn(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; }
+        if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+            self->Wheel(message == WM_MOUSEHWHEEL, GET_WHEEL_DELTA_WPARAM(w)); return 0;
+        }
         if (message == WM_IME_STARTCOMPOSITION) self->composing = true;
         if (message == WM_IME_ENDCOMPOSITION) self->composing = false;
         if (message == WM_KEYDOWN && !self->composing) {
@@ -2210,6 +2306,8 @@ struct LaunchpadWindow::Impl {
     float LayoutY(LPARAM l) const { return static_cast<float>(GET_Y_LPARAM(l)) * 96 / dpi / Scale(); }
     HitResult HitAt(LPARAM data) const {
         if (collectionClosing || (collectionView && collectionExpand.value < .95f)) return {};
+        if (CategoryBar()) for (int i = 0; i < CategoryCount; ++i)
+            if (Inside(CategoryBox(i), LayoutX(data), LayoutY(data))) return {HitKind::Category, i};
         return Hit(CurrentLayout(), PageEntries().size(), page, Pages(), LayoutX(data), LayoutY(data), collectionView);
     }
     void Modal(const std::function<void()>& action) {
@@ -2412,10 +2510,12 @@ struct LaunchpadWindow::Impl {
         case WM_MOUSELEAVE:
             if (self->dragged < 0) { self->hoverKind = HitKind::None; self->hover = -1; self->Animate(); self->Paint(); }
             return 0;
-        case WM_MOUSEWHEEL: if (self->visible) self->Turn(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+            self->Wheel(message == WM_MOUSEHWHEEL, GET_WHEEL_DELTA_WPARAM(w)); return 0;
         case WM_LBUTTONDOWN: {
             if (!self->visible) return 0;
             const auto hit = self->HitAt(l);
+            self->categoryPress = hit.kind == HitKind::Category ? hit.index : -1;
             self->pressed = hit.kind == HitKind::Item ? self->page * self->PageSize() + hit.index : -1;
             self->pressPoint = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (self->pressed >= 0) SetCapture(hwnd);
@@ -2469,6 +2569,17 @@ struct LaunchpadWindow::Impl {
                 return 0;
             }
             const auto hit = self->HitAt(l);
+            const int categoryPress = std::exchange(self->categoryPress, -1);
+            if (hit.kind == HitKind::Category) {
+                if (hit.index == categoryPress && !self->renaming) {
+                    self->category = static_cast<dock::Category>(hit.index);
+                    self->page = 0;
+                    self->swipe = {};
+                    self->motion.clear();
+                    self->Filter(); self->Animate(); self->Paint();
+                }
+                return 0;
+            }
             if (!self->compact && self->collectionView && hit.kind == HitKind::None &&
                 self->ports.back) {
                 self->Modal([&] { self->ports.back(); });
@@ -2557,11 +2668,33 @@ bool LaunchpadWindow::Show(RECT bounds, bool frosted, dock::Edge edge, bool tran
 bool LaunchpadWindow::Prepare(RECT bounds, bool frosted, dock::Edge edge, bool transparent, bool acrylic) { return impl_->Show(bounds, frosted, transparent, true, edge, acrylic); }
 void LaunchpadWindow::Hide() { impl_->Hide(); }
 bool LaunchpadWindow::Visible() const { return impl_->visible; }
-void LaunchpadWindow::Refresh() {
+void LaunchpadWindow::Refresh(bool resetFilters) {
     if (!impl_->visible) return;
+    if (resetFilters && !impl_->collectionView && !impl_->renaming) {
+        impl_->category = dock::Category::All;
+        impl_->page = 0;
+        impl_->query.clear();
+        impl_->typed.clear();
+        impl_->swipe = {};
+        if (impl_->search) SetWindowTextW(impl_->search, L"");
+    }
     // Mid-opening, the new entries land once the glide settles (FrameMessage).
     if (impl_->clock.Running() && impl_->presenceMoving && !impl_->closing) { impl_->refreshPending = true; return; }
     impl_->Refresh(); impl_->Animate(); impl_->Paint();
+}
+void LaunchpadWindow::SetPanelStyle(const dock::LaunchpadStyle& style) {
+    if (!style.Valid() || impl_->compact) return;
+    const bool regroup = impl_->panelStyle.padCategories != style.padCategories;
+    impl_->panelStyle = style;
+    if (impl_->SeparateGlass() && impl_->stage && !impl_->closing) {
+        impl_->stage = impl_->stageForeground = impl_->stageHandoff = false;
+        impl_->timeline.clear();
+        impl_->timelineSprings.clear();
+    }
+    if (regroup) {
+        impl_->category = dock::Category::All;
+        if (impl_->visible) impl_->Refresh();
+    }
 }
 void LaunchpadWindow::SetFrosted(bool frosted) { SetMaterial(frosted, false); }
 void LaunchpadWindow::SetMaterial(bool frosted, bool transparent, bool acrylic) {

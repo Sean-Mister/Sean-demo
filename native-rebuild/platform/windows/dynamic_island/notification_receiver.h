@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "platform/windows/dynamic_island/status_badges.h"
 #include <memory>
 #include <cstdint>
 #include <deque>
@@ -13,6 +14,8 @@
 namespace lume::platform::windows {
 struct NotificationReceiverOptions {
     bool enabled = false, qq = false, wechat = false, preview = false;
+    bool codex = false, lvzhou = false, figma=false, feishu=false, wecom=false;
+    bool Any() const {return qq || wechat || codex || lvzhou || figma || feishu || wecom;}
 };
 struct NotificationReceiverState {
     // QQ: disabled, package-required, access-required, requesting, denied,
@@ -21,6 +24,7 @@ struct NotificationReceiverState {
     // disabled, starting, listening or error.
     std::string qq = "disabled", wechat = "disabled";
     bool qqRealtime = false;
+    StatusNumbers badges{},signals{};
 };
 struct ReceivedIslandNotification {
     std::string source, id;
@@ -34,7 +38,8 @@ bool IsWeChatExecutablePath(std::wstring_view path);
 bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target);
 enum class QQNotificationAccess { Unspecified, Allowed, Denied, Unavailable };
 enum class QQNotificationChannel { Disabled, System, Attention, AccessRequired, Denied, Unavailable };
-enum class NotificationOpenOrigin { Popup, History };
+StatusNumbers RunningStatusApps();
+enum class NotificationOpenOrigin { Popup, History, Strip };
 // Only existing Windows access can expose notification content. Every other
 // state uses content-free Shell attention without requesting permission.
 QQNotificationChannel SelectQQNotificationChannel(bool enabled, bool packaged,
@@ -71,6 +76,7 @@ public:
     // Restores an existing application window. A history click can also open
     // its verified Windows Start entry using locally discovered metadata.
     bool OpenApp(std::string_view source, NotificationOpenOrigin origin = NotificationOpenOrigin::Popup);
+    void ClearBadge(char key);
     void Shutdown();
 private:
     struct Impl;

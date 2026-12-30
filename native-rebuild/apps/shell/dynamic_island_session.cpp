@@ -9,6 +9,7 @@
 #include "platform/windows/dynamic_island/island_tools_data.h"
 #include "platform/windows/dynamic_island/island_preview.h"
 #include "platform/windows/dynamic_island/notification_receiver.h"
+#include "platform/windows/dynamic_island/island_status_strip.h"
 #include "platform/windows/dynamic_island/remote_message_receiver.h"
 #include "platform/windows/dynamic_island/notification_audio.h"
 #include "platform/windows/diagnostics/runtime_log.h"
@@ -128,6 +129,17 @@ struct DynamicIslandSession::Impl {
     IslandToolsPreferences toolsPreferences;
     IslandReminderScheduler reminderScheduler;
     IslandNotificationReceiver notificationReceiver;
+    struct ScreenStrip {
+        IslandStatusStrip bar;
+        StatusArrivals arrivals;
+        std::string pending;
+        RECT bounds{};
+        std::uint64_t id=0;
+    };
+    std::vector<std::unique_ptr<ScreenStrip>> strips;
+    StatusNumbers runningApps{};
+    ULONGLONG nextAppScan=0;
+    bool wechatPending=false;
     RemoteIslandMessageReceiver remoteMessageReceiver;
     struct PendingNotification { IslandNotification notice; std::uint64_t expires=0; bool deferredLogged=false; };
     std::deque<PendingNotification> pendingNotifications;
@@ -418,7 +430,7 @@ struct DynamicIslandSession::Impl {
             value==dynamic_island::ExpandedWidget::Todos||value==dynamic_island::ExpandedWidget::Clock||
             value==dynamic_island::ExpandedWidget::System||value==dynamic_island::ExpandedWidget::Countdown;
     }
-    void StopWindows() {analysisVisible=false;mirrors.clear();window.Stop();}
+    void StopWindows() {strips.clear();analysisVisible=false;mirrors.clear();window.Stop();}
     bool ProjectDisplay(const widget::Preferences& next,const IslandDisplay& value) {
         if(!next.enabled){StopWindows();return true;}
         if(screens.empty())return false;
@@ -442,7 +454,11 @@ struct DynamicIslandSession::Impl {
         for(std::size_t index=0;index<targets.size();++index){
             auto& target=index==0?window:*mirrors[index-1];
             target.SetMonitor(targets[index]);
-            if(!target.SetDisplay(released)||!target.Start(next,released))return false;
+            auto localDisplay=released;
+            // In all-screen mode keep the external island discoverable
+            // without changing the primary display's idle behavior.
+            if(value.screen==0 && !targets[index].primary)localDisplay.autoHide=false;
+            if(!target.SetDisplay(localDisplay)||!target.Start(next,localDisplay))return false;
         }
         mirrors.resize(targets.size()-1);
         RefreshAnalysisVisibility();
@@ -868,13 +884,119 @@ struct DynamicIslandSession::Impl {
         if(SetTimer(notificationWakeWindow,OffWorkTimer,delay,nullptr))offWorkTimerDue=due;
         else offWorkTimerDue=0;
     }
+    void SetWeChatPending(bool on){
+        if(wechatPending==on)return;
+        wechatPending=on;
+        if(options.wechatAttention)options.wechatAttention(on);
+        diag::Log("island-notifications",on?"wechat-indicator=on":"wechat-indicator=off");
+    }
+    void ConfigureStrip(IslandStatusStrip& topStrip){
+        topStrip.refresh=[this]{UpdateStatus(NotificationContext().locked);};
+        topStrip.invoke=[this](char key,RECT r){StatusClick(key,r);};
+        topStrip.save=[this](const std::string& order){
+            const auto command=nlohmann::json{{"version",1},{"scope","island-notifications"},
+                {"action","set"},{"key","topStrip"},{"value",order}}.dump();
+            auto reply=HandleNotifications(std::wstring(command.begin(),command.end()));
+            if(reply && options.notify)options.notify(*reply);
+        };
+    }
+    void UpdateStatus(bool locked){
+        const auto& configured=notificationPreferences.Snapshot().topStrip;
+        const bool enabled=notificationsEnabled && !configured.empty() && configured.front()!='-';
+        if(locked || !enabled || screens.empty() || !window.Handle()){
+            if(!enabled || screens.empty() || !window.Handle())strips.clear();
+            else for(auto& entry:strips){
+                entry->bar.Hide();entry->pending.clear();entry->arrivals={};
+            }
+            EachWindow([](auto& target){target.ClearSourceAlert();});
+            return;
+        }
+        const auto count=display.screen==0?std::min(screens.size(),mirrors.size()+1):std::size_t{1};
+        while(strips.size()<count){
+            auto item=std::make_unique<ScreenStrip>();
+            ConfigureStrip(item->bar);strips.push_back(std::move(item));
+        }
+        strips.resize(count);
+        auto selected=DisplayedScreen();
+        if(selected<1 || selected>static_cast<int>(screens.size()))selected=PrimaryScreen();
+        const auto context=window_layer::ReadContext();
+        const auto now=GetTickCount64();
+        const auto state=notificationReceiver.Snapshot();
+        for(std::size_t index=0;index<count;++index){
+            auto& item=*strips[index];
+            const auto& screen=screens[display.screen==0?index:static_cast<std::size_t>(selected-1)];
+            auto& target=index?*mirrors[index-1]:window;
+            if(!EqualRect(&item.bounds,&screen.bounds) || item.id!=screen.id){
+                item.bar.Stop();item.pending.clear();item.arrivals={};
+                item.bounds=screen.bounds;item.id=screen.id;
+            }
+            auto& topStrip=item.bar;
+            const bool full=window_layer::StatusCovered(screen.bounds,context);
+            const auto fresh=item.arrivals.Take(configured,state.badges,state.signals,full,now);
+            if(full){
+                topStrip.WatchWindowed(instance,screen.bounds,true);
+                for(char key:fresh)if(item.pending.find(key)==item.pending.npos)item.pending+=key;
+                while(!item.pending.empty()){
+                    const char key=item.pending.front();
+                    if(configured.find(key)==configured.npos || !state.badges[StatusKeys.find(key)]){
+                        item.pending.erase(0,1);continue;
+                    }
+                    if(target.ShowSourceAlert(key,[this,key]{StatusClick(key,{});}))item.pending.erase(0,1);
+                    break;
+                }
+                continue;
+            }
+            item.pending.clear();target.ClearSourceAlert();
+            if(!topStrip.WatchWindowed(instance,screen.bounds,false))continue;
+            const bool initial=!IsWindowVisible(topStrip.Handle());
+            if(now>=nextAppScan){runningApps=RunningStatusApps();nextAppScan=now+800;}
+            topStrip.Update(instance,screen.work,configured,state.badges,english,runningApps);
+            if(initial && IsWindowVisible(topStrip.Handle()))
+                diag::Log("island-notifications","status-strip=visible monitor="+std::to_string(screen.id));
+        }
+    }
+    void StatusClick(char key,RECT anchor){
+        if(stopped || !notificationsEnabled)return;
+        auto open=[](const wchar_t* url){ShellExecuteW(nullptr,L"open",url,nullptr,nullptr,SW_SHOWNORMAL);};
+        switch(key){
+        case 'w':case 'q':case 'd':case 'l':case 'g':case 'e':case 'x':
+            if(notificationReceiver.OpenApp(StatusSources[StatusKeys.find(key)],NotificationOpenOrigin::Strip)){
+                notificationReceiver.ClearBadge(key);
+                if(key=='w')SetWeChatPending(false);
+            }
+            break;
+        case 'v':open(L"ms-settings:sound");break;
+        case 'n':open(L"ms-settings:network-wifi");break;
+        case 'b':open(L"ms-settings:bluetooth");break;
+        case 'f':open(L"shell:MyComputerFolder");break;
+        case 's':open(L"search-ms:query=");break;
+        case 'c':if(options.openTopControls)options.openTopControls(anchor);else open(L"ms-settings:");break;
+        case '!':if(options.openReminderSettings)options.openReminderSettings();break;
+        case '-':for(char app:StatusKeys)notificationReceiver.ClearBadge(app);SetWeChatPending(false);break;
+        }
+        UpdateStatus(false);
+    }
+    void ConfigureMessages(bool enabled){
+        const auto& p=notificationPreferences.Snapshot();
+        const bool visible=!p.topStrip.empty() && p.topStrip.front()!='-';
+        const bool lvzhou=visible && p.topStrip.find('l')!=std::string::npos;
+        SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||lvzhou||
+            (p.offWorkEnabled&&p.offWorkStyle=="squidward")||options.remoteMessagesEnabled));
+        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagePreview,
+            visible && p.topStrip.find('d')!=std::string::npos,
+            lvzhou,
+            visible && p.topStrip.find('g')!=std::string::npos,
+            visible && p.topStrip.find('e')!=std::string::npos,
+            visible && p.topStrip.find('x')!=std::string::npos});
+    }
     void SyncNotifications(bool enabled,bool clear=false){
         notificationsEnabled=enabled;
         const auto& p=notificationPreferences.Snapshot();
+        if(!enabled || !p.messagesWeChat)SetWeChatPending(false);
+        if(!enabled)strips.clear();
         const bool remoteMessages=enabled&&options.remoteMessagesEnabled;
         remoteMessageReceiver.Configure(remoteMessages);
-        SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||(p.offWorkEnabled&&p.offWorkStyle=="squidward")||remoteMessages));
-        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagePreview});
+        ConfigureMessages(enabled);
         if(clear||!enabled)ClearNotifications();
         if(!enabled){auto configured=p;configured.waterEnabled=configured.standEnabled=configured.sleepEnabled=configured.offWorkEnabled=false;
             configured.weatherSevere=configured.weatherRain=configured.weatherTemperatureDrop=false;reminderScheduler.Tick(configured,NotificationContext());}
@@ -944,13 +1066,22 @@ struct DynamicIslandSession::Impl {
             }
         }
         for(auto& message:notificationReceiver.Drain()){
+            // Lvzhou wakes the dispatcher for UpdateStatus below. Each screen
+            // independently chooses its badge or its fullscreen source alert.
+            if(message.source=="lvzhou")continue;
             if(message.source=="qq"?!p.messagesQQ:!p.messagesWeChat)continue;
             const auto source=message.source;
+            // Configured applications use exactly one route. Their original
+            // payload must never queue a second capsule after fullscreen ends.
+            if(!p.topStrip.empty() && p.topStrip.front()!='-' &&
+               p.topStrip.find(source=="qq"?'q':'w')!=std::string::npos)continue;
             diag::Log("island-notifications","received source="+source);
             if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):(english?L"WeChat alert":L"微信提醒");
             if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用");
             QueueNotification({std::move(message.id),std::move(message.title),std::move(message.body),[this,source]{notificationReceiver.OpenApp(source);},source,source});
         }
+        SetWeChatPending(receiverState.badges[0]>0);
+        UpdateStatus(tick.locked);
         const auto now=Now();
         while(!pendingNotifications.empty()&&pendingNotifications.front().expires<=now){
             diag::Log("island-notifications","expired type="+pendingNotifications.front().notice.icon);
@@ -1002,7 +1133,14 @@ struct DynamicIslandSession::Impl {
         }
         auto reply=notificationPreferences.Handle(raw);if(!reply)return {};
         const auto result=nlohmann::json::parse(*reply);
-        if(result.value("saved",false)){SyncNotifications(prefs.enabled,true);SyncWeatherConsumer(prefs.enabled);}
+        if(result.value("saved",false)){
+            // Reordering status shortcuts must not interrupt an active capsule.
+            if(command.is_object() && command.contains("key") && command["key"]=="topStrip"){
+                ConfigureMessages(prefs.enabled);
+                UpdateStatus(NotificationContext().locked);
+            }
+            else {SyncNotifications(prefs.enabled,true);SyncWeatherConsumer(prefs.enabled);}
+        }
         return NotificationsState(*reply);
     }
     const char* LoadStatus()const {

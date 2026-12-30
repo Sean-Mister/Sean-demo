@@ -1,4 +1,5 @@
 #include "core/dock/dock_model.h"
+#include "core/dock/launchpad_navigation.h"
 #include "core/ui/page_bridge.h"
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,22 @@ const TextKey key = [](std::string_view text) { return Lower(text); };
 }  // namespace
 int main() {
     {
+        Check(ClassifyEntry("Path/Doc.DOCX",false,false)==Category::Documents &&
+            ClassifyEntry("file.lnk",false,false)==Category::Apps &&
+            ClassifyEntry("file.zip",false,true)==Category::Folders &&
+            ClassifyEntry("file.7Z",false,false)==Category::Other &&
+            ClassifyEntry("file.png",false,false)==Category::Pictures &&
+            ClassifyEntry("file.MP4",false,false)==Category::Other &&
+            ClassifyEntry("collection:c",true,false)==Category::Collections &&
+            ClassifyEntry("a.png/noext",false,false)==Category::Other,"classify launchpad by type");
+        PageGesture g;
+        Check(!g.Feed(true,25,50,false) && !g.Feed(false,9,53,false) &&
+              g.Feed(true,32,54,false)==1 && !g.Feed(false,120,59,false) &&
+              !g.Feed(true,120,74,false) && g.Feed(true,-120,125,false)==-1,"latch inertia and reverse");
+        Check(g.Feed(true,120,500,true)==-1 && g.Feed(false,-120,730,true)==1 &&
+              g.Feed(false,-120,749,true)==1,"reverse swipe only, retain vertical notches");
+    }
+    {
         Preferences prefs, restored;
         std::string encoded;
         prefs.screen = 2;
@@ -31,6 +48,23 @@ int main() {
         Check(!Valid(prefs, key) && !Encode(prefs, encoded), "all screens cannot carry a single panel identity");
     }
     Check(Preferences{}.reflectionTransparency == 50, "Dock reflection defaults to half opacity");
+    Preferences divider, roundTrip;
+    Check(Decode(R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[]})", divider, key) &&
+          divider.dividerLength == 65 && divider.dividerTransparency == 30 && divider.dividerColor == 0xffffff,
+          "pre-divider profiles get the shorter white rule");
+    divider.dividerLength = 38;
+    divider.dividerTransparency = 87;
+    divider.dividerColor = 0x0066ff;
+    std::string dividerJson;
+    Check(Encode(divider, dividerJson) && Decode(dividerJson, roundTrip, key) &&
+          roundTrip.dividerLength == 38 && roundTrip.dividerTransparency == 87 && roundTrip.dividerColor == 0x0066ff,
+          "divider values survive JSON round trip");
+    divider.dividerLength = 101;
+    Check(!Valid(divider, key), "reject oversized separator");
+    divider.dividerLength = 0; divider.dividerColor = 0x1000000;
+    Check(!Valid(divider, key), "reject out of gamut RGB");
+    divider.dividerColor = 0; divider.dividerTransparency = -1;
+    Check(!Valid(divider, key), "reject negative transparency");
     Preferences defaultReflection, savedReflection;
     Check(Decode(R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[]})",
                  defaultReflection, key) && defaultReflection.reflectionTransparency == 50,

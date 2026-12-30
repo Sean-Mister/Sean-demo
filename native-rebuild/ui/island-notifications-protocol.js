@@ -4,7 +4,7 @@ export const defaultIslandNotificationPreferences=()=>({
   offWorkEnabled:false,offWorkTime:'18:00',offWorkStyle:'default',
   weatherSevere:false,weatherRain:false,weatherTemperatureDrop:false,temperatureDropDegrees:5,
   messagesQQ:false,messagesWeChat:false,messagePreview:false,
-  updateEnabled:true,
+  updateEnabled:true,topStrip:'wdlgexc',
 });
 const defaults=defaultIslandNotificationPreferences();
 const ranges={waterIntervalMinutes:[15,240],waterGoal:[1,20],standIntervalMinutes:[15,240],sleepLeadMinutes:[0,120],temperatureDropDegrees:[1,15]};
@@ -12,6 +12,10 @@ const exact=(value,keys)=>!!value&&typeof value==='object'&&!Array.isArray(value
 export function validIslandNotificationValue(key,value){
   if(!Object.hasOwn(defaults,key))return false;
   if(typeof defaults[key]==='boolean')return typeof value==='boolean';
+  if(key==='topStrip'){
+    if(typeof value!=='string'||!/^[-]?[wdlqgexfvbnsc]{1,13}$/.test(value))return false;
+    return new Set(value).size===value.length;
+  }
   if(key==='sleepTime'||key==='offWorkTime')return typeof value==='string'&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
   if(key==='offWorkStyle')return value==='default'||value==='squidward';
   const range=ranges[key];return !!range&&Number.isInteger(value)&&value>=range[0]&&value<=range[1];
@@ -22,10 +26,11 @@ export function validIslandNotificationCommand(action,fields={}){
 }
 export function normalizeIslandNotificationPreferences(value){
   const keys=Object.keys(defaults),masters=['careEnabled','weatherEnabled','messagesEnabled'];
-  const prior=keys.filter(key=>key!=='updateEnabled');
+  const previous=keys.filter(key=>key!=='topStrip');
+  const prior=previous.filter(key=>key!=='updateEnabled');
   const legacy=[...prior.filter(key=>key!=='offWorkStyle'),...masters];
   const older=legacy.filter(key=>key!=='offWorkEnabled'&&key!=='offWorkTime');
-  const current=exact(value,keys)||exact(value,prior);
+  const current=exact(value,keys)||exact(value,previous)||exact(value,prior)||exact(value,[...prior,'topStrip']);
   if(!current&&!exact(value,legacy)&&!exact(value,older))return null;
   if(!Object.entries(value).every(([key,entry])=>masters.includes(key)?typeof entry==='boolean':validIslandNotificationValue(key,entry)))return null;
   const normalized={...defaults};

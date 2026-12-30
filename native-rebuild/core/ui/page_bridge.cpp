@@ -137,6 +137,17 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|animationDuration|",50,2000,PageCommand::DockAnimationDurationFirst},
         {L"v1|dock|launchpadScale|",60,140,PageCommand::DockLaunchpadScaleFirst},
         {L"v1|dock|launchpadIconScale|",50,120,PageCommand::DockLaunchpadIconScaleFirst},
+        {L"v1|dock|padMaterial|",0,4,PageCommand::DockPadMaterialFirst},
+        {L"v1|dock|padColor|",0,16777215,PageCommand::DockPadColorFirst},
+        {L"v1|dock|padTransparency|",0,100,PageCommand::DockPadTransparencyFirst},
+        {L"v1|dock|padIntensity|",0,100,PageCommand::DockPadIntensityFirst},
+        {L"v1|dock|padBlur|",0,100,PageCommand::DockPadBlurFirst},
+        {L"v1|dock|padGrain|",0,100,PageCommand::DockPadGrainFirst},
+        {L"v1|dock|padCategories|",0,1,PageCommand::DockPadCategoriesFirst},
+        {L"v1|dock|padReverse|",0,1,PageCommand::DockPadReverseFirst},
+        {L"v1|dock|dividerLength|",0,100,PageCommand::DockDividerLengthFirst},
+        {L"v1|dock|dividerTransparency|",0,100,PageCommand::DockDividerTransparencyFirst},
+        {L"v1|dock|dividerColor|",0,16777215,PageCommand::DockDividerColorFirst},
         {L"v1|dock|reflectionRatio|",0,100,PageCommand::DockReflectionRatioFirst},
         {L"v1|dock|reflectionTransparency|",0,100,PageCommand::DockReflectionTransparencyFirst},
         {L"v1|spectrum|size|",50,300,PageCommand::SpectrumSizeFirst},
@@ -150,7 +161,7 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
     for(const auto& command:numericCommands) {
         if(message.substr(0,command.prefix.size())!=command.prefix)continue;
         const auto number=message.substr(command.prefix.size());
-        if(number.empty()||number.size()>7||(number.size()>1&&number.front()==L'0'))return PageCommand::Invalid;
+        if(number.empty()||number.size()>8||(number.size()>1&&number.front()==L'0'))return PageCommand::Invalid;
         int value=0;
         for(const auto ch:number) {
             if(ch<L'0'||ch>L'9')return PageCommand::Invalid;
@@ -455,6 +466,7 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|showStartMenu|true", PageCommand::DockStartMenuOn},
         {L"v1|dock|showStartMenu|false", PageCommand::DockStartMenuOff},
         {L"v1|dock|material|none", PageCommand::DockNoMaterial},
+        {L"v1|dock|padReset", PageCommand::DockPadReset},
         {L"v1|dock|reflection|true", PageCommand::DockReflectionOn},
         {L"v1|dock|reflection|false", PageCommand::DockReflectionOff},
         {L"v1|dock|animation|true", PageCommand::DockAnimationOn},

@@ -454,6 +454,11 @@ details[open] > summary.settings-group__head::after { transform: rotate(45deg); 
 .settings--sidebar .settings-body .glass-settings .glass-settings__number:is(:hover,:focus) { border-color: #ffffff24; background: var(--component-control, #25282e); color: #fff; }
 .glass-settings input[type="range"]::-webkit-slider-runnable-track { background: linear-gradient(to right,var(--beauty-accent, #177ddc) 0 var(--range-progress),var(--range-track, #48484e) var(--range-progress) 100%); }
 .glass-settings input[type="range"]::-webkit-slider-thumb { background-color: var(--beauty-accent, #177ddc); }
+.dock-divider-picker { display: flex; align-items: center; gap: 10px; }
+.dock-divider-picker output { font: 13px Consolas, monospace; color: inherit; }
+.dock-divider-sample { display: grid; place-items: center; box-sizing: border-box; width: 66px; height: 36px; padding: 3px; border-radius: 10px; background: #73798638; }
+.dock-divider-sample i { width: 2px; grid-area: 1/1; border-radius: 1px; }
+.dock-divider-sample::before { content: ""; grid-area: 1/1; width: 16px; height: 16px; border-radius: 5px; box-shadow: -16px 0 #9299aa80, 16px 0 #9299aa80; }
 .glass-settings__color { flex: none; width: 56px; height: 28px; padding: 0; border: 1px solid #ffffff24; border-radius: 8px; background: transparent; cursor: pointer; }
 .glass-settings__color::-webkit-color-swatch-wrapper { padding: 3px; }
 .glass-settings__color::-webkit-color-swatch { border: 0; border-radius: 5px; }

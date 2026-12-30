@@ -730,7 +730,7 @@ std::string Summary(const DiagnosticReportInput& input, const Json& system, cons
     if (!report) {
         text += "\r\n日志位置: " + input.logDirectory.u8string() + "\r\n";
         if (!input.note.empty()) text += "\r\n用户描述: " + input.note + "\r\n";
-        text += "\r\n需要更多信息时，请在 Lume 设置 > 问题反馈 中生成诊断报告并发送 zip 文件。\r\n";
+        text += "\r\n需要更多信息时，请在 Sean-demo 设置 > 问题反馈 中生成诊断报告并发送 zip 文件。\r\n";
         return text;
     }
     if (!skipped.empty()) {

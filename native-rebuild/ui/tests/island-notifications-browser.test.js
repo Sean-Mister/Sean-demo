@@ -13,7 +13,7 @@ function installNotificationFixture({defaults,language}){
   const snapshot=(fields={})=>{
     const projected=structuredClone(preferences),effective=structuredClone(preferences);
     if(legacyPreferences){
-      delete projected.offWorkStyle;
+      delete projected.offWorkStyle;delete projected.topStrip;delete projected.updateEnabled;
       Object.assign(projected,{careEnabled:true,weatherEnabled:true,messagesEnabled:true},legacyMasters);
       if(legacyPreferences==='old18'){delete projected.offWorkEnabled;delete projected.offWorkTime;effective.offWorkEnabled=false;}
       if(!projected.careEnabled)for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled'])effective[key]=false;
@@ -83,7 +83,7 @@ test('notification page: direct switches, off-work style acknowledgements, migra
       assert.equal(await root.locator('[data-island-notification-group]').count(),3);
       assert.equal(await root.locator('.in-module__head [role="switch"]').count(),0,'all three title master switches are removed');
       assert.equal(await root.locator('.in-module.is-disabled').count(),0);
-      assert.equal(await page.evaluate(()=>Object.keys(notificationFixture.lastSnapshot().preferences).length),18);
+      assert.equal(await page.evaluate(()=>Object.keys(notificationFixture.lastSnapshot().preferences).length),20);
       for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled','weatherSevere','weatherRain','weatherTemperatureDrop','messagesQQ','messagesWeChat','messagePreview']){
         assert.equal(await control(key).getAttribute('aria-checked'),'false',key);assert.equal(await control(key).isEnabled(),true,key);
       }
@@ -98,6 +98,14 @@ test('notification page: direct switches, off-work style acknowledgements, migra
       assert.equal(await root.locator('[data-island-notification-status]').isVisible(),false);
       await page.screenshot({path:path.join(harness.output,width+'-'+language+'-default.png'),fullPage:true});
 
+      const strip=key=>root.locator('[data-strip-key="'+key+'"]');
+      assert.equal(await strip('w').getAttribute('aria-pressed'),'true');
+      for(const [key,order] of [['f','wdlgexcf'],['toggle','-wdlgexcf'],['toggle','wdlgexcf'],['f','wdlgexc']]){
+        await strip(key).click();
+        assert.equal(await page.evaluate(()=>notificationFixture.commands.at(-1).value),order);
+        await page.evaluate(()=>notificationFixture.reply());
+        assert.equal(await root.locator('[data-strip-editor]').getAttribute('data-order'),order);
+      }
       await control('messagesQQ').click();assert.equal(await control('messagesQQ').getAttribute('aria-checked'),'false');
       assert.equal(await control('messagesQQ').isDisabled(),true);await page.evaluate(()=>notificationFixture.reply(true));
       assert.equal(await control('messagesQQ').getAttribute('aria-checked'),'false');

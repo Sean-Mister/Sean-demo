@@ -1,7 +1,6 @@
-# 构建说明
+# Sean-demo 构建说明
 
-只支持在 Windows x64 上构建，产物是 x64 程序。以下版本是官方构建实际使用的版本；更新的版本通常也可以，
-但不保证与官方安装包逐字节一致。
+只支持在 Windows x64 上构建，产物是 x64 程序。下表保留上游构建环境的参考版本。其他版本可能可以使用，但构建结果不保证与发布安装包逐字节一致。
 
 ## 1. 环境
 
@@ -45,7 +44,7 @@ cmake --build --preset windows-release
 - `ui/`：界面网页资源；`taskbar-runtime/`：任务栏核心
 
 直接运行 `LumeShell.exe` 即可启动。壁纸播放还需要 mpv：把 `mpv.exe`（及其 `d3dcompiler_43.dll`）
-放到 `build-artifacts/native-rebuild/wallpaper-runtime/`，或从已安装的 Lume 目录的 `wallpaper-runtime/` 复制。
+放到 `build-artifacts/native-rebuild/wallpaper-runtime/`，或从已安装的 Sean-demo 目录的 `wallpaper-runtime/` 复制。
 
 ## 3. 测试
 
@@ -109,3 +108,7 @@ node tools/extract-music-3d.mjs --check
 | `native-rebuild/tests/` | 单元测试与打包脚本 |
 | `native-rebuild/packaging/` | Inno Setup 安装脚本 |
 | `native-rebuild/cmake/` | CMake 模块 |
+
+## Sean-demo 安装包
+
+编译客户端后，使用 `native-rebuild/packaging/stage-sean-demo.py` 整理运行文件，再用 Inno Setup 6 编译 `native-rebuild/packaging/SeanDemoSetup.iss`。整理脚本会排除本机用户数据和壁纸目录。发布前请核对第三方组件许可及安装包 SHA-256。

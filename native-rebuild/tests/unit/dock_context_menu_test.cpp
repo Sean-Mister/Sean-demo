@@ -839,9 +839,14 @@ void Scenario() {
         session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|iconScale|73"));
         session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|reflectionRatio|80"));
         session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|reflectionTransparency|50"));
+        session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|dividerLength|44"));
+        session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|dividerColor|14549011"));
+        session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|dividerTransparency|82"));
         session.HandlePage(PageCommand::DockReflectionOff);
         session.Shutdown();
         DockSession restarted(GetModuleHandleW(nullptr), {"dock.json", true}, {}, {}, {}, [] { return false; }, &files);
+        Check(restarted.Snapshot().dividerLength == 44 && restarted.Snapshot().dividerColor == 14549011 &&
+              restarted.Snapshot().dividerTransparency == 82, "dock divider survives restart");
         Check(restarted.Snapshot().launchpadScale == 83 && restarted.Snapshot().launchpadIconScale == 57 &&
               restarted.Snapshot().iconScale == 73 && !restarted.Snapshot().reflection &&
               restarted.Snapshot().reflectionRatio == 80 && restarted.Snapshot().reflectionTransparency == 50,
@@ -1177,6 +1182,57 @@ void DragGhostProbe(bool acrylic = false) {
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 1 && wcscmp(argv[1], L"--divider") == 0) {
+        Files files;
+        const auto make = [&] {
+            return DockSession(GetModuleHandleW(nullptr), {"divider.json", true}, {}, {}, {}, [] { return false; }, &files);
+        };
+        {
+            auto session = make();
+            Check(session.Restore(), "restore disabled dock");
+            const auto send = [&](const wchar_t* text) {
+                const auto command = lume::ui::ParsePageCommand(text);
+                Check(command != PageCommand::Invalid && session.HandlePage(command).has_value(), "apply divider command");
+            };
+            send(L"v1|dock|dividerLength|36");
+            send(L"v1|dock|padMaterial|3");
+            send(L"v1|dock|padColor|1234567");
+            send(L"v1|dock|padTransparency|87");
+            send(L"v1|dock|padIntensity|21");
+            send(L"v1|dock|padBlur|68");
+            send(L"v1|dock|padGrain|4");
+            send(L"v1|dock|padCategories|0");
+            send(L"v1|dock|padReverse|1");
+            Check(lume::ui::ParsePageCommand(L"v1|dock|padBlur|101")==PageCommand::Invalid,"reject excess blur");
+            send(L"v1|dock|dividerColor|16777215");
+            send(L"v1|dock|dividerColor|14745600");
+            send(L"v1|dock|dividerTransparency|84");
+            Check(lume::ui::ParsePageCommand(L"v1|dock|dividerColor|16777216") == PageCommand::Invalid,
+                  "reject color outside RGB");
+            files.failWrites = true;
+            send(L"v1|dock|dividerLength|70");
+            files.failWrites = false;
+            Check(session.Snapshot().dividerLength == 36, "revert unsaved length");
+            session.Shutdown();
+        }
+        auto restored = make();
+        const auto& prefs = restored.Snapshot();
+        Check(prefs.dividerLength == 36 && prefs.dividerTransparency == 84 && prefs.dividerColor == 14745600,
+              "restore custom divider");
+        const auto p = prefs.panel;
+        Check(p.padColor==1234567 && p.padMaterial==3 && p.padTransparency==87 && p.padIntensity==21 &&
+              p.padBlur==68 && p.padGrain==4 && p.padCategories==0 && p.padReverse==1,"restore launchpad profile");
+        restored.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|padReset"));
+        Check(restored.Snapshot().panel.padMaterial==2 && restored.Snapshot().panel.padCategories==1 &&
+              restored.Snapshot().dividerLength==36,"launchpad reset isolated from Dock");
+        restored.HandlePage(PageCommand::DockReset);
+        const auto& reset = restored.Snapshot();
+        Check(reset.dividerLength == 65 && reset.dividerColor == 0xffffff && reset.dividerTransparency == 30,
+              "restore default divider");
+        restored.Shutdown();
+        std::puts("PASS divider protocol, save, rollback, restart and reset");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--toggle-latency-scenario") == 0) {
         ToggleLatencyProbe();
         std::puts("PASS isolated real Dock repeated toggle latency and first-frame icons");

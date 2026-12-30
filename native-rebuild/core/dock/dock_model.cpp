@@ -173,7 +173,10 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
     if (value.dockCollections.size() > MaxCollections) return false;
     for (const auto& id : value.dockCollections)
         if (!FindCollection(value, id) || !dockIds.insert(id).second) return false;
-    return ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
+    return value.panel.Valid() && ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
+           value.dividerLength >= 0 && value.dividerLength <= 100 &&
+           value.dividerColor >= 0 && value.dividerColor <= 0xffffff &&
+           value.dividerTransparency >= 0 && value.dividerTransparency <= 100 &&
            value.reflectionRatio >= 0 && value.reflectionRatio <= 100 &&
            value.reflectionTransparency >= 0 && value.reflectionTransparency <= 100 &&
            value.animationDuration>=50 && value.animationDuration<=2000 &&
@@ -190,19 +193,29 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
 }
 
 bool Encode(const Preferences& value, std::string& output) {
-    if (!ValidScreen(value)) return false;
+    if (!ValidScreen(value) || !value.panel.Valid()) return false;
     try {
         Json collections = Json::array();
         for (const auto& collection : value.collections)
             collections.push_back({{"id", collection.id}, {"title", collection.title}, {"paths", collection.paths}});
         auto text = Json{{"version", 1}, {"enabled", value.enabled}, {"frosted", value.frosted},
                          {"transparent", value.transparent}, {"acrylic", value.acrylic}, {"reflection", value.reflection},
+                         {"dividerLength", value.dividerLength}, {"dividerColor", value.dividerColor},
+                         {"dividerTransparency", value.dividerTransparency},
                          {"reflectionRatio", value.reflectionRatio}, {"reflectionTransparency", value.reflectionTransparency},
                          {"systemTray", value.systemTray}, {"controlCenter", value.controlCenter}, {"showRunning", value.showRunning}, {"runningPreview", value.runningPreview},
                          {"animation",value.animation},{"animateRestore",value.animateRestore},{"animateLaunch",value.animateLaunch},
                          {"animateClose",value.animateClose},{"animationDuration",value.animationDuration},
                          {"screen", value.screen}, {"summonEnabled", value.summonEnabled}, {"summonShortcutCode", value.summonShortcutCode},
                          {"iconScale", value.iconScale},
+                         {"padMaterial",value.panel.padMaterial},
+                         {"padColor",value.panel.padColor},
+                         {"padTransparency",value.panel.padTransparency},
+                         {"padIntensity",value.panel.padIntensity},
+                         {"padBlur",value.panel.padBlur},
+                         {"padGrain",value.panel.padGrain},
+                         {"padCategories",value.panel.padCategories},
+                         {"padReverse",value.panel.padReverse},
                          {"launchpadScale",value.launchpadScale},{"launchpadIconScale",value.launchpadIconScale},
                          {"launchpadMaximized", value.launchpadMaximized}, {"removed", value.removed},
                          {"position", value.position}, {"positionMode", value.positionMode}, {"positionOffset", value.positionOffset},
@@ -246,6 +259,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("summonMode") ? 1 : 0;
         optional += json.contains("showNotificationArea") ? 1 : 0;
         for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "animation", "animateRestore", "animateLaunch", "animateClose", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale",
+                                "padMaterial", "padColor", "padTransparency", "padIntensity", "padBlur", "padGrain", "padCategories", "padReverse",
+                                "dividerLength", "dividerColor", "dividerTransparency",
                                 "screen", "screenIdentity", "lumeVisible", "lumePosition", "reflectionRatio", "reflectionTransparency"})
             optional += json.contains(key) ? 1 : 0;
         if (json.size() != 5u + optional || !json.contains("version") || json.at("version") != 1 ||
@@ -318,6 +333,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         for (const auto& field : {std::pair{"position", &value.position},
                                   std::pair{"reflectionRatio", &value.reflectionRatio},
                                   std::pair{"reflectionTransparency", &value.reflectionTransparency},
+                                  std::pair{"dividerLength", &value.dividerLength},
+                                  std::pair{"dividerTransparency", &value.dividerTransparency},
                                   std::pair{"launchpadScale", &value.launchpadScale},
                                   std::pair{"launchpadIconScale", &value.launchpadIconScale},
                                   std::pair{"bottomOffset", &value.bottomOffset},
@@ -326,6 +343,24 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
             if (!json.at(field.first).is_number_integer()) return false;
             if(json.at(field.first)<0||json.at(field.first)>10000)return false;
             *field.second = json.at(field.first).get<int>();
+        }
+        for (const auto& field : {std::pair{"padMaterial", &value.panel.padMaterial},
+                                  std::pair{"padColor", &value.panel.padColor},
+                                  std::pair{"padTransparency", &value.panel.padTransparency},
+                                  std::pair{"padIntensity", &value.panel.padIntensity},
+                                  std::pair{"padBlur", &value.panel.padBlur},
+                                  std::pair{"padGrain", &value.panel.padGrain},
+                                  std::pair{"padCategories", &value.panel.padCategories},
+                                  std::pair{"padReverse", &value.panel.padReverse}}) {
+            if (!json.contains(field.first)) continue;
+            const auto& part = json.at(field.first);
+            if (!part.is_number_integer() || part < 0 || part > 0xffffff) return false;
+            *field.second = part.get<int>();
+        }
+        if (json.contains("dividerColor")) {
+            const auto& color = json.at("dividerColor");
+            if (!color.is_number_integer() || color < 0 || color > 0xffffff) return false;
+            value.dividerColor = color.get<int>();
         }
         if (json.contains("launchpadMaximized")) {
             if (!json.at("launchpadMaximized").is_boolean()) return false;

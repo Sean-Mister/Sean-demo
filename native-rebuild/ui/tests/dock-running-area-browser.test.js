@@ -30,10 +30,11 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
             const [,,key,value]=this.pending.split('|');this.pending=null;
             if(!fail){
               if(['showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','summonEnabled','reflection'].includes(key))state[key]=value==='true';
-              else if(['screen','animationDuration','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
+              else if(key==='padReset')Object.assign(state,{padMaterial:2,padColor:1053724,padTransparency:12,padIntensity:52,padBlur:60,padGrain:6,padCategories:1,padReverse:0});
+              else if(['padMaterial','padColor','padTransparency','padIntensity','padBlur','padGrain','padCategories','padReverse','screen','animationDuration','reflectionRatio','reflectionTransparency','dividerLength','dividerColor','dividerTransparency'].includes(key))state[key]=Number(value);
               else if(['material','edge','summonMode'].includes(key))state[key]=value;
               else if(key==='summonShortcut')Object.assign(state,{summonShortcutCode:Number(value),summonHotkeyRegistered:!!Number(value)});
-              else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,launchpadEnabled:true,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
+              else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,launchpadEnabled:true,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,dividerLength:65,dividerTransparency:30,dividerColor:16777215,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
                 iconScale:100,position:50,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100});
               else throw new Error(`Unexpected Dock action ${key}`);
               localStorage.setItem('dock-running-area-test',JSON.stringify(state));
@@ -207,7 +208,28 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         assert.deepEqual(geometry,{next:true,below:true,fits:true});
         report.cases.push('localized order, layout and legacy default');await capture('default');
         const launchpad=page.locator('[data-action="dock-launchpad-enabled"]');
-        assert.equal(await page.locator('[data-tab="launchpad"]').count(),0);
+        await page.locator('[data-tab="launchpad"]').click();
+        await capture('launchpad');
+        const padReply=async command=>{
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|'+command);
+          await page.evaluate(()=>runningAreaFixture.reply());
+        };
+        await page.locator('#dock-pad-color').fill('#405477');await padReply('padColor|'+0x405477);
+        for(const [id,key] of [['blur','padBlur'],['grain','padGrain'],['transparency','padTransparency'],['intensity','padIntensity']]){
+          const field=page.locator('#dock-pad-'+id+'-number');
+          await field.fill('34');await field.press('Enter');await padReply(key+'|34');
+          assert.equal(await page.locator('#dock-pad-'+id).inputValue(),'34');
+        }
+        await page.locator('[data-action="dock-padReverse"]').click();await padReply('padReverse|1');
+        await page.locator('[data-action="dock-padCategories"]').click();await padReply('padCategories|0');
+        const materialSelect=page.locator('#dock-pad-material');
+        await materialSelect.evaluate(el=>{el.value='1';el.dispatchEvent(new Event('change',{bubbles:true}));});
+        await padReply('padMaterial|1');
+        assert.ok(await page.locator('[data-pad-acrylic]').isHidden());
+        await page.locator('[data-action="dock-pad-reset"]').click();await padReply('padReset');
+        assert.equal(await materialSelect.inputValue(),'2');
+        assert.ok(await page.locator('[data-pad-acrylic]').isVisible());
+        await page.locator('[data-tab="settings"]').click();
         assert.equal(await launchpad.getAttribute('aria-checked'),'true');
         await launchpad.click();
         assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|launchpadEnabled|false');
@@ -225,6 +247,22 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
 
         const dockTab=page.locator('[data-settings-scope="dock"] [data-tab="dock"]');
         await dockTab.click();
+        const color=page.locator('#dock-divider-color');
+        assert.equal(await color.inputValue(),'#ffffff');
+        await color.scrollIntoViewIfNeeded();
+        await capture('divider-default');
+        for (const [id,key,value] of [['length','dividerLength',46],['transparency','dividerTransparency',23]]){
+          const field=page.locator('#dock-divider-'+id+'-number');
+          await field.fill(String(value));await field.press('Enter');
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|'+key+'|'+value);
+          await page.evaluate(()=>runningAreaFixture.reply());
+          assert.equal(await page.locator('#dock-divider-'+id).inputValue(),String(value));
+        }
+        await color.fill('#f0c080');
+        assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|dividerColor|'+0xf0c080);
+        await page.evaluate(()=>runningAreaFixture.reply());
+        assert.equal(await page.locator('.dock-divider-picker output').textContent(),'#F0C080');
+        await capture('divider-changed');
         const edge=page.locator('#dock-edge'),edgeDropdown=edge.locator('..').getByRole('combobox');
         assert.equal(await edge.inputValue(),'bottom');
         const edgeNames=language==='en'?['Top','Bottom','Left','Right']:['顶部','底部','左侧','右侧'];
@@ -270,6 +308,9 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         await page.locator('[data-open="dock"]').click();await openSettings();
         assert.equal(await toggle.getAttribute('aria-checked'),'false','catalog reopening preserves confirmed off');
         await page.reload();
+        assert.equal(await color.inputValue(),'#f0c080');
+        assert.equal(await page.locator('#dock-divider-length').inputValue(),'46');
+        assert.equal(await page.locator('#dock-divider-transparency').inputValue(),'23');
         assert.equal(await page.locator('#dock-reflection-ratio').inputValue(),'80');
         assert.equal(await page.locator('#dock-reflection-transparency').inputValue(),'60');
         await openSettings();

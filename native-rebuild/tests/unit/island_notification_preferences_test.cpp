@@ -60,7 +60,7 @@ int main() {
         Check(state["loaded"] == "fresh" && state["revision"] == 0 && files.writes == 0,
             "opening the page does not create or mutate settings");
         const auto defaults = state["preferences"];
-        Check(defaults.size() == 19 && defaults["updateEnabled"] == true && !defaults.contains("careEnabled") && !defaults.contains("weatherEnabled") &&
+        Check(defaults.size() == 20 && defaults["topStrip"]=="wdlgexc" && defaults["updateEnabled"] == true && !defaults.contains("careEnabled") && !defaults.contains("weatherEnabled") &&
             !defaults.contains("messagesEnabled") && defaults["offWorkTime"] == "18:00" && defaults["offWorkStyle"] == "default",
             "current shape has direct child settings, an 18:00 work time and the unchanged default style");
         for (const auto* key : {"waterEnabled", "standEnabled", "sleepEnabled", "offWorkEnabled", "weatherSevere",
@@ -81,7 +81,7 @@ int main() {
         };
         for (bool withWork : {false, true}) for (unsigned mask = 0; mask < 8; ++mask) {
             Files legacyFiles;
-            auto legacy = defaults;
+            auto legacy = defaults; legacy.erase("topStrip");
             legacy.erase("offWorkStyle");
             legacy.erase("updateEnabled");
             for (const auto* key : {"waterEnabled", "standEnabled", "sleepEnabled", "weatherSevere",
@@ -125,11 +125,21 @@ int main() {
             auto malformedChild = legacy; malformedChild["waterEnabled"] = "true"; badShape(malformedChild);
         }
         for (const auto& item : defaults.items()) {
-            if (item.key() == "updateEnabled") continue;
+            if (item.key() == "updateEnabled" || item.key()=="topStrip") continue;
             auto partial = defaults; partial.erase(item.key()); badShape(partial);
         }
         {
             auto prior = defaults;
+            prior.erase("topStrip");
+            Files topFiles;
+            topFiles.values["status-notifications.json"]=Json{{"version",1},{"preferences",prior}}.dump();
+            IslandNotificationPreferences status(topFiles,"status.json");
+            Check(State(status)["loaded"]=="loaded" && status.Snapshot().topStrip=="wdlgexc","migrate existing profile");
+            for(const auto* invalid:{"","-","ww","-wz","w-q","qvv"})
+                Check(Set(status,"topStrip",invalid)["error"]=="invalid","reject invalid strip order");
+            Check(Set(status,"topStrip","-cwv")["saved"]==true,"save hidden strip layout");
+            IslandNotificationPreferences stripReopened(topFiles,"status.json");
+            Check(stripReopened.Snapshot().topStrip=="-cwv","restore ordering and visibility");
             prior.erase("updateEnabled");
             Files previousFiles;
             previousFiles.values["previous-notifications.json"] = Json{{"version", 1}, {"preferences", prior}}.dump();

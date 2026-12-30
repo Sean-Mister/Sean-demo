@@ -305,6 +305,7 @@ struct Player {
     std::string media;
     bool videoMedia = false;
     bool loaded = false;
+    int wallMinute = -1;
     bool streamPlugin = false;  // mpv loaded lume-mpv-stream.dll (lume:// URLs)
     bool paused = false;
     int volume = 0;
@@ -1208,6 +1209,35 @@ bool MpvProcessController::SetFit(std::uint64_t id, bool cover) {
     if (!player) return false;
     if (player->Native()) return impl_->RefitNative(*player, cover, false);
     return impl_->Fit(*player, cover);
+}
+
+void MpvProcessController::UpdateWindowClock(std::uint64_t id, bool enabled) {
+    if (!impl_->CheckThread()) return;
+    const auto player=impl_->FindPlayer(id);
+    if(!player || player->Native() || !player->Running())return;
+    SYSTEMTIME t{};GetLocalTime(&t);
+    const int minute=enabled ? 60*t.wHour+t.wMinute : -1;
+    if(player->wallMinute==minute)return;
+    const auto set=[&](const char* key,const Json& value){
+        return impl_->Request(*player,Json::array({"set_property",key,value}));
+    };
+    const auto reset=[&]{
+        set("keepaspect",true);
+        set("glsl-shaders",Json::array());
+        player->wallMinute=-1;
+    };
+    if(!enabled){reset();return;}
+    const auto shader=std::filesystem::path(impl_->executable).parent_path().parent_path()/L"LumeWide.glsl";
+    std::error_code ec;
+    if(!std::filesystem::is_regular_file(shader,ec))return;
+    if(!set("glsl-shader-opts",Json{{"lumetime",std::to_string(minute)}}))return;
+    if(player->wallMinute<0){
+        if(!set("glsl-shaders",Json::array({shader.u8string()})) || !set("keepaspect",false)){
+            reset();return;
+        }
+        diag::Log("wallpaper","window clock active on display "+std::to_string(id));
+    }
+    player->wallMinute=minute;
 }
 
 bool MpvProcessController::SetBalancedMode(bool enabled) {

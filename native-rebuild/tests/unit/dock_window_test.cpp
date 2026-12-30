@@ -2,6 +2,7 @@
 // level, magnification, drag reordering, paging, search filtering, open/close
 // animation and ports. No program is started.
 #include "platform/windows/dock/dock_window.h"
+#include "platform/windows/dock/dock_icon_tile.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/dock/dock_sources.h"
@@ -311,6 +312,47 @@ void SystemItemDrops() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-only") return IsolatedOrganizerDrag();
     if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-scenario") return OrganizerDragScenario();
+    if (argc == 2 && std::string_view(argv[1]) == "--tiles") {
+        WidgetBitmap logo{72,64,std::vector<std::uint32_t>(72*64)};
+        for (unsigned y=16; y<32; ++y) for (unsigned x=5; x<37; ++x)
+            logo.pixels[y*72+x]=0xffffffff;
+        const auto light = MakeDockIconTile(logo);
+        for (auto& p : logo.pixels) if (p) p=0xff000000;
+        const auto dark = MakeDockIconTile(logo);
+        const auto square = MakeDockIconTile({32,32,std::vector<std::uint32_t>(32*32,0xff2266bb)});
+        Check(light.width && light.width==light.height && light.width==square.width && light.width==dark.width,
+              "all icons have one square face");
+        if (failures) return 1;
+        for (size_t i=0; i<light.pixels.size(); ++i) {
+            if ((light.pixels[i]>>24)!=(square.pixels[i]>>24) || (light.pixels[i]>>24)!=(dark.pixels[i]>>24)) {
+                Check(false,"same antialiased outline regardless of icon");break;
+            }
+        }
+        const auto at=[](const WidgetBitmap& b, int x, int y){return b.pixels[(b.width*y/100)*b.width+b.width*x/100];};
+        Check(!at(light,6,6) && at(light,50,50)==0xffffffff && at(dark,50,50)==0xff000000,
+              "transparent corners, trim padding and center artwork");
+        Check((at(light,50,18)&255)<60 && (at(dark,50,18)&255)>230 &&
+              at(light,18,50)==0xffffffff, "contrast and rectangular logo proportions");
+        Check(at(square,7,50)==0xff2266bb,"no nested tile for supplied square artwork");
+        const auto disc=[&](std::uint32_t rim, std::uint32_t center){
+            WidgetBitmap source{64,64,std::vector<std::uint32_t>(64*64)};
+            for (int y=0;y<64;++y) for (int x=0;x<64;++x) {
+                const int d=(x-32)*(x-32)+(y-32)*(y-32);
+                source.pixels[y*64+x]=d<=22*22 ? center : d<=28*28 ? rim : 0x58000000;
+            }
+            return at(MakeDockIconTile(source),50,7)&255;
+        };
+        Check(disc(0xffb170ff,0xffffffff)>230 && disc(0xfff188d7,0xffffffff)>230,
+              "white face for a vivid pink or violet circle with a white symbol");
+        Check(disc(0xffffffff,0xff222222)<60 && disc(0xffe1f4fe,0xff446688)<60,
+              "white and pale outlines keep a dark face despite dark centers and shadows");
+        Check(disc(0xff21242b,0xffffffff)>230 && disc(0xff3399ff,0xffeeeeee)>230,
+              "dark and blue outlines keep a white face");
+        Check(disc(0x99999999,0x99999999)<60,"unpremultiply translucent white before choosing a face");
+        Check(MakeDockIconTile({8,8,{}}).pixels.empty(),"reject invalid input");
+        if (!failures) std::cout<<"Dock icon tile tests passed\n";
+        return failures ? 1 : 0;
+    }
     const bool hoverOnly = argc == 2 && std::string_view(argv[1]) == "--hover-only";
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

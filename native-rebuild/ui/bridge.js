@@ -723,12 +723,17 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
           (parts.length===3 && ((['enabled','capture'].includes(action) && typeof value==='boolean') ||
             (action==='material' && materials.includes(value)) ||
             (action==='shortcut' && validRadialShortcut(value)))))) ||
-        (kind === 'dock' && ((parts.length===2 && action==='reset') ||
+        (kind === 'dock' && ((parts.length===2 && ['reset','padReset'].includes(action)) ||
           (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
             (action==='screen' && integerIn(value,0,64)) ||
             (action==='summonMode' && validDockSummonMode(value)) ||
             (action==='summonShortcut' && validDockSummonShortcut(value)) ||
-            (['reflectionRatio','reflectionTransparency'].includes(action) && integerIn(value,0,100)) ||
+            (action==='padMaterial' && integerIn(value,0,4)) ||
+            (action==='padColor' && integerIn(value,0,16777215)) ||
+            (['padIntensity','padBlur','padGrain','padTransparency'].includes(action) && integerIn(value,0,100)) ||
+            (['padCategories','padReverse'].includes(action) && integerIn(value,0,1)) ||
+            (action==='dividerColor' && integerIn(value,0,16777215)) ||
+            (['dividerLength','dividerTransparency','reflectionRatio','reflectionTransparency'].includes(action) && integerIn(value,0,100)) ||
             (action==='iconScale' && integerIn(value,50,120)) ||
             (action==='animationDuration' && integerIn(value,50,2000)) ||
             (action==='launchpadScale' && integerIn(value,60,140)) ||

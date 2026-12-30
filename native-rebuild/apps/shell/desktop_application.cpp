@@ -1,4 +1,6 @@
 #include "apps/shell/desktop_application.h"
+#include "platform/windows/video_shelf.h"
+#include "platform/windows/display_monitors.h"
 #include "platform/windows/folia_runtime_download.h"
 #include "apps/shell/desktop_service_lifecycle.h"
 #include "platform/windows/text_util.h"
@@ -313,6 +315,8 @@ struct DesktopApplication::State {
     DynamicIslandSessionOptions IslandOptions() {
         DynamicIslandSessionOptions value;
         value.preferencesPath=options.dynamicIslandPreferencesPath;
+        value.wechatAttention=[this](bool on){if(!exiting)dock.SetWeChatAttention(on);};
+        value.openTopControls=[this](RECT anchor){if(!exiting)dock.OpenTopControls(anchor);};
         value.remoteMessagesEnabled=true;
         value.notify=[this](const std::wstring& message){if(!exiting){Post(message);Wake();}};
         value.control=[this](dynamic_island::Action action,const dynamic_island::Media& media){
@@ -817,9 +821,44 @@ struct DesktopApplication::State {
     // Once a second: another player's track, position and state are only
     // learnt by asking. Lume's own playback arrives through DrainPendingWork.
     inline static State* externalMusicOwner=nullptr;
+    std::vector<std::uint64_t> widgetDisplays;
+    ULONGLONG checkDisplaysAt=0;
+    bool syncingDisplays=false;
+    std::array<bool,15> musicOffline{};
+    void SyncWidgetDisplays(bool startup){
+        if(syncingDisplays || exiting || options.verification)return;
+        const auto now=GetTickCount64();
+        if(!startup && now<checkDisplaysAt &&
+           static_cast<int>(widgetDisplays.size())==GetSystemMetrics(SM_CMONITORS))return;
+        checkDisplaysAt=now+10000;
+        std::vector<std::uint64_t> connected;
+        for(const auto& screen:ConnectedDisplayMonitors())connected.push_back(screen.id);
+        if(connected.empty() || widgetDisplays==connected)return;
+        syncingDisplays=true;
+        widgetDisplays=connected;
+        clock.SyncDisplays(connected);weather.SyncDisplays(connected);performance.SyncDisplays(connected);
+        if(!options.musicDesktop.path.empty()){
+            for(std::size_t i=0;i<musicDesktopExtras.size();++i){
+                const bool offline=WidgetDisplayOffline(MusicDesktopExtraPath(i),connected);
+                if(offline==musicOffline[i])continue;
+                musicOffline[i]=offline;
+                auto& extra=musicDesktopExtras[i];
+                if(offline){
+                    if(extra){extra->Shutdown();extra.reset();}
+                }else if(!startup){
+                    auto session=MakeMusicDesktopExtra(i);
+                    session->Restore();
+                    if(session->Enabled())extra=std::move(session);
+                }
+            }
+        }
+        syncingDisplays=false;
+    }
     static void CALLBACK ExternalMusicTick(HWND,UINT,UINT_PTR,DWORD){
         auto* self=externalMusicOwner;
-        if(!self||self->exiting||self->appliedGameIdle||!self->MusicWidgetOnDesktop())return;
+        if(!self||self->exiting)return;
+        self->SyncWidgetDisplays(false);
+        if(self->appliedGameIdle||!self->MusicWidgetOnDesktop())return;
         const auto own=self->BuiltInMusicEnabled()?self->music.Snapshot():music::MusicSnapshot{};
         if(!own.current)self->FeedMusicWidgets(own);
     }
@@ -863,6 +902,7 @@ struct DesktopApplication::State {
         if(options.musicDesktop.path.empty())return;
         std::error_code error;
         for(std::size_t index=0;index<musicDesktopExtras.size();++index){
+            if(musicOffline[index])continue;
             if(musicDesktopExtras[index]){musicDesktopExtras[index]->Restore();continue;}
             if(!std::filesystem::exists(std::filesystem::u8path(MusicDesktopExtraPath(index)),error))continue;
             auto session=MakeMusicDesktopExtra(index);
@@ -877,7 +917,7 @@ struct DesktopApplication::State {
     void CreateMusicDesktop(){
         if(exiting||options.musicDesktop.path.empty())return;
         for(std::size_t index=0;index<musicDesktopExtras.size();++index){
-            if(musicDesktopExtras[index]&&musicDesktopExtras[index]->Enabled())continue;
+            if(musicOffline[index]||(musicDesktopExtras[index]&&musicDesktopExtras[index]->Enabled()))continue;
             // The free slot starts from the defaults: its file goes, with the
             // backup the store would otherwise recover from.
             musicDesktopExtras[index].reset();
@@ -922,8 +962,7 @@ struct DesktopApplication::State {
         return result;
     }
     bool RequestUpdate(bool manual){
-        if(exiting||!applicationSettings.RequestUpdateCheck(manual))return false;
-        Post(applicationSettings.State());return true;
+        return applicationSettings.RequestUpdateCheck(manual);
     }
     bool PresentUpdate(const update_notification::Notice& notice){
         if(exiting)return false;
@@ -1418,6 +1457,7 @@ struct DesktopApplication::State {
                 " topmost="+std::to_string((GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0)+
                 " visible="+std::to_string(IsWindowVisible(window)!=FALSE));
         };
+        SyncWidgetDisplays(true);
         lifecycle.Restore();
         // Capture initial state only when the diagnostics feature is enabled.
         if constexpr(diagnostics::FeatureEnabled)for(const auto& snapshot:{clock.State(),calendar.State(),performance.State(),spectrum.State(),
@@ -1694,7 +1734,10 @@ int RunDesktopApplication(HINSTANCE instance){
     }
     options.wallpaperOptions.root=lume::platform::windows::GetWallpaperRootPath(wallpaperDirectory);
     int result=1;
-    {lume::shell::DesktopApplication app(instance,std::move(options));result=app.Run();}
+    {
+        lume::platform::windows::video_shelf::Service videoShelf;
+        lume::shell::DesktopApplication app(instance,std::move(options));result=app.Run();
+    }
     lume::platform::windows::diag::Log("app","exited, code "+std::to_string(result));
     ReleaseMutex(singleton);CloseHandle(singleton);return result;
 }

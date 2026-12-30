@@ -105,6 +105,7 @@ struct ApplicationSettingsSession::Impl {
     std::shared_ptr<application_settings::IStartupRegistration> startup;
     std::shared_ptr<application_settings::IUpdateTransport> updates;
     std::shared_ptr<application_settings::IUpdateInstaller> installer;
+    bool allowOfficialInstaller = false;
     std::wstring installDirectory;
     std::optional<application_settings::ManifestResult> available;
     application_settings::PreparedUpdate prepared;
@@ -159,6 +160,7 @@ struct ApplicationSettingsSession::Impl {
         auto executable = options.testPorts.executablePath.empty() ? windows::ApplicationSettingsExecutablePath()
             : std::move(options.testPorts.executablePath);
         installDirectory = std::filesystem::path(executable).parent_path().wstring();
+        allowOfficialInstaller = options.verification;
         service = std::make_unique<application_settings::Service>(*file, *startup, std::move(executable),
                                                                   std::move(apply), &preferenceCancellation, !options.verification);
         service->LoadPreferences();
@@ -348,6 +350,9 @@ struct ApplicationSettingsSession::Impl {
         }
         case ApplicationSettingsAction::DownloadUpdate:
         case ApplicationSettingsAction::InstallUpdate: {
+            // A stock installer would replace the customized executable and UI.
+            // Keep the upstream feed for notices, then merge and rebuild Sean-demo.
+            if (!allowOfficialInstaller) { service->UnsupportedUpdate(); break; }
             if (!available) { service->UnsupportedUpdate(); break; }
             const auto release = *available;
             if (job.command.action == ApplicationSettingsAction::DownloadUpdate) {

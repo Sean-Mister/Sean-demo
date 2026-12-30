@@ -23,6 +23,7 @@ std::optional<std::string> DiagnosticModule(ui::PageCommand command) {
     if((value>=static_cast<int>(ui::PageCommand::DockEnable)&&value<=static_cast<int>(ui::PageCommand::DockLaunchpadIconScaleLast))||
        command==ui::PageCommand::DockShowRunningOn||command==ui::PageCommand::DockShowRunningOff||
        command==ui::PageCommand::DockRunningIcons||command==ui::PageCommand::DockRunningPreviews||
+       (command>=ui::PageCommand::DockDividerLengthFirst&&command<=ui::PageCommand::DockPadReset)||
        (command>=ui::PageCommand::DockAnimationOn&&command<=ui::PageCommand::DockAnimationDurationLast))return "dock";
     return {};
 }

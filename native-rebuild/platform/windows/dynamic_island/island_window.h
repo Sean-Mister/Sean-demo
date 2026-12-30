@@ -186,6 +186,8 @@ public:
     // Briefly appears above ordinary applications, without activation or a
     // permanent layering change. Returns false while notifications are blocked.
     bool ShowNotification(const IslandNotification&);
+    bool ShowSourceAlert(char key,std::function<void()> activate);
+    void ClearSourceAlert();
     // Clears both visible and queued notification content immediately.
     void ClearNotifications();
     // Repaints after the shared todo store changed.

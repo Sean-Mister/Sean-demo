@@ -93,6 +93,19 @@ function syncConnection(page,state){
     subtitles[1].textContent=weatherEnabled(p)?(r.weather==='island-off'?t('开启灵动岛后开始提醒','Turn on the island to start reminders'):r.weather==='waiting'?t('等待所选城市的最新天气','Waiting for fresh weather for your selected city'):t('根据所选城市的天气变化提醒','Alerts for weather changes in your selected city')):t('天气有变化，出门更从容','Stay a step ahead of changing weather');
   }
 }
+function stripEditor(p,disabled){
+  const labels={w:t('微信','WeChat'),d:'Codex',l:t('绿舟','Lvzhou'),g:'Figma',e:t('飞书','Feishu'),x:t('企业微信','WeCom'),c:t('控制中心','Control Center'),q:'QQ',f:t('文件','Files'),v:t('声音','Sound'),b:t('蓝牙','Bluetooth'),
+    n:'Wi-Fi',s:t('搜索','Search')};
+  const on=!p.topStrip.startsWith('-'),order=p.topStrip.replace('-','');
+  const keys=[...order,...Object.keys(labels).filter(k=>!order.includes(k))];
+  return '<div class="in-strip-title"><strong>'+t('顶部图标栏','Status icons')+'</strong>'+
+    '<button type="button" class="switch in-switch'+(on?' checked':'')+'" role="switch" aria-label="'+t('显示顶部图标栏','Show status icons')+
+    '" aria-checked="'+on+'" data-strip-key="toggle"'+disabledAttr(disabled)+'><span></span></button></div>'+
+    '<div class="in-strip-options">'+keys.map(k=>'<button type="button" data-strip-key="'+k+'" aria-pressed="'+order.includes(k)+'"'+
+      disabledAttr(disabled||order===k)+'>'+labels[k]+'</button>').join('')+'</div>'+
+    '<p>'+t('普通窗口和桌面显示图标，已启动的应用高亮。点击灰色图标可启动应用。最大化或全屏时隐藏图标，新消息由灵动岛提示应用名。点选增删，右键顶部图标调整顺序。数字优先显示应用提供的未读数，无法获取时统计收到的提醒次数。打开应用或手动清除可消除红点。',
+      'Running apps light up. Click a dim icon to start the app. When maximized or fullscreen the strip hides, and the island briefly names the app with a new alert. Click to add or remove icons. Right-click to reorder. Numbers show published unread counts or, when unavailable, alerts received. Open the app or clear the badges to dismiss.')+'</p>';
+}
 export function islandNotificationsPage(state){
   const p=preferenceOf(state),disabled=busy(state);
   const waterEditor=editPanel('water',numberField('waterIntervalMinutes',t('提醒间隔','Reminder interval'),t('分钟','min'),p)+numberField('waterGoal',t('每日目标','Daily goal'),t('杯','cups'),p));
@@ -128,6 +141,7 @@ export function islandNotificationsPage(state){
     row({id:'wechat',key:'messagesWeChat',label:t('微信提醒','WeChat alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
     row({id:'preview',key:'messagePreview',label:t('显示消息摘要','Show message preview'),hint:t('仅对支持内容预览的通知生效，默认关闭','For notifications that support previews; off by default'),group:'messages',p,disabled}),
     '<div class="in-connection"><span class="in-connection__symbol">'+icons.bell+'</span><div><div class="in-connection__heading"><span>'+t('消息状态','Message status')+'</span><span class="in-state-tag" data-island-notification-connection-tag>'+h(connection(state).tag)+'</span></div><p data-island-notification-connection-text>'+h(connection(state).text)+'</p></div></div></div>',
+    '<section class="in-card in-strip" data-strip-editor data-order="'+p.topStrip+'">'+stripEditor(p,disabled)+'</section>',
     '<div class="in-preview" aria-label="'+t('通知样式示例','Notification appearance example')+'"><div class="in-preview__label"><span>'+t('在灵动岛上','On your island')+'</span><span>'+t('样式预览','Appearance preview')+'</span></div><div class="in-preview__stage"><div class="in-preview__pill"><span class="in-preview__app">'+icons.bell+'</span><div><strong>'+t('有一条新消息','You have a new message')+'</strong><span>'+t('轻点打开对应应用','Open the app with a click')+'</span></div><span class="in-preview__dot"></span></div></div></div></section>',
     '</div>',
     '<p class="in-status'+(state.islandNotificationsStatus==='error'?' is-error':'')+'" data-island-notification-status role="status" aria-live="polite"'+(status?'':' hidden')+'>'+h(status)+'</p></div>',
@@ -137,6 +151,15 @@ export function syncIslandNotifications(root,state){
   const page=root.querySelector('[data-island-notifications]');if(!page)return;
   syncSettingsPending(page,state.islandNotificationsStatus==='saving');
   const p=preferenceOf(state),saving=busy(state);
+  const strip=page.querySelector('[data-strip-editor]');
+  if(strip){
+    if(strip.dataset.order!==p.topStrip){
+      const focused=strip.contains(document.activeElement)?document.activeElement.dataset.stripKey:null;
+      strip.dataset.order=p.topStrip;strip.innerHTML=stripEditor(p,saving);
+      if(focused)strip.querySelector('[data-strip-key="'+focused+'"]')?.focus({preventScroll:true});
+    }
+    strip.querySelectorAll('[data-strip-key]').forEach(b=>syncSettingsControlBusy(b,saving||b.dataset.stripKey===p.topStrip.replace('-','')));
+  }
   page.querySelectorAll('[data-island-notification-key]').forEach(control=>{
     const key=control.dataset.islandNotificationKey,inactive=saving||inactiveKey(key,p);
     if(control.getAttribute('role')==='switch'){control.setAttribute('aria-checked',String(!!p[key]));control.classList.toggle('checked',!!p[key]);}
@@ -168,6 +191,13 @@ export function mountIslandNotifications(root,{getState,send}){
     return true;
   };
   const click=event=>{
+    const shortcut=event.target.closest('[data-strip-key]');
+    if(shortcut&&root.contains(shortcut)&&enabledControl(shortcut)){
+      const key=shortcut.dataset.stripKey,order=preferenceOf(getState()).topStrip;
+      submit('topStrip',key==='toggle'?(order.startsWith('-')?order.slice(1):'-'+order):
+        order.includes(key)?order.replace(key,''):order+key);
+      return;
+    }
     const editor=event.target.closest('[data-island-notification-editor]');
     if(editor&&root.contains(editor)&&enabledControl(editor)){
       const panel=root.querySelector('[data-island-notification-panel="'+editor.dataset.islandNotificationEditor+'"]');
