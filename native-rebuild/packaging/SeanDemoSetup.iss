@@ -8,12 +8,12 @@
 [Setup]
 AppId={{B8F4EDB1-CA51-40C7-AE39-21E1D80FB845}
 AppName=Sean-demo
-AppVersion=1.0.2
+AppVersion=1.0.3
 AppPublisher=Sean-demo contributors
 DefaultDirName={localappdata}\Programs\Sean-demo
 DefaultGroupName=Sean-demo
 OutputDir={#OutputDir}
-OutputBaseFilename=Sean-demo-Setup-1.0.2
+OutputBaseFilename=Sean-demo-Setup-1.0.3
 SetupIconFile={#SourcePath}\sean-demo.ico
 UninstallDisplayIcon={app}\LumeShell.exe
 PrivilegesRequired=lowest

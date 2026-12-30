@@ -100,7 +100,6 @@ public:
     ManifestResponse Fetch(const Cancellation& cancellation) override {
         if (cancellation.cancelled) return {{}, "update-cancelled"};
         if (verification_) return {{}, "update-verification"};
-        return {{}, "update-disabled"};
         try {
             const auto deadline = Clock::now() + std::chrono::seconds(15);
             InternetHandle session(WinHttpOpen(L"LumeNative/1.1.7", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

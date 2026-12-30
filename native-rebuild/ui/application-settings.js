@@ -46,7 +46,7 @@ const text={
     changeFolder:'更改…',
     autostartDescription:'登录 Windows 后自动启动 Sean-demo。',version:'版本',checkUpdate:'检查更新',
     downloadUpdate:'下载并安装',installUpdate:'立即安装',loading:'正在读取设置...',saving:'正在保存...',
-    checking:'正在检查更新...',current:'已是最新版本',available:'发现兼容的新版本',incompatible:'此更新与当前版本不兼容，不能直接安装。',
+    checking:'正在检查上游更新...',current:'上游版本已是最新',available:'上游有新版本；需先合并定制代码再安装',incompatible:'上游架构已变化；需先合并定制代码再安装。',
     downloading:'正在下载更新',ready:'更新已下载，可以安装',installing:'正在启动安装程序...',error:'检查或更新失败，请重试。',
     save:'保存失败，已恢复此前设置，请重试。',network:'网络连接失败，请稍后重试。',startupError:'开机启动设置保存失败，请重试。',
     unavailable:'宿主未连接，设置未保存。',unsupported:'此操作暂不可用。',failure:'操作失败，请重试。',
@@ -100,8 +100,8 @@ const text={
     changeFolder:'Change…',
     autostartDescription:'Start Sean-demo automatically when you sign in to Windows.',version:'Version',checkUpdate:'Check for updates',
     downloadUpdate:'Download and install',installUpdate:'Install now',loading:'Loading settings...',saving:'Saving...',
-    checking:'Checking for updates...',current:'You are up to date',available:'A compatible update is available',
-    incompatible:'This update is incompatible and cannot be installed directly.',downloading:'Downloading update',
+    checking:'Checking upstream updates...',current:'Upstream version is current',available:'Upstream update available; merge custom code before installing',
+    incompatible:'Upstream architecture changed; merge custom code before installing.',downloading:'Downloading update',
     ready:'Update downloaded and ready to install',installing:'Starting the installer...',error:'The update failed. Please try again.',
     save:'Could not save. Your previous settings have been restored.',network:'Network connection failed. Please try again.',
     startupError:'Could not save the startup setting. Please try again.',unavailable:'The host is disconnected. Settings were not saved.',
@@ -243,7 +243,8 @@ export function mountApplicationSettings(host,{bridge,onBack=()=>{},onLanguage=(
     </div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${LUME_LOGO}</div><div class="application-settings__brand-name">Sean-demo</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.2</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.3</div>
+    <button type="button" data-settings-action="checkUpdate" data-settings-text="checkUpdate"></button>
     <p class="application-settings__release-link"><a href="https://github.com/Sean-Mister/Sean-demo/releases/latest" target="_blank" rel="noopener noreferrer">Sean-demo 发布页面</a></p>
     <div data-update-status role="status" aria-live="polite"></div><progress data-update-progress max="100" hidden></progress></div>
     <div class="application-settings__copyright">Copyright 2026 LumeDesktop · <button type="button" class="application-settings__legal" data-settings-legal data-settings-text="agreement"></button></div><div class="application-settings__legal-text" data-settings-legal-text hidden></div></div></div>
@@ -315,6 +316,7 @@ export function mountApplicationSettings(host,{bridge,onBack=()=>{},onLanguage=(
     const u=state.update,updateBusy=busy || ['checking','downloading','installing'].includes(u.status);
     for(const action of ['checkUpdate','downloadUpdate','installUpdate']) {
       const button=$(`[data-settings-action="${action}"]`);
+      if(!button)continue;
       button.hidden=action==='downloadUpdate'?u.status!=='available':action==='installUpdate'?u.status!=='ready':false;
       syncSettingsControlBusy(button,updateBusy);
     }
